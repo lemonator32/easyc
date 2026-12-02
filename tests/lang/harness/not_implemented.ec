@@ -1,9 +1,8 @@
-// Milestone 0: there is no front end yet, so every program fails to load.
-// This file only proves the golden-test pipeline (CTest -> runner -> ec_load
-// -> diagnostic matching) works on every platform. Replace it once the
-// parser lands in milestone 1.
+// Milestone 1: programs parse but cannot run yet, so ec_load reports a
+// file-level error (no position). Remove this file once milestone 2 can run
+// programs.
 //
-// error: 1:1 not implemented
+// error: 0:0 not implemented
 
 fn int main() {
     return 0;

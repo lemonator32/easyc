@@ -26,6 +26,7 @@ option(EC_BUILD_CLI    "Build the easyc command-line tool" ON)
 option(EC_BUILD_TESTS  "Build the test suite" ${PROJECT_IS_TOP_LEVEL})
 option(EC_WERROR       "Treat compiler warnings as errors" OFF)
 option(EC_GC_STRESS    "Collect garbage on every allocation (debug aid)" OFF)
+option(EC_FUZZ         "Build libFuzzer targets (clang only; combine with EC_SANITIZE)" OFF)
 set(EC_SANITIZE "" CACHE STRING "Sanitizers to enable, e.g. address,undefined (MSVC: address only)")
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -59,8 +60,13 @@ endif()
 # access and must propagate main's exit code.
 function(ec_configure_executable target)
     target_link_libraries(${target} PRIVATE ec_warnings)
+    # The parser recurses up to EC_MAX_NESTING levels; the 64 KiB default
+    # WebAssembly stack is too small for that in unoptimized builds.
     if(EMSCRIPTEN)
-        target_link_options(${target} PRIVATE -sNODERAWFS=1 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1)
+        target_link_options(${target} PRIVATE -sNODERAWFS=1 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
+            -sSTACK_SIZE=1048576)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "WASI")
+        target_link_options(${target} PRIVATE -Wl,-z,stack-size=1048576)
     endif()
 endfunction()
 
@@ -68,7 +74,15 @@ endfunction()
 
 set(EC_LIB_SOURCES
     src/core/alloc.c
+    src/core/arena.c
     src/core/diag.c
+    src/front/lexer.c
+    src/front/ast.c
+    src/front/parse_util.c
+    src/front/parse_type.c
+    src/front/parse_expr.c
+    src/front/parse_stmt.c
+    src/front/parse_decl.c
     src/api/easyc.c)
 
 function(ec_configure_library target)
@@ -149,7 +163,9 @@ if(EC_BUILD_TESTS)
         tests/unit/test_main.c
         tests/unit/test_alloc.c
         tests/unit/test_ckd.c
-        tests/unit/test_diag.c)
+        tests/unit/test_diag.c
+        tests/unit/test_lexer.c
+        tests/unit/test_parser.c)
     target_include_directories(ec_unit_tests PRIVATE src)
     target_link_libraries(ec_unit_tests PRIVATE easyc_static ec_testsupport)
     ec_configure_executable(ec_unit_tests)
@@ -189,9 +205,35 @@ if(EC_BUILD_TESTS)
         set_tests_properties(cli/missing-file PROPERTIES
             WILL_FAIL TRUE)
 
+        add_test(NAME cli/check-ok
+            COMMAND easyc_cli check ${PROJECT_SOURCE_DIR}/tests/lang/parse/declarations.ec)
+
         add_test(NAME cli/check-reports-diagnostics
-            COMMAND easyc_cli check --no-color ${PROJECT_SOURCE_DIR}/tests/lang/harness/not_implemented.ec)
+            COMMAND easyc_cli check --no-color ${PROJECT_SOURCE_DIR}/tests/cli/syntax_error.ec)
         set_tests_properties(cli/check-reports-diagnostics PROPERTIES
-            PASS_REGULAR_EXPRESSION "not_implemented\\.ec:1:1: error: .*not implemented")
+            PASS_REGULAR_EXPRESSION "syntax_error\\.ec:3:13: error: expected an expression, found ';'.* 3 \\|     let x = ;.*   \\|             \\^")
+
+        add_test(NAME cli/check-exit-code
+            COMMAND easyc_cli check ${PROJECT_SOURCE_DIR}/tests/cli/syntax_error.ec)
+        set_tests_properties(cli/check-exit-code PROPERTIES WILL_FAIL TRUE)
+
+        add_test(NAME cli/dump-ast
+            COMMAND easyc_cli check --dump-ast ${PROJECT_SOURCE_DIR}/tests/cli/hello.ec)
+        set_tests_properties(cli/dump-ast PROPERTIES
+            PASS_REGULAR_EXPRESSION "Module @1:1-3:2.*  FnDecl main @1:1-3:2.*    ret: TypeBuiltin int @1:4-1:7")
+    endif()
+
+    # Fuzz smoke test: feed every golden file, truncated and mutated, through
+    # the front end. The real libFuzzer target is built with EC_FUZZ (clang).
+    add_executable(ec_fuzz_smoke tests/fuzz/fuzz_check.c tests/fuzz/smoke_main.c)
+    target_link_libraries(ec_fuzz_smoke PRIVATE easyc_static easyc_host)
+    ec_configure_executable(ec_fuzz_smoke)
+    add_test(NAME fuzz/smoke COMMAND ec_fuzz_smoke ${EC_LANG_TESTS})
+
+    if(EC_FUZZ)
+        add_executable(ec_fuzz_check tests/fuzz/fuzz_check.c)
+        target_link_libraries(ec_fuzz_check PRIVATE easyc_static ec_warnings)
+        target_compile_options(ec_fuzz_check PRIVATE -fsanitize=fuzzer)
+        target_link_options(ec_fuzz_check PRIVATE -fsanitize=fuzzer)
     endif()
 endif()

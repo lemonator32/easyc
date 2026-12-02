@@ -125,14 +125,21 @@ EC_TEST(api_load_reports_diagnostics) {
     if (n == 1) {
         EC_CHECK_EQ_I(d[0].severity, EC_SEV_ERROR);
         EC_CHECK_STR(d[0].file, "main.ec");
-        EC_CHECK_EQ_U(d[0].line, 1);
-        EC_CHECK_EQ_U(d[0].col, 1);
+        EC_CHECK_EQ_U(d[0].line, 0);
         EC_CHECK(strstr(d[0].message, "not implemented") != NULL);
+    }
+    ec_clear_diagnostics(S);
 
+    /* a parse error, rendered with a snippet */
+    src = "fn int main() { return 0 }";
+    EC_CHECK_EQ_I(ec_load(S, "main.ec", src, strlen(src), &m), EC_ERR_LOAD);
+    d = ec_diagnostics(S, &n);
+    EC_CHECK_EQ_U(n, 1);
+    if (n == 1) {
         ec_diagnostic_format(&d[0], src, strlen(src), 0, buf, sizeof buf);
-        EC_CHECK_STR(buf, "main.ec:1:1: error: the EasyC compiler is not implemented yet\n"
-                          " 1 | fn int main() { return 0; }\n"
-                          "   | ^\n");
+        EC_CHECK_STR(buf, "main.ec:1:26: error: expected ';' after the return value, found '}'\n"
+                          " 1 | fn int main() { return 0 }\n"
+                          "   |                          ^\n");
     }
 
     ec_clear_diagnostics(S);
