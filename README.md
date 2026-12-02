@@ -53,6 +53,10 @@ Topics covered include:
 - Modules and namespaces
 - Error handling
 
+## Implementation plan
+
+The plan for the embeddable C library, the `easyc` CLI, and the REPL is in [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md). It targets Windows, macOS, Linux, and WebAssembly.
+
 ## Design goals
 
 - Keep C-style syntax familiar while removing difficult and unsafe features.
@@ -72,7 +76,8 @@ Topics covered include:
 ```text
 .
 ├── docs/
-│   └── EasyC Language Specification.md
+│   ├── EasyC Language Specification.md
+│   └── IMPLEMENTATION_PLAN.md
 ├── LICENSE
 └── README.md
 ```
