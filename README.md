@@ -4,7 +4,7 @@
 
 EasyC is intended for embedding in host applications in a style similar to Lua or Python, with a C-friendly API, memory limits, and instruction limits.
 
-> **Project status:** EasyC is currently in the specification stage. A complete interpreter or compiler is not yet included in this repository.
+> **Project status:** EasyC is in early development. The build system, public API skeleton, allocator, diagnostics, and test harness are in place (milestone 0), but the interpreter cannot run programs yet.
 
 ## Highlights
 
@@ -71,15 +71,38 @@ The plan for the embeddable C library, the `easyc` CLI, and the REPL is in [`doc
 - EasyC does not support manual memory management or pointer arithmetic.
 - EasyC does not expose inline assembly or a C preprocessor.
 
+## Building
+
+You need CMake 3.21 or later, Ninja, and a C11 compiler. Pick the preset for your platform:
+
+```sh
+cmake --preset linux-gcc          # or linux-clang, macos-universal, windows-msvc, ...
+cmake --build --preset linux-gcc
+ctest --preset linux-gcc
+```
+
+On Windows, run the `windows-msvc` and `windows-clang-cl` presets from a Visual Studio Developer prompt. The WebAssembly presets need extra tools: `wasm-emscripten` needs `EMSDK` to be set, and `wasm-wasi` needs `WASI_SDK_PATH` to be set and `wasmtime` on `PATH`. Build output goes to `build/<preset>/`.
+
 ## Repository layout
 
 ```text
 .
+├── include/easyc.h     # public C API (the only installed header)
+├── src/
+│   ├── core/           # allocator, checked math, diagnostics
+│   ├── api/            # implementation of easyc.h
+│   └── host/           # optional desktop helpers: file loading, stdio
+├── cli/                # the easyc command-line tool
+├── tests/
+│   ├── unit/           # internal unit tests
+│   ├── api/            # public API tests
+│   ├── runner/         # golden-test runner
+│   └── lang/           # golden .ec tests
 ├── docs/
 │   ├── EasyC Language Specification.md
 │   └── IMPLEMENTATION_PLAN.md
-├── LICENSE
-└── README.md
+├── CMakeLists.txt
+└── CMakePresets.json
 ```
 
 ## Contributing
