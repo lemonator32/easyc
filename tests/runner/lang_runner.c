@@ -191,7 +191,7 @@ int main(int argc, char **argv) {
     ec_State *S;
     ec_Module *m = NULL;
     ec_Status st;
-    int ok = 1;
+    int ok = 1, rc;
 
     if (argc != 2) {
         fputs("usage: ec_lang_runner <file.ec>\n", stderr);
@@ -203,21 +203,29 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    /* From here on, every exit goes through `done` so nothing leaks
+     * (the sanitizer builds treat leaks as failures). */
+    memset(&cap, 0, sizeof cap);
+    S = NULL;
     E = (Expectations *)calloc(1, sizeof *E);
     scratch = (char *)malloc(len + 1);
     if (!E || !scratch) {
         fputs("lang_runner: out of memory\n", stderr);
-        return 2;
+        rc = 2;
+        goto done;
     }
     memcpy(scratch, src, len + 1);
-    if (parse_expectations(scratch, E, path) != 0) return 2;
+    if (parse_expectations(scratch, E, path) != 0) {
+        rc = 2;
+        goto done;
+    }
 
     if (E->skip) {
         printf("SKIP %s: %s\n", path, E->skip);
-        return EXIT_SKIP;
+        rc = EXIT_SKIP;
+        goto done;
     }
 
-    memset(&cap, 0, sizeof cap);
     ec_config_init(&cfg);
     cfg.out = sink_out;
     cfg.err = sink_err;
@@ -225,7 +233,8 @@ int main(int argc, char **argv) {
     S = ec_new(&cfg);
     if (!S) {
         fputs("lang_runner: ec_new failed\n", stderr);
-        return 2;
+        rc = 2;
+        goto done;
     }
 
     st = ec_load(S, path, src, len, &m);
@@ -270,14 +279,16 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (ok) printf("PASS %s\n", path);
+    rc = ok ? 0 : 1;
+
+done:
     ec_free(S);
     free(cap.out.data);
     free(cap.err.data);
-    free(E->out.data);
+    if (E) free(E->out.data);
     free(E);
     free(scratch);
     free(src);
-
-    if (ok) printf("PASS %s\n", path);
-    return ok ? 0 : 1;
+    return rc;
 }
