@@ -4,7 +4,7 @@
 
 EasyC is intended for embedding in host applications in a style similar to Lua or Python, with a C-friendly API, memory limits, and instruction limits.
 
-> **Project status:** EasyC is in early development. The build system, public API skeleton, allocator, diagnostics, and test harness are in place (milestone 0), but the interpreter cannot run programs yet.
+> **Project status:** EasyC is in early development. The lexer and parser are complete (milestone 1): `easyc check file.ec` reports syntax errors and `easyc check --dump-ast file.ec` prints the syntax tree. Type checking and running programs are not implemented yet.
 
 ## Highlights
 
@@ -89,7 +89,8 @@ On Windows, run the `windows-msvc` and `windows-clang-cl` presets from a Visual 
 .
 ├── include/easyc.h     # public C API (the only installed header)
 ├── src/
-│   ├── core/           # allocator, checked math, diagnostics
+│   ├── core/           # allocator, arena, UTF-8, checked math, diagnostics
+│   ├── front/          # lexer, parser, syntax tree
 │   ├── api/            # implementation of easyc.h
 │   └── host/           # optional desktop helpers: file loading, stdio
 ├── cli/                # the easyc command-line tool
@@ -97,7 +98,9 @@ On Windows, run the `windows-msvc` and `windows-clang-cl` presets from a Visual 
 │   ├── unit/           # internal unit tests
 │   ├── api/            # public API tests
 │   ├── runner/         # golden-test runner
-│   └── lang/           # golden .ec tests
+│   ├── lang/           # golden .ec tests
+│   ├── cli/            # inputs for the CLI tests
+│   └── fuzz/           # fuzz target and CI smoke driver
 ├── docs/
 │   ├── EasyC Language Specification.md
 │   └── IMPLEMENTATION_PLAN.md

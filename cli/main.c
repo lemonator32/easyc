@@ -26,6 +26,7 @@ typedef struct Options {
     size_t      mem_limit;
     uint64_t    max_instructions;
     int         color; /* -1 = auto */
+    int         dump_ast;
 } Options;
 
 static void usage(FILE *f) {
@@ -38,6 +39,7 @@ static void usage(FILE *f) {
           "options:\n"
           "  --mem-limit=SIZE        cap interpreter memory (e.g. 64M; suffixes K, M, G)\n"
           "  --max-instructions=N    cap executed instructions\n"
+          "  --dump-ast              (check) print the syntax tree\n"
           "  --color, --no-color     force or disable colored diagnostics\n",
           f);
 }
@@ -81,10 +83,13 @@ static int parse_options(int argc, char **argv, Options *o) {
     o->mem_limit = 0;
     o->max_instructions = 0;
     o->color = -1;
+    o->dump_ast = 0;
 
     for (i = 0; i < argc; i++) {
         const char *a = argv[i];
-        if (strncmp(a, "--mem-limit=", 12) == 0) {
+        if (strcmp(a, "--dump-ast") == 0) {
+            o->dump_ast = 1;
+        } else if (strncmp(a, "--mem-limit=", 12) == 0) {
             if (parse_size(a + 12, &o->mem_limit) != 0) {
                 fprintf(stderr, "easyc: invalid --mem-limit value '%s'\n", a + 12);
                 return -1;
@@ -158,6 +163,10 @@ static int cmd_load(int argc, char **argv, int run) {
         fputs("easyc: check takes exactly one file\n", stderr);
         return EXIT_USAGE;
     }
+    if (run && o.dump_ast) {
+        fputs("easyc: --dump-ast is only valid with 'check'\n", stderr);
+        return EXIT_USAGE;
+    }
     /* argv[rest..argc) are program arguments; passed through once std::args exists. */
 
     if (ec_host_read_file(o.file, &src, &len) != 0) {
@@ -180,12 +189,14 @@ static int cmd_load(int argc, char **argv, int run) {
 
     color = o.color >= 0 ? o.color : ec_term_stderr_color();
 
-    st = ec_load(S, o.file, src, len, &m);
+    if (run) st = ec_load(S, o.file, src, len, &m);
+    else st = ec_check(S, o.file, src, len, o.dump_ast ? EC_CHECK_DUMP_AST : 0u);
     print_diagnostics(S, src, len, color);
 
     if (st != EC_OK) {
-        rc = (st == EC_ERR_LOAD) ? EXIT_DATAERR : EXIT_SOFTWARE;
-        if (st != EC_ERR_LOAD) fprintf(stderr, "easyc: load failed: %s\n", ec_status_name(st));
+        int load_error = st == EC_ERR_LOAD || st == EC_INCOMPLETE;
+        rc = load_error ? EXIT_DATAERR : EXIT_SOFTWARE;
+        if (!load_error) fprintf(stderr, "easyc: load failed: %s\n", ec_status_name(st));
     } else if (!run) {
         rc = 0;
     } else {

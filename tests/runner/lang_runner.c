@@ -9,6 +9,10 @@
  *   // throws: TEXT        main ends with an uncaught error containing TEXT
  *   // exit: N             expected return value of main (default 0)
  *   // skip: REASON        skip this test (exit code 77, which CTest reports as skipped)
+ *   // mode: MODE          run (default): ec_load + ec_run_main
+ *                          check: ec_check only (load-time errors, nothing runs)
+ *                          ast: ec_check, and stdout is the syntax tree without spans
+ *                          incomplete: ec_check must return EC_INCOMPLETE
  *
  * Exit codes: 0 pass, 1 fail, 2 usage/IO error, 77 skipped.
  */
@@ -74,7 +78,10 @@ typedef struct Expectations {
     const char   *throws;
     int           exit_code;
     const char   *skip;
+    int           mode;
 } Expectations;
+
+enum { MODE_RUN, MODE_CHECK, MODE_AST, MODE_INCOMPLETE };
 
 /* If `p` starts with `kw`, return the text after it (and one optional space). */
 static const char *directive(const char *p, const char *kw) {
@@ -130,6 +137,15 @@ static int parse_expectations(char *text, Expectations *E, const char *path) {
                 E->exit_code = atoi(v);
             } else if ((v = directive(p, "skip:")) != NULL) {
                 E->skip = v;
+            } else if ((v = directive(p, "mode:")) != NULL) {
+                if (strcmp(v, "run") == 0) E->mode = MODE_RUN;
+                else if (strcmp(v, "check") == 0) E->mode = MODE_CHECK;
+                else if (strcmp(v, "ast") == 0) E->mode = MODE_AST;
+                else if (strcmp(v, "incomplete") == 0) E->mode = MODE_INCOMPLETE;
+                else {
+                    fprintf(stderr, "%s:%u: unknown mode '%s'\n", path, lineno, v);
+                    return -1;
+                }
             } else {
                 continue;
             }
@@ -237,6 +253,30 @@ int main(int argc, char **argv) {
         goto done;
     }
 
+    if (E->mode != MODE_RUN) {
+        unsigned flags = E->mode == MODE_AST ? EC_CHECK_DUMP_AST | EC_CHECK_NO_SPANS : 0u;
+        ec_Status want = E->mode == MODE_INCOMPLETE ? EC_INCOMPLETE
+                         : E->n_errors            ? EC_ERR_LOAD
+                                                  : EC_OK;
+        st = ec_check(S, path, src, len, flags);
+        /* An error at end of input is "incomplete"; error tests accept both. */
+        if (st != want && !(want == EC_ERR_LOAD && st == EC_INCOMPLETE)) {
+            fprintf(stderr, "FAIL ec_check returned %s, expected %s\n", ec_status_name(st),
+                    ec_status_name(want));
+            dump_diagnostics(S, src, len);
+            ok = 0;
+        } else if (E->n_errors && !check_load_errors(S, E)) {
+            dump_diagnostics(S, src, len);
+            ok = 0;
+        }
+        if (strcmp(buf_str(&cap.out), buf_str(&E->out)) != 0) {
+            fprintf(stderr, "FAIL stdout mismatch\n--- expected ---\n%s--- actual ---\n%s",
+                    buf_str(&E->out), buf_str(&cap.out));
+            ok = 0;
+        }
+        goto report;
+    }
+
     st = ec_load(S, path, src, len, &m);
     if (E->n_errors > 0) {
         if (st != EC_ERR_LOAD) {
@@ -279,6 +319,7 @@ int main(int argc, char **argv) {
         }
     }
 
+report:
     if (ok) printf("PASS %s\n", path);
     rc = ok ? 0 : 1;
 

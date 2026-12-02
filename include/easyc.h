@@ -141,6 +141,18 @@ EC_API size_t ec_diagnostic_format(const ec_Diagnostic *d, const char *src, size
 EC_API ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len,
                          ec_Module **out);
 
+#define EC_CHECK_DUMP_AST 0x1u /* write the syntax tree to the `out` sink */
+#define EC_CHECK_NO_SPANS 0x2u /* omit source positions from the dump */
+
+/* Run the load-time checks on src without producing a module (currently:
+ * lexing and parsing). Returns EC_OK when there are no errors, EC_ERR_LOAD
+ * with details in ec_diagnostics(), or EC_INCOMPLETE when parsing failed
+ * because the input ended early (an unclosed bracket or block comment, a
+ * missing ';'); a REPL can then ask for more lines. Diagnostics are recorded
+ * in every case. */
+EC_API ec_Status ec_check(ec_State *S, const char *name, const char *src, size_t len,
+                          unsigned flags);
+
 /* Run the module's `fn int main()`; its return value is stored in *exit_code. */
 EC_API ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code);
 
