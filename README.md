@@ -146,6 +146,30 @@ Point{ .x = 1, .y = 2 } : Point
 144 : int
 ```
 
+`easyc debug file.ec [args...]` runs a program under a gdb-style debugger. It stops at the start of `main`, and its commands are:
+
+- `step`, `next`, `finish`, `continue` to move through the program
+- `break [FILE:]LINE` or `break FUNCTION`, `delete` and `info breakpoints`
+- `bt`, `up`, `down` to look at the call stack
+- `print NAME`, `locals` and `globals` to show variables
+- `list` to show source, and `help` for the full list
+
+It always stops at uncaught errors, with the stack still in place; `catch` makes it stop at caught errors too. Ctrl-C stops a running program at the next line.
+
+```text
+$ build/linux-gcc/bin/easyc debug tests/cli/debug.ec
+main (debug.ec:11)
+=> 11        int total = 0;
+(edb) break add
+Breakpoint 1 at debug.ec:5
+(edb) continue
+Breakpoint 1, add (debug.ec:5)
+=> 5         int s = a + b;
+(edb) locals
+a = 0 : int
+b = 0 : int
+```
+
 The command-line tool runs (`easyc file.ec`), checks (`easyc check`) and disassembles programs (`easyc disasm file.ec [function]` prints the bytecode, one instruction per line; `:disasm FUNC` does the same in the REPL). Its options (`easyc --help`):
 
 | Option | Effect |

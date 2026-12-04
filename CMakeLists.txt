@@ -93,7 +93,8 @@ set(EC_LIB_SOURCES
     src/api/easyc.c
     src/api/embed.c
     src/api/load.c
-    src/api/session.c)
+    src/api/session.c
+    src/api/debug.c)
 
 # The runtime uses <math.h>; some platforms keep it in a separate libm.
 include(CheckLibraryExists)
@@ -148,7 +149,7 @@ if(EC_BUILD_CLI)
     else()
         set(EC_TERM_SOURCE cli/term_posix.c)
     endif()
-    add_executable(easyc_cli cli/main.c ${EC_TERM_SOURCE})
+    add_executable(easyc_cli cli/main.c cli/debug.c ${EC_TERM_SOURCE})
     set_target_properties(easyc_cli PROPERTIES OUTPUT_NAME easyc)
     target_link_libraries(easyc_cli PRIVATE easyc_static easyc_host)
     ec_configure_executable(easyc_cli)
@@ -397,6 +398,15 @@ if(EC_BUILD_TESTS)
     ec_configure_executable(ec_host_tests)
     add_test(NAME host COMMAND ec_host_tests)
 
+    add_executable(ec_debug_tests tests/api/test_debug.c)
+    if(EC_BUILD_SHARED)
+        target_link_libraries(ec_debug_tests PRIVATE easyc_shared ec_testsupport)
+    else()
+        target_link_libraries(ec_debug_tests PRIVATE easyc_static ec_testsupport)
+    endif()
+    ec_configure_executable(ec_debug_tests)
+    add_test(NAME debug COMMAND ec_debug_tests)
+
     # Golden language tests: one CTest test per tests/lang/**/*.ec file.
     add_executable(ec_lang_runner tests/runner/lang_runner.c)
     target_link_libraries(ec_lang_runner PRIVATE easyc_static easyc_host)
@@ -515,6 +525,26 @@ if(EC_BUILD_TESTS)
             "buffer\\.ec\".*cannot find imported file 'greeting'.*exit: 65")
         add_test(NAME cli/json-only-check COMMAND easyc_cli run --json ${PROJECT_SOURCE_DIR}/tests/cli/hello.ec)
         set_tests_properties(cli/json-only-check PROPERTIES PASS_REGULAR_EXPRESSION "only supported by check")
+
+        # The debugger reads commands from standard input (echoed without a terminal).
+        add_test(NAME cli/debug
+            COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:easyc_cli> "-DARGS=debug|--no-color|${PROJECT_SOURCE_DIR}/tests/cli/debug.ec"
+                    "-DEMULATOR=${EC_EMULATOR_ARG}"
+                    -DINPUT=${PROJECT_SOURCE_DIR}/tests/cli/debug_session.txt
+                    -P ${PROJECT_SOURCE_DIR}/tests/cli/run_with_input.cmake)
+        set_tests_properties(cli/debug PROPERTIES PASS_REGULAR_EXPRESSION
+            "^main \\(debug\\.ec:11\\)\n=> 11 +int total = 0;\n\\(edb\\) next\n.*\\(edb\\) step\nadd \\(debug\\.ec:5\\)\n=> 5 +int s = a \\+ b;\n\\(edb\\) bt\n> #0  add \\(debug\\.ec:5\\)\n  #1  main \\(debug\\.ec:13\\)\n.*total = 0 : int\ni = 0 : int\n.*\\(edb\\) finish\nmain \\(debug\\.ec:13\\)\n.*Breakpoint 2, add \\(debug\\.ec:5\\).*Breakpoint 1, add \\(debug\\.ec:7\\).*s = 1 : int\n.*calls = 2 : int\n.*no variable 'nothing' in scope.*=> 7 +return s;.*   18    }\n.*unknown command 'nonsense'.*total 3\nError raised: index 3 is out of range for an array of length 2 \\(uncaught\\)\nmain \\(debug\\.ec:17\\).*total = 3 : int\n.*debug\\.ec:17:12: error: index 3 is out of range.*exit: 70")
+        add_test(NAME cli/debug-quit
+            COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:easyc_cli> "-DARGS=debug|${PROJECT_SOURCE_DIR}/tests/cli/debug.ec"
+                    "-DEMULATOR=${EC_EMULATOR_ARG}"
+                    -DINPUT=${PROJECT_SOURCE_DIR}/tests/cli/debug_quit.txt
+                    -P ${PROJECT_SOURCE_DIR}/tests/cli/run_with_input.cmake)
+        set_tests_properties(cli/debug-quit PROPERTIES PASS_REGULAR_EXPRESSION
+            "\\(edb\\) quit\nProgram stopped\.\nexit: 0")
+        set_tests_properties(cli/debug-quit PROPERTIES FAIL_REGULAR_EXPRESSION "error")
+        add_test(NAME cli/debug-stdin COMMAND easyc_cli debug -)
+        set_tests_properties(cli/debug-stdin PROPERTIES PASS_REGULAR_EXPRESSION
+            "reads its commands from standard input")
 
         add_test(NAME cli/instruction-limit
             COMMAND easyc_cli run --max-instructions=1000 ${PROJECT_SOURCE_DIR}/tests/cli/forever.ec)

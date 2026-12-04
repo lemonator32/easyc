@@ -160,6 +160,15 @@ struct ec_State {
     int          has_error;
     ec_ErrorInfo last_error;
     char         err_store[8192];
+    /* Debugging (api/debug.c). */
+    int          debug_info;     /* ec_Config.debug_info: compile local variable tables */
+    ec_DebugHook debug_hook;
+    void        *debug_ud;
+    int          in_hook;        /* the hook is running: no events */
+    int          debug_resume;   /* a run paused by the hook resumes: no event at its pc */
+    size_t       debug_frame;    /* frame and pc of the last instruction seen with a hook */
+    uint32_t     debug_pc;
+    EC_VEC(char) debug_buf;      /* ec_debug_local's strings */
 };
 
 /* Should the next allocation point collect first? EC_GC_STRESS builds collect

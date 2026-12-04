@@ -12,6 +12,7 @@ typedef struct ec_Frame {
     const ec_Module *mod;
     const ec_Func   *fn;
     uint32_t         pc;   /* saved resume point (callers) */
+    uint32_t         dline; /* debug hook: the line last reported in this frame (0: none) */
     size_t           base; /* index of slot 0 in the value stack */
 } ec_Frame;
 

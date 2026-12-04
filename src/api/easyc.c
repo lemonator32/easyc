@@ -68,6 +68,7 @@ ec_State *ec_new(const ec_Config *user) {
     S->free_file = cfg.free_file;
     S->file_ud = cfg.file_ud;
     S->gc_stress = cfg.gc_stress != 0;
+    S->debug_info = cfg.debug_info != 0;
     S->interrupted = 0;
     if (cfg.nsearch_paths) {
         size_t i;

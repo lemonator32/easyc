@@ -1201,6 +1201,11 @@ static ec_Status invoke(ec_State *S, ec_Module *m, uint32_t fi, int nargs, const
 }
 
 int ec_suspended_check(ec_State *S, const char *file, const char *what) {
+    if (S->in_hook) {
+        ec_diag_add(&S->diags, EC_SEV_ERROR, file, 0, 0, 0, 0,
+                    "%s cannot be used inside a debug hook", what);
+        return 1;
+    }
     if (S->susp == SUSP_NONE || S->in_native) return 0;
     ec_diag_add(&S->diags, EC_SEV_ERROR, file, 0, 0, 0, 0,
                 "%s: a run is suspended (finish it with ec_resume or drop it with ec_cancel)",
@@ -1269,7 +1274,7 @@ ec_Status ec_resume(ec_State *S) {
     uint32_t n;
     ec_SuspKind kind;
     ec_Status st;
-    if (!S || S->susp == SUSP_NONE || S->in_native) return EC_ERR_ARG;
+    if (!S || S->susp == SUSP_NONE || S->in_native || S->in_hook) return EC_ERR_ARG;
     kind = S->susp;
     n = kind == SUSP_CALL ? S->susp_ret_slots : 1;
     if (n > 2) {
@@ -1290,7 +1295,7 @@ ec_Status ec_resume(ec_State *S) {
 }
 
 void ec_cancel(ec_State *S) {
-    if (!S || S->susp == SUSP_NONE || S->in_native) return;
+    if (!S || S->susp == SUSP_NONE || S->in_native || S->in_hook) return;
     S->susp = SUSP_NONE;
     ec_vm_cancel(S);
 }

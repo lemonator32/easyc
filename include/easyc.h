@@ -100,6 +100,9 @@ typedef struct ec_Config {
     /* Debug aid: collect garbage at every allocation point (very slow; it
      * exposes host code that keeps script values without a reference). */
     int                gc_stress;
+    /* Compile tables of local variables, so that a debug hook can inspect
+     * them (ec_debug_local). Costs memory per loaded function. */
+    int                debug_info;
     /* New fields are appended here. */
 } ec_Config;
 
@@ -461,6 +464,122 @@ EC_API ec_Status ec_session_disassemble(ec_Session *sess, const char *name, ec_W
 
 /* Forget every declaration made so far (later inputs start empty). */
 EC_API void ec_session_reset(ec_Session *sess);
+
+/* ---- Debugging ------------------------------------------------------------------
+ *
+ * A debug hook is called as scripts run, so that a debugger (such as
+ * `easyc debug`) can implement breakpoints and stepping, and inspect the
+ * stack and local variables while the hook runs. Without a hook, scripts
+ * run at full speed; with one, every instruction checks for events.
+ *
+ * EC_DEBUG_LINE: the run is about to execute the first instruction of a
+ * source line: when the line differs from the last one reported in the
+ * same frame, when a function starts, and when a loop jumps back (even to
+ * the same line).
+ *
+ * EC_DEBUG_RETURN: a call returned and its caller is about to continue in
+ * the middle of a line (when the caller continues at a new line, that is a
+ * line event instead). The frame depth (ec_debug_depth) tells steps apart:
+ * a step "over" waits for a line at the same depth or less (or a return
+ * below it), a step "out" for a line or return at a smaller depth.
+ *
+ * EC_DEBUG_ERROR: a catchable error was raised (by the runtime or by
+ * `throw`), before it unwinds: the frames are those of the raise.
+ * info->caught says whether a catch block in an active frame will handle
+ * it (errors that cross a native function count as passing through it).
+ */
+
+typedef enum ec_DebugEvent {
+    EC_DEBUG_LINE = 1,
+    EC_DEBUG_ERROR,
+    EC_DEBUG_RETURN
+} ec_DebugEvent;
+
+typedef enum ec_DebugAction {
+    EC_DEBUG_CONTINUE = 0,
+    /* Suspend the run: it returns EC_YIELD, and ec_resume() continues it
+     * from the same instruction without reporting the event again. Only a
+     * top-level run can pause; in a run started by a native function this
+     * acts like EC_DEBUG_CONTINUE. */
+    EC_DEBUG_PAUSE,
+    /* End the run with EC_ERR_LIMIT ("stopped by the debugger"), as
+     * ec_interrupt() does; catch blocks and defers do not run. */
+    EC_DEBUG_STOP
+} ec_DebugAction;
+
+typedef struct ec_DebugInfo {
+    ec_DebugEvent event;
+    const char   *file;      /* where execution is: the innermost frame */
+    uint32_t      line, col;
+    const char   *function;
+    size_t        depth;     /* frames on the stack (ec_debug_depth) */
+    /* EC_DEBUG_ERROR */
+    const char   *message;   /* NUL-terminated */
+    int           code;
+    int           caught;
+} ec_DebugInfo;
+
+typedef ec_DebugAction (*ec_DebugHook)(ec_State *S, const ec_DebugInfo *info, void *ud);
+
+/* Set the hook (NULL removes it). It may be removed at any time, also by
+ * the hook itself. Set from a native function while a script runs, it
+ * reports the events of runs that start (or resume) afterwards: scripts run
+ * without per-instruction checks unless a hook was set when they started.
+ * The hook may call ec_debug_* functions,
+ * ec_interrupt and ec_set_debug_hook, but must not run scripts (ec_call,
+ * ec_run_main, ec_session_eval, ...): those return EC_ERR_ARG; no events are
+ * reported while it runs. */
+EC_API void ec_set_debug_hook(ec_State *S, ec_DebugHook hook, void *ud);
+
+/* Inspecting a stopped run: valid inside the hook, and while a run is
+ * suspended (EC_YIELD). Frame 0 is the innermost. */
+typedef struct ec_FrameInfo {
+    const char *function;
+    const char *file;
+    uint32_t    line, col;
+    uint32_t    nlocals;  /* variables in scope (0 without ec_Config.debug_info) */
+    uint32_t    nglobals; /* global variables of its file (likewise) */
+} ec_FrameInfo;
+
+EC_API size_t    ec_debug_depth(const ec_State *S);
+/* EC_ERR_ARG if there is no such frame. */
+EC_API ec_Status ec_debug_frame(const ec_State *S, size_t frame, ec_FrameInfo *out);
+
+typedef struct ec_LocalInfo {
+    const char *name;
+    const char *type;    /* its type's name */
+    const char *value;   /* formatted as the REPL shows values */
+    size_t      value_len;
+} ec_LocalInfo;
+
+/* Variable `index` (0 .. nlocals - 1, in order of declaration; parameters
+ * first) of a frame. When an inner block's variable hides an outer one of
+ * the same name, both are listed: the later one is the visible one. The
+ * strings are valid until the next call of ec_debug_local. EC_ERR_ARG if
+ * there is no such variable, EC_ERR_MEMORY if formatting it runs out of
+ * memory. */
+EC_API ec_Status ec_debug_local(ec_State *S, size_t frame, uint32_t index, ec_LocalInfo *out);
+
+/* Global variable `index` (0 .. nglobals - 1, in order of declaration) of
+ * the file a frame runs in; otherwise like ec_debug_local. */
+EC_API ec_Status ec_debug_global(ec_State *S, size_t frame, uint32_t index, ec_LocalInfo *out);
+
+/* The source text of a loaded file (by its loaded name, as in
+ * ec_FrameInfo.file), or NULL. Owned by S. */
+EC_API const char *ec_debug_source(const ec_State *S, const char *file, size_t *len);
+
+/* The first line of function `name` that has code, or 0 if no loaded file
+ * has such a function; its file is stored in *file (may be NULL). */
+EC_API uint32_t ec_debug_function_line(const ec_State *S, const char *name, const char **file);
+
+/* The first line at or after `line` of a loaded file that has code (where a
+ * breakpoint can stop), or 0 if there is none. `file` is matched against the
+ * names of loaded files: exactly, or by its last path components (so
+ * "lib/util.ec" and "util.ec" match "/home/me/proj/lib/util.ec"). The
+ * loaded file's name is stored in *matched (may be NULL); it stays valid
+ * until ec_free. */
+EC_API uint32_t ec_debug_code_line(const ec_State *S, const char *file, uint32_t line,
+                                   const char **matched);
 
 #ifdef __cplusplus
 }

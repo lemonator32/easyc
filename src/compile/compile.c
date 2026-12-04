@@ -28,6 +28,7 @@
 #include "compile/xsig.h"
 #include "core/ptrmap.h"
 #include "core/vec.h"
+#include "sema/check.h"
 #include "sema/types.h"
 #include "vm/stdlib.h"
 
@@ -88,6 +89,7 @@ typedef struct Region {
     int32_t  target;
     int32_t  slot;
     uint32_t depth;
+    int      catches; /* a try (not a defer's landing pad, which rethrows) */
 } Region;
 
 typedef struct GotoPatch {
@@ -106,6 +108,7 @@ typedef struct FuncState {
     EC_VEC(ec_Handler) handlers; /* target holds a region index until finish_func */
     EC_VEC(GotoPatch)  gotos;
     ec_PtrMap          labels;   /* labeled ec_Stmt* -> pc + 1 */
+    EC_VEC(ec_LocalVar) locals;  /* debug info (Comp.debug); end == OPEN while in scope */
     uint32_t           nregions_made;
     int32_t            top, max;
     ec_Pos             pos;
@@ -132,6 +135,8 @@ typedef struct Comp {
     EC_VEC(ec_Fmt)       fmts;
     ec_PtrMap            layout_of; /* ec_Type* -> index + 1 */
     ec_PtrMap            enum_of;   /* ec_Type* -> index + 1 */
+    ec_PtrMap            desc_of;   /* ec_Type* -> its value descriptor (debug info) */
+    int                  debug;     /* record local variables (ec_Config.debug_info) */
 
     int err;       /* out of memory */
     int too_large; /* a limit was reported */
@@ -177,9 +182,10 @@ static void set_pos(Comp *C, const ec_Expr *e) {
 
 /* ---- handler regions ------------------------------------------------------- */
 
-static int32_t region_new(Comp *C, int32_t slot) {
+static int32_t region_new(Comp *C, int32_t slot, int catches) {
     FuncState *fs = C->fs;
     Region r;
+    r.catches = catches;
     r.open = here(C);
     r.target = -1;
     r.slot = slot;
@@ -202,6 +208,7 @@ static int region_suspend(Comp *C, int32_t ri) {
         h.target = (uint32_t)ri;
         h.slot = (uint32_t)r->slot;
         h.depth = r->depth;
+        h.catches = (uint32_t)r->catches;
         EC_VEC_PUSH(C->A, &fs->handlers, h, &C->err);
     }
     r->open = -1;
@@ -216,6 +223,98 @@ static void region_resume(Comp *C, int32_t ri) {
 static void region_set_target(Comp *C, int32_t ri) {
     if (C->err || ri < 0) return;
     C->fs->regions.items[ri].target = here(C);
+}
+
+/* ---- debug info -------------------------------------------------------------- */
+
+#define OPEN UINT32_MAX
+
+static const char *local_desc(Comp *C, const ec_Type *t) {
+    char *tmp;
+    const char *d = (const char *)ec_ptrmap_get(&C->desc_of, t);
+    if (d) return d;
+    tmp = ec_type_show_desc(C->A, t);
+    if (!tmp) {
+        C->err = 1;
+        return NULL;
+    }
+    d = ec_arena_strndup(&C->M->arena, tmp, strlen(tmp));
+    ec_mem_free_str(C->A, tmp);
+    if (!d || ec_ptrmap_put(&C->desc_of, t, (void *)d) != 0) {
+        C->err = 1;
+        return NULL;
+    }
+    return d;
+}
+
+/* End the scope of open locals at or above frame slot `from` here. */
+static void close_locals(Comp *C, int32_t from) {
+    FuncState *fs = C->fs;
+    size_t i;
+    for (i = 0; i < fs->locals.count; i++) {
+        ec_LocalVar *l = &fs->locals.items[i];
+        if (l->end == OPEN && l->slot >= (uint32_t)from) l->end = (uint32_t)here(C);
+    }
+}
+
+/* Variable s holds its value from here on (its slot is set). */
+static void add_local(Comp *C, const ec_Sym *s) {
+    FuncState *fs = C->fs;
+    ec_LocalVar l;
+    size_t i;
+    if (!C->debug || C->err || !s || !s->name || s->slot < 0) return;
+    /* The checker's names die with the load: copy into the module. */
+    l.name = ec_arena_strndup(&C->M->arena, s->name, strlen(s->name));
+    l.desc = local_desc(C, s->type);
+    if (!l.name || !l.desc) {
+        C->err = 1;
+        return;
+    }
+    l.slot = (uint32_t)s->slot;
+    l.nslots = s->boxed ? 1u : (s->type->slots ? s->type->slots : 1u);
+    l.start = (uint32_t)here(C);
+    l.end = OPEN;
+    l.boxed = s->boxed;
+    /* A variable whose slots are reused (switch clauses) is out of scope. */
+    for (i = 0; i < fs->locals.count; i++) {
+        ec_LocalVar *o = &fs->locals.items[i];
+        if (o->end == OPEN && o->slot < l.slot + l.nslots && l.slot < o->slot + o->nslots)
+            o->end = l.start;
+    }
+    EC_VEC_PUSH(C->A, &fs->locals, l, &C->err);
+}
+
+/* The module's global variables, for debuggers. */
+static void record_globals(Comp *C, const ec_Ast *ast) {
+    size_t i, n = 0;
+    ec_Module *M = C->M;
+    for (i = 0; i < ast->ndecls; i++) {
+        const ec_Decl *d = ast->decls[i];
+        if (d->kind == D_VAR && d->sym && !d->is_host) n++;
+    }
+    if (!n) return;
+    M->gvars = (ec_LocalVar *)ec_arena_alloc(&M->arena, n * sizeof *M->gvars);
+    if (!M->gvars) {
+        C->err = 1;
+        return;
+    }
+    for (i = 0; i < ast->ndecls; i++) {
+        const ec_Decl *d = ast->decls[i];
+        ec_LocalVar *g;
+        if (d->kind != D_VAR || !d->sym || d->is_host) continue;
+        g = &M->gvars[M->ngvars++];
+        g->name = ec_arena_strndup(&M->arena, d->sym->name, strlen(d->sym->name));
+        g->desc = local_desc(C, d->sym->type);
+        g->slot = (uint32_t)d->sym->slot;
+        g->nslots = d->sym->type->slots;
+        g->start = 0;
+        g->end = OPEN;
+        g->boxed = 0;
+        if (!g->name || !g->desc) {
+            C->err = 1;
+            return;
+        }
+    }
 }
 
 /* ---- registers ------------------------------------------------------------- */
@@ -1522,7 +1621,7 @@ static void defer_stmt(Comp *C, ec_Stmt *s) {
     if (sc->kind != SC_BLOCK) return; /* the checker requires a braced block */
     if (sc->eslot < 0) sc->eslot = alloc_slots(C, 3);
     d.body = s->u.defer.body;
-    d.region = region_new(C, sc->eslot);
+    d.region = region_new(C, sc->eslot, 0);
     EC_VEC_PUSH(C->A, &fs->defers, d, &C->err);
     if (!C->err) fs->scopes.items[fs->scopes.count - 1].n++;
 }
@@ -1530,7 +1629,7 @@ static void defer_stmt(Comp *C, ec_Stmt *s) {
 static void try_stmt(Comp *C, ec_Stmt *s) {
     ec_Sym *v = s->u.try_.var.sym;
     int32_t e = alloc_slots(C, 3);
-    int32_t ri = region_new(C, e), jend;
+    int32_t ri = region_new(C, e, 1), jend;
     push_scope(C, SC_TRY, NULL, ri);
     stmt(C, s->u.try_.body);
     if (!C->err) C->fs->scopes.count--;
@@ -1545,6 +1644,7 @@ static void try_stmt(Comp *C, ec_Stmt *s) {
         } else {
             v->slot = e;
         }
+        add_local(C, v);
     }
     stmt(C, s->u.try_.handler);
     patch(C, jend, here(C));
@@ -1598,6 +1698,7 @@ static void decls(Comp *C, ec_Stmt *s) {
         }
         C->fs->top = mark;
         v->sym->slot = slot; /* visible only after its initializer */
+        add_local(C, v->sym);
     }
 }
 
@@ -1641,6 +1742,7 @@ static void foreach_stmt(Comp *C, ec_Stmt *s) {
         top = here(C);
         jend = EMIT(C, OP_SNEXT, var, str, pos, 0) + 3;
         if (box >= 0) new_box(C, vt, box, var);
+        add_local(C, v->sym);
         li = push_loop(C, s);
         stmt(C, s->u.foreach.body);
         cont = here(C);
@@ -1695,6 +1797,7 @@ static void foreach_stmt(Comp *C, ec_Stmt *s) {
         }
         if (convert) EMIT(C, OP_CONV, var, elem, kind_of(et), kind_of(vt));
         if (box >= 0) new_box(C, vt, box, var);
+        add_local(C, v->sym);
         li = push_loop(C, s);
         stmt(C, s->u.foreach.body);
         cont = here(C);
@@ -1744,6 +1847,8 @@ static void switch_stmt(Comp *C, ec_Stmt *s) {
         if (cl->is_default) patch(C, default_jump, here(C));
         for (j = 0; j < cl->nbody; j++) stmt(C, cl->body[j]);
         C->fs->top = mark;
+        /* Later clauses are entered directly: this one's variables end here. */
+        if (C->debug) close_locals(C, mark);
         EC_VEC_FREE(C->A, &to_body[i]);
     }
     if (!has_default) patch(C, default_jump, here(C));
@@ -1915,6 +2020,7 @@ static void stmt(Comp *C, ec_Stmt *s) {
         break;
     }
     C->fs->top = mark;
+    if (C->debug) close_locals(C, mark);
 }
 
 /* ---- functions and module ------------------------------------------------------------------ */
@@ -1939,6 +2045,7 @@ static void fs_free(Comp *C, FuncState *fs) {
     EC_VEC_FREE(C->A, &fs->regions);
     EC_VEC_FREE(C->A, &fs->handlers);
     EC_VEC_FREE(C->A, &fs->gotos);
+    EC_VEC_FREE(C->A, &fs->locals);
     ec_ptrmap_free(&fs->labels);
 }
 
@@ -1976,6 +2083,16 @@ static void finish_func(Comp *C, FuncState *fs, ec_Func *f, const char *name, ui
             const Region *r = &fs->regions.items[f->handlers[i].target];
             f->handlers[i].target = (uint32_t)r->target;
         }
+    }
+    f->nlocals = 0;
+    f->locals = NULL;
+    if (fs->locals.count && !C->err) {
+        for (i = 0; i < fs->locals.count; i++)
+            if (fs->locals.items[i].end == OPEN) fs->locals.items[i].end = f->ncode;
+        f->locals = (ec_LocalVar *)ec_arena_dup(ar, fs->locals.items,
+                                                fs->locals.count * sizeof *fs->locals.items);
+        if (!f->locals) C->err = 1;
+        f->nlocals = (uint32_t)fs->locals.count;
     }
     if (!f->name || !f->code || !f->lines || !f->cols) C->err = 1;
 }
@@ -2019,6 +2136,7 @@ static void compile_function(Comp *C, const ec_Decl *d, ec_Func *f) {
             ps->slot = box;
         }
     }
+    for (i = 0; i < d->u.func.nparams; i++) add_local(C, d->u.func.params[i].sym);
     stmt(C, d->u.func.body);
     fs.pos = d->u.func.body->span.end;
     if (s->type->kind == TY_VOID) EMIT(C, OP_RET, 0, 0);
@@ -2167,6 +2285,8 @@ static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int u
     ec_ptrmap_init(&C.enum_of, C.A);
     ec_ptrmap_init(&C.fref_of, C.A);
     ec_ptrmap_init(&C.gmod_of, C.A);
+    ec_ptrmap_init(&C.desc_of, C.A);
+    C.debug = S->debug_info;
 
     /* Its own functions come first in the function table. */
     for (i = 0; i < M->nfuncs; i++) EC_VEC_PUSH(C.A, &C.fref, &M->funcs[i], &C.err);
@@ -2191,6 +2311,7 @@ static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int u
         if (d->kind == D_FUNC && d->sym && !d->is_host) compile_function(&C, d, &M->funcs[fi++]);
     }
     if (!C.err) compile_init(&C, &M->funcs[M->init_index]);
+    if (C.debug && !C.err) record_globals(&C, ast);
 
     M->nstrings = (uint32_t)C.strings.count;
     M->strings = (ec_String **)ec_arena_dup(&M->arena, (void *)C.strings.items,
@@ -2243,6 +2364,7 @@ static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int u
     ec_ptrmap_free(&C.enum_of);
     ec_ptrmap_free(&C.fref_of);
     ec_ptrmap_free(&C.gmod_of);
+    ec_ptrmap_free(&C.desc_of);
 
     ok = !C.err && !C.too_large;
     return ok ? 0 : -1;

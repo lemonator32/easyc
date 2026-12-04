@@ -2143,21 +2143,26 @@ static int check_index_arg(Checker *C, ec_Expr **ap, const char *what) {
  *   arrays    [N] D (fixed)   [] D (slice)   [.] D (dynamic)
  *   pointer   * D   (to a host handle type: o Name ;)
  *   other     F (function pointer)  B (StringBuilder buffer)  v (void) */
-typedef EC_VEC(char) CharVec;
+typedef struct DescBuf {
+    ec_Alloc *A;
+    EC_VEC(char) v;
+    int err;
+} DescBuf;
 
-static void desc_puts(Checker *C, CharVec *v, const char *str) {
+static void desc_puts(DescBuf *C, DescBuf *v, const char *str) {
     size_t n = strlen(str);
-    EC_VEC_RESERVE(C->A, v, v->count + n + 1, &C->vec_err);
-    if (v->count + n + 1 > v->cap) return;
-    memcpy(v->items + v->count, str, n);
-    v->count += n;
+    (void)C;
+    EC_VEC_RESERVE(v->A, &v->v, v->v.count + n + 1, &v->err);
+    if (v->v.count + n + 1 > v->v.cap) return;
+    memcpy(v->v.items + v->v.count, str, n);
+    v->v.count += n;
 }
 
-static void describe(Checker *C, const ec_Type *t, CharVec *v, const ec_Type **stack,
+static void describe(DescBuf *C, const ec_Type *t, DescBuf *v, const ec_Type **stack,
                      size_t depth) {
     char num[32];
     size_t i;
-    if (v->count > 60000 || depth >= 64) { /* absurd types: show as void */
+    if (v->v.count > 60000 || depth >= 64) { /* absurd types: show as void */
         desc_puts(C, v, "v");
         return;
     }
@@ -2235,21 +2240,37 @@ static void describe(Checker *C, const ec_Type *t, CharVec *v, const ec_Type **s
     }
 }
 
-/* The descriptor of type t, preceded by its name and a newline. */
-static const char *show_desc(Checker *C, const ec_Type *t) {
+/* The descriptor of type t, preceded by its name and a newline (sema/check.h). */
+char *ec_type_show_desc(ec_Alloc *A, const ec_Type *t) {
     const ec_Type *stack[64];
-    CharVec v = {NULL, 0, 0};
+    DescBuf b;
     TN n = tname(t);
-    char *out;
-    desc_puts(C, &v, n.s);
-    desc_puts(C, &v, "\n");
-    describe(C, t, &v, stack, 0);
-    out = (char *)alloc(C, v.count + 1);
+    char *out = NULL;
+    memset(&b, 0, sizeof b);
+    b.A = A;
+    desc_puts(&b, &b, n.s);
+    desc_puts(&b, &b, "\n");
+    describe(&b, t, &b, stack, 0);
+    if (!b.err) out = (char *)ec_mem_alloc(A, b.v.count + 1);
     if (out) {
-        if (v.count) memcpy(out, v.items, v.count);
-        out[v.count] = '\0';
+        if (b.v.count) memcpy(out, b.v.items, b.v.count);
+        out[b.v.count] = '\0';
     }
-    EC_VEC_FREE(C->A, &v);
+    EC_VEC_FREE(A, &b.v);
+    return out;
+}
+
+static const char *show_desc(Checker *C, const ec_Type *t) {
+    char *d = ec_type_show_desc(C->A, t), *out;
+    size_t len;
+    if (!d) {
+        C->vec_err = 1;
+        return NULL;
+    }
+    len = strlen(d);
+    out = (char *)alloc(C, len + 1);
+    if (out) memcpy(out, d, len + 1);
+    ec_mem_free(C->A, d, len + 1);
     return out;
 }
 

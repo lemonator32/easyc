@@ -9,6 +9,7 @@
 #ifndef EC_SEMA_CHECK_H
 #define EC_SEMA_CHECK_H
 
+#include "core/alloc.h"
 #include "core/arena.h"
 #include "core/diag.h"
 #include "front/ast.h"
@@ -29,5 +30,10 @@ int ec_check_is_builtin(const char *name);
  * Diagnostics name each declaration's file. */
 int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *host,
              ec_Ast **files, size_t nfiles);
+
+/* The value descriptor of type t for vm/show.c: its name, a newline, then
+ * its layout (grammar in check.c). Allocated with A (free with
+ * ec_mem_free_str); NULL when out of memory. */
+char *ec_type_show_desc(ec_Alloc *A, const ec_Type *t);
 
 #endif /* EC_SEMA_CHECK_H */

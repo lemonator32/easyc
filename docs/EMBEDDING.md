@@ -182,6 +182,59 @@ definition of a function declared in a session. Both report a missing
 function as a diagnostic and return `EC_ERR_ARG`. The format is meant for
 people, and it can change between versions.
 
+## Debugging
+
+`ec_set_debug_hook(S, hook, ud)` installs a function that runs as scripts
+execute; `easyc debug` is built on it (`cli/debug.c`). The hook receives an
+`ec_DebugInfo` describing the event: where execution is (file, line,
+function) and the frame depth. There are three kinds of event:
+
+- `EC_DEBUG_LINE`: a source line is about to start. This also happens when a
+  function is entered and on every loop iteration.
+- `EC_DEBUG_RETURN`: a call returned to the middle of its caller's line.
+- `EC_DEBUG_ERROR`: an error was raised and has not yet unwound. The info
+  includes its message and code, and `caught` says whether a `catch` block
+  will handle it.
+
+The depth tells steps apart:
+
+- step into: stop at the next event
+- step over: stop at the next event at the same depth or less
+- step out: stop at the next event at a smaller depth
+
+The hook returns one of:
+
+- `EC_DEBUG_CONTINUE`.
+- `EC_DEBUG_PAUSE`: the run returns `EC_YIELD`, and `ec_resume()` continues
+  from the same point. This lets a host with an event loop (a browser, an
+  editor) keep the program stopped between events.
+- `EC_DEBUG_STOP`: ends the run with `EC_ERR_LIMIT`.
+
+Inside the hook, or while a paused run is suspended, the stack can be
+inspected:
+
+- `ec_debug_depth` and `ec_debug_frame` give each frame's function, file and
+  line.
+- `ec_debug_local` and `ec_debug_global` give each variable's name, type
+  and value, formatted as in the REPL.
+
+Variable tables are only compiled when the state is created with
+`cfg.debug_info = 1`; otherwise frames are listed without variables.
+
+Breakpoints are kept by the host. Two helpers resolve where they can go:
+
+- `ec_debug_code_line` finds the first line with code at or after a line of
+  a loaded file. The file can be named by its last path components.
+- `ec_debug_function_line` gives the first line of a function.
+
+`ec_debug_source` returns a loaded file's text.
+
+The hook must not run scripts: `ec_call` and friends return `EC_ERR_ARG`
+inside it. Without a hook, scripts run in a separate copy of the interpreter
+loop that has no debug checks, so debugging support costs nothing. A hook
+that a native function sets mid-run takes effect for runs that start or
+resume afterwards.
+
 ## What the host provides
 
 A host extends the language for its scripts with four kinds of

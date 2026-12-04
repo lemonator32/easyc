@@ -20,7 +20,22 @@ typedef struct ec_Handler {
     uint32_t target;
     uint32_t slot;
     uint32_t depth;
+    uint32_t catches; /* a try's catch block (else a defer's landing pad: it rethrows) */
 } ec_Handler;
+
+/* A named local variable or parameter, for debuggers (only compiled when
+ * the state was created with ec_Config.debug_info). It is in scope at the
+ * pcs [start, end); its value is at frame slot `slot`, or, if `boxed`, in
+ * the heap object (ec_Dyn) that slot refers to. `desc` describes its type
+ * for vm/show.c (name, newline, layout). */
+typedef struct ec_LocalVar {
+    const char *name;
+    const char *desc;
+    uint32_t    slot;
+    uint32_t    nslots;     /* frame slots it occupies (1 if boxed) */
+    uint32_t    start, end;
+    int         boxed;
+} ec_LocalVar;
 
 typedef struct ec_Func {
     const struct ec_Module *mod;
@@ -34,6 +49,8 @@ typedef struct ec_Func {
     uint32_t    frame_size; /* slots */
     ec_Handler *handlers;
     uint32_t    nhandlers;
+    ec_LocalVar *locals;    /* in order of declaration; NULL without debug info */
+    uint32_t    nlocals;
     int         is_export;
     const char *sig;        /* "R(PP..)" if every parameter and the result can be
                                exchanged with C (see vm/stdlib.h), else NULL */
@@ -84,6 +101,8 @@ struct ec_Module {
     ec_Value         *globals;
     uint32_t          nglobals;
     int32_t           globals_layout;
+    ec_LocalVar      *gvars;      /* its globals (debug info, as for ec_Func.locals) */
+    uint32_t          ngvars;
     uint32_t          host_slots; /* the host's globals come first (api/embed.c) */
     int               layered;    /* a REPL layer (front/ast.h) */
     int               init_state; /* EC_INIT_* */

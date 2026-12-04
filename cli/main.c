@@ -3,6 +3,7 @@
  *
  * Uses only the public API (include/easyc.h) plus the optional host helpers.
  */
+#include "debug.h"
 #include "easyc.h"
 #include "host/host.h"
 #include "term.h"
@@ -37,6 +38,7 @@ typedef struct Options {
     int         gc_stress;
     int         json;      /* check: diagnostics as JSON on stdout */
     const char *name;      /* --name: the file name of source read from stdin */
+    int         debug;     /* debug: compile debug info; quiet error sink on quit */
 } Options;
 
 static void usage(FILE *f) {
@@ -45,6 +47,7 @@ static void usage(FILE *f) {
           "       easyc check [options] <file.ec>   parse and type-check only\n"
           "       easyc repl [options]              interactive session (:help inside)\n"
           "       easyc disasm [options] <file.ec> [function]   show compiled bytecode\n"
+          "       easyc debug [options] <file.ec> [args...]   run under the debugger\n"
           "       easyc --version | --help\n"
           "\n"
           "options:\n"
@@ -109,6 +112,7 @@ static int parse_options(int argc, char **argv, Options *o) {
     o->gc_stress = 0;
     o->json = 0;
     o->name = NULL;
+    o->debug = 0;
 
     for (i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -371,6 +375,10 @@ static ec_State *new_state(const Options *opts) {
     cfg.search_paths = opts->search;
     cfg.nsearch_paths = opts->nsearch;
     cfg.gc_stress = opts->gc_stress;
+    if (opts->debug) {
+        cfg.debug_info = 1;
+        cfg.err = ec_cli_debug_write_err;
+    }
     if (opts->no_io) {
         cfg.out = NULL;       /* print output is discarded */
         cfg.read_file = NULL; /* imports cannot be read */
@@ -481,7 +489,7 @@ static int read_stdin(char **data, size_t *len) {
     return 0;
 }
 
-enum { MODE_CHECK, MODE_RUN, MODE_DISASM };
+enum { MODE_CHECK, MODE_RUN, MODE_DISASM, MODE_DEBUG };
 
 static int cmd_load(int argc, char **argv, int mode) {
     Options o;
@@ -494,6 +502,7 @@ static int cmd_load(int argc, char **argv, int mode) {
     int rest = parse_options(argc, argv, &o);
 
     if (rest < 0) return EXIT_USAGE;
+    o.debug = mode == MODE_DEBUG;
     if (!o.file) {
         fputs("easyc: no input file\n", stderr);
         usage(stderr);
@@ -512,6 +521,10 @@ static int cmd_load(int argc, char **argv, int mode) {
         return EXIT_USAGE;
     }
 
+    if (mode == MODE_DEBUG && strcmp(o.file, "-") == 0) {
+        fputs("easyc: debug reads its commands from standard input: pass a file\n", stderr);
+        return EXIT_USAGE;
+    }
     if (strcmp(o.file, "-") == 0) {
         /* An editor's unsaved buffer: the source comes from stdin, named by --name. */
         if (read_stdin(&src, &len) != 0) {
@@ -570,10 +583,14 @@ static int cmd_load(int argc, char **argv, int mode) {
         int code = 0;
         /* argv[rest..argc) are the program's arguments. */
         ec_set_args(S, argc - rest, (const char *const *)(argv + rest));
-        ec_term_catch_interrupt(S);
-        ec_term_set_running(1);
-        st = ec_run_main(S, m, &code);
-        ec_term_set_running(0);
+        if (mode == MODE_DEBUG) {
+            st = ec_cli_debug(S, m, &code);
+        } else {
+            ec_term_catch_interrupt(S);
+            ec_term_set_running(1);
+            st = ec_run_main(S, m, &code);
+            ec_term_set_running(0);
+        }
         if (st == EC_ERR_RUNTIME || st == EC_ERR_LIMIT || st == EC_ERR_MEMORY) {
             /* The runtime already wrote the message and stack trace to the
              * error sink; the matching diagnostics would only repeat it. */
@@ -854,5 +871,6 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "check") == 0) return cmd_load(argc - 2, argv + 2, MODE_CHECK);
     if (strcmp(cmd, "disasm") == 0) return cmd_load(argc - 2, argv + 2, MODE_DISASM);
     if (strcmp(cmd, "repl") == 0) return cmd_repl(argc - 2, argv + 2);
+    if (strcmp(cmd, "debug") == 0) return cmd_load(argc - 2, argv + 2, MODE_DEBUG);
     return cmd_load(argc - 1, argv + 1, MODE_RUN); /* easyc <file.ec> [args...] */
 }
