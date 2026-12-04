@@ -1,0 +1,12 @@
+# CMake preset build trees
+/build/
+/out/
+
+# Local, per-developer presets
+CMakeUserPresets.json
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store

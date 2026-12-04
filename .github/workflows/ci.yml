@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: ${{ matrix.preset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, preset: windows-msvc }
+          - { os: windows-latest, preset: windows-clang-cl }
+          - { os: macos-latest,   preset: macos-universal }
+          - { os: ubuntu-latest,  preset: linux-gcc }
+          - { os: ubuntu-latest,  preset: linux-clang }
+          - { os: ubuntu-latest,  preset: linux-clang-asan }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - name: Set up MSVC developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }} -DEC_WERROR=ON
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }}
+
+  wasm-emscripten:
+    name: wasm-emscripten
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - uses: mymindstorm/setup-emsdk@v14
+
+      # The Emscripten toolchain file sets node as the CTest emulator.
+      - name: Configure
+        run: cmake --preset wasm-emscripten -DEC_WERROR=ON
+
+      - name: Build
+        run: cmake --build --preset wasm-emscripten
+
+      - name: Test
+        run: ctest --preset wasm-emscripten
+
+  wasm-wasi:
+    name: wasm-wasi
+    runs-on: ubuntu-latest
+    env:
+      WASI_SDK_VERSION: "24"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - name: Install wasi-sdk
+        run: |
+          v="$WASI_SDK_VERSION"
+          curl -fsSL -o wasi-sdk.tar.gz \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${v}/wasi-sdk-${v}.0-x86_64-linux.tar.gz"
+          mkdir -p "$RUNNER_TEMP/wasi-sdk"
+          tar -xzf wasi-sdk.tar.gz -C "$RUNNER_TEMP/wasi-sdk" --strip-components=1
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk" >> "$GITHUB_ENV"
+
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+
+      - name: Configure
+        run: cmake --preset wasm-wasi -DEC_WERROR=ON
+
+      - name: Build
+        run: cmake --build --preset wasm-wasi
+
+      - name: Test
+        run: ctest --preset wasm-wasi

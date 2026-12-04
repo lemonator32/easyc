@@ -1,0 +1,100 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "windows-msvc",
+      "inherits": "base",
+      "displayName": "Windows (MSVC)",
+      "description": "Run from a Visual Studio Developer prompt",
+      "cacheVariables": { "CMAKE_C_COMPILER": "cl" },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    },
+    {
+      "name": "windows-clang-cl",
+      "inherits": "base",
+      "displayName": "Windows (clang-cl)",
+      "description": "Run from a Visual Studio Developer prompt with LLVM on PATH",
+      "cacheVariables": { "CMAKE_C_COMPILER": "clang-cl" },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    },
+    {
+      "name": "macos-universal",
+      "inherits": "base",
+      "displayName": "macOS (arm64 + x86_64)",
+      "cacheVariables": { "CMAKE_OSX_ARCHITECTURES": "arm64;x86_64" },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" }
+    },
+    {
+      "name": "linux-gcc",
+      "inherits": "base",
+      "displayName": "Linux (GCC)",
+      "cacheVariables": { "CMAKE_C_COMPILER": "gcc" }
+    },
+    {
+      "name": "linux-clang",
+      "inherits": "base",
+      "displayName": "Linux (Clang)",
+      "cacheVariables": { "CMAKE_C_COMPILER": "clang" }
+    },
+    {
+      "name": "linux-clang-asan",
+      "inherits": "linux-clang",
+      "displayName": "Linux (Clang, ASan + UBSan)",
+      "cacheVariables": { "EC_SANITIZE": "address,undefined" }
+    },
+    {
+      "name": "wasm-emscripten",
+      "inherits": "base",
+      "displayName": "WebAssembly (Emscripten)",
+      "description": "Requires EMSDK to be set (source emsdk_env first)",
+      "toolchainFile": "$env{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake"
+    },
+    {
+      "name": "wasm-wasi",
+      "inherits": "base",
+      "displayName": "WebAssembly (WASI)",
+      "description": "Requires WASI_SDK_PATH; tests run under wasmtime",
+      "toolchainFile": "$env{WASI_SDK_PATH}/share/cmake/wasi-sdk.cmake",
+      "cacheVariables": {
+        "CMAKE_CROSSCOMPILING_EMULATOR": "wasmtime;run;--dir=${sourceDir}"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "windows-msvc", "configurePreset": "windows-msvc" },
+    { "name": "windows-clang-cl", "configurePreset": "windows-clang-cl" },
+    { "name": "macos-universal", "configurePreset": "macos-universal" },
+    { "name": "linux-gcc", "configurePreset": "linux-gcc" },
+    { "name": "linux-clang", "configurePreset": "linux-clang" },
+    { "name": "linux-clang-asan", "configurePreset": "linux-clang-asan" },
+    { "name": "wasm-emscripten", "configurePreset": "wasm-emscripten" },
+    { "name": "wasm-wasi", "configurePreset": "wasm-wasi" }
+  ],
+  "testPresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    { "name": "windows-msvc", "inherits": "base", "configurePreset": "windows-msvc" },
+    { "name": "windows-clang-cl", "inherits": "base", "configurePreset": "windows-clang-cl" },
+    { "name": "macos-universal", "inherits": "base", "configurePreset": "macos-universal" },
+    { "name": "linux-gcc", "inherits": "base", "configurePreset": "linux-gcc" },
+    { "name": "linux-clang", "inherits": "base", "configurePreset": "linux-clang" },
+    { "name": "linux-clang-asan", "inherits": "base", "configurePreset": "linux-clang-asan" },
+    { "name": "wasm-emscripten", "inherits": "base", "configurePreset": "wasm-emscripten" },
+    { "name": "wasm-wasi", "inherits": "base", "configurePreset": "wasm-wasi" }
+  ]
+}

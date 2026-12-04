@@ -1,0 +1,163 @@
+# EasyC
+
+**C-inspired programming, without the headaches.**
+
+![Photo of Easy-E holding The C Programming Language book](https://github.com/user-attachments/assets/175e5f39-f78e-492d-b1e0-013e85893023)
+
+**EasyC** is a small, statically typed, interpreted programming language inspired by C. It uses traditional C-style syntax and keeps C's straightforward feel, but chooses safer behavior where that helps: garbage collection by default, checked pointers and arrays, explicit conversions, and useful errors instead of undefined behavior. EasyC is not source-compatible with C and does not keep C's programming model. C-like syntax does not mean C-like behavior.
+
+EasyC is aimed first at **scripting and extending native applications**: a statically typed, C-inspired language that C developers can embed without learning a radically different syntax such as Lua's. It is also meant for education and tinkering. The runtime and C API are designed together as first-class parts of the project; resource limits and host-provided functionality are part of that direction. EasyC is not meant to replace C, Go, or Rust.
+
+> **Project status:** EasyC is in early development. The build system, CI matrix, public API skeleton, allocator, diagnostics, and test harness are in place (milestone 0), but the interpreter cannot run programs yet. The specification is a draft proposal, and claims about usability, performance, and advantages over other embeddable languages are unvalidated until a runnable interpreter and a small embedded host example exist.
+
+## What is kept from C, and what is different
+
+**Familiar from C:** declarations (`int f(int a)`, `Player *p`), expressions and operators, control flow, structs and enums, explicit types, function pointers, and a C embedding API.
+
+**Different from C:**
+
+- Garbage collection by default, with `defer` for explicit resource cleanup and optional arena allocation. GC-managed objects cannot be freed manually.
+- Pointers are checked: dereferencing `NULL` is a runtime error, and there is no pointer arithmetic. Arrays and slices are bounds-checked.
+- No implicit narrowing conversions, silent integer overflow, or uninitialized variables.
+- Immutable UTF-8 strings, slices, and dynamic arrays.
+- No header files or preprocessor; modules use `import` and `export`.
+- Macros, generics, sum/tuple/intersection types, closures, and methods are deferred.
+
+## Highlights
+
+- Traditional C-style syntax with safer semantics
+- Static types, with checked casts and runtime errors instead of undefined behavior
+- Garbage collection with `defer`, explicit resources, and optional arenas
+- Embedding-first design: a small runtime, a stable C API, native function and type registration, and resource limits
+- The CLI is a thin wrapper over the same runtime that applications embed
+
+## Example
+
+The following syntax is from the draft language specification:
+
+```c
+struct Player {
+    string name;
+    int health;
+    int max_health;
+};
+
+void damage_player(Player *player, int damage) {
+    player->health -= damage;
+    if (player->health < 0) {
+        player->health = 0;
+    }
+}
+
+int main() {
+    Player player = { .name = "Alice", .health = 100, .max_health = 100 };
+    damage_player(&player, 25);
+    print("%s has %d health", player.name, player.health);
+    return 0;
+}
+```
+
+A host application embeds the same runtime through the C API (draft sketch):
+
+```c
+ec_State *S = ec_new(NULL);
+ec_register_native(S, "void print_message(string msg)", native_print_message, NULL);
+
+ec_Module *m;
+if (ec_load_file(S, "script.ec", &m) == EC_OK) {
+    ec_run_main(S, m, NULL);
+}
+ec_free(S);
+```
+
+## Language specification
+
+The complete draft specification is available in [`docs/EasyC Language Specification.md`](docs/EasyC%20Language%20Specification.md).
+
+Topics covered include:
+
+- Lexical structure and literals
+- Built-in types and type declarations
+- Lexical structure, built-in types, and declarators
+- Pointers, arrays, slices, dynamic arrays, strings, structs, and enums
+- Memory management: garbage collection, `defer` and resources, and arenas
+- Declarations, functions, function pointers, and `typedef`
+- Expressions and checked casts
+- Statements, errors, and modules
+- The embedding model
+- Deferred features
+
+## Implementation plan
+
+The plan for the embeddable C library, the `easyc` CLI, and the REPL is in [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md). It targets Windows, macOS, Linux, and WebAssembly.
+
+## Design goals
+
+- Make embedding in a native application a first-class use case, with a small runtime and a straightforward C API.
+- Prefer familiar C syntax unless a change meaningfully improves safety or simplicity.
+- Use safer defaults while allowing explicit control where it is useful.
+- Prefer static checking and explicit conversions.
+- Make invalid memory access, integer overflow, and failed conversions produce errors instead of undefined behavior.
+- Provide a compact runtime with resource limits and clear host integration.
+- Make EasyC approachable for education and tinkering.
+- Keep the language small and independent from C source compatibility.
+
+## Non-goals
+
+- EasyC is not source-compatible with C, and is not a replacement for C or a general-purpose systems language.
+- EasyC does not expose unchecked memory access or raw pointers to scripts.
+- EasyC does not have a preprocessor, header files, inline assembly, classes, or a complex ownership system.
+- EasyC does not currently have generics, macros, or namespaces; these are deferred.
+- Checked operations alone are not a security sandbox for untrusted scripts.
+
+## Building
+
+You need CMake 3.21 or later, Ninja, and a C11 compiler. Pick the preset for your platform:
+
+```sh
+cmake --preset linux-gcc          # or linux-clang, macos-universal, windows-msvc, ...
+cmake --build --preset linux-gcc
+ctest --preset linux-gcc
+```
+
+On Windows, run the `windows-msvc` and `windows-clang-cl` presets from a Visual Studio Developer prompt. The WebAssembly presets need extra tools: `wasm-emscripten` needs `EMSDK` to be set, and `wasm-wasi` needs `WASI_SDK_PATH` to be set and `wasmtime` on `PATH`. Build output goes to `build/<preset>/`.
+
+CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as errors and runs the test suite on each.
+
+## Repository layout
+
+```text
+.
+├── include/easyc.h     # public C API (the only installed header)
+├── src/
+│   ├── core/           # allocator, checked math, diagnostics
+│   ├── api/            # implementation of easyc.h
+│   └── host/           # optional desktop helpers: file loading, stdio
+├── cli/                # the easyc command-line tool
+├── tests/
+│   ├── unit/           # internal unit tests
+│   ├── api/            # public API tests
+│   ├── runner/         # golden-test runner
+│   └── lang/           # golden .ec tests
+├── .github/workflows/ # CI matrix: every preset, warnings as errors
+├── docs/
+│   ├── EasyC Language Specification.md
+│   └── IMPLEMENTATION_PLAN.md
+├── CMakeLists.txt
+└── CMakePresets.json
+```
+
+## Contributing
+
+Contributions are welcome. For now, the most useful contributions include:
+
+- Reviewing and improving the draft language specification
+- Proposing syntax or semantic changes
+- Identifying ambiguities or unsafe edge cases
+- Designing the parser, interpreter, runtime, or embedding API
+
+Open an issue to discuss significant language or implementation changes before submitting a pull request.
+
+## License
+
+EasyC is available under the [MIT License](LICENSE).
