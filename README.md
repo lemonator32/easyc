@@ -233,7 +233,7 @@ cmake --preset linux-gcc-release && cmake --build --preset linux-gcc-release
 python3 bench/run.py
 ```
 
-[`bench/README.md`](bench/README.md) has the current numbers and the optimizations behind them. EasyC has not been compared with other embeddable languages yet.
+[`bench/README.md`](bench/README.md) has the current numbers and the optimizations behind them. It also compares EasyC with Lua, Wren and Janet on the same programs: overall about as fast as Lua, and faster than Janet and Wren, on these six benchmarks.
 
 CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as errors and runs the test suite on each.
 
