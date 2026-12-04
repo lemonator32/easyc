@@ -443,6 +443,69 @@ static ec_Value *deref(const ec_Value *p, uint32_t n, ErrInfo *E) {
     return &d->data[off];
 }
 
+/* ---- byte images (to_bytes, from_bytes; docs/SERIALIZATION.md) ---------------------- */
+
+static unsigned cimage_width(char k) {
+    switch (k) {
+    case 'b': case 'a': case 'y': return 1;
+    case 'h': case 't': return 2;
+    case 'l': case 'U': case 'd': return 8;
+    default: return 4; /* i u c e f */
+    }
+}
+
+/* Store a field's value as little-endian bytes. */
+static void ec_cimage_put(char k, ec_Value v, unsigned char *p) {
+    uint64_t bits;
+    unsigned n = cimage_width(k), i;
+    if (k == 'f') {
+        uint32_t b32;
+        memcpy(&b32, &v.f32, 4);
+        bits = b32;
+    } else if (k == 'd') {
+        memcpy(&bits, &v.f64, 8);
+    } else {
+        bits = v.u;
+    }
+    for (i = 0; i < n; i++) p[i] = (unsigned char)(bits >> (8 * i));
+}
+
+/* A field's value from little-endian bytes, normalized as the VM keeps it. */
+static ec_Value ec_cimage_get(char k, const unsigned char *p) {
+    ec_Value v;
+    uint64_t bits = 0;
+    unsigned n = cimage_width(k), i;
+    for (i = 0; i < n; i++) bits |= (uint64_t)p[i] << (8 * i);
+    v.u = 0;
+    switch (k) {
+    case 'a': v.i = (int8_t)bits; break;
+    case 'h': v.i = (int16_t)bits; break;
+    case 'i': case 'e': v.i = (int32_t)(uint32_t)bits; break;
+    case 'f': {
+        uint32_t b32 = (uint32_t)bits;
+        memcpy(&v.f32, &b32, 4);
+        break;
+    }
+    case 'd': memcpy(&v.f64, &bits, 8); break;
+    default: v.u = bits; break; /* unsigned, bool, char, long */
+    }
+    return v;
+}
+
+/* May a field hold this decoded value? */
+static int ec_cimage_valid(char k, ec_Value v, const ec_EnumInfo *en) {
+    uint32_t i;
+    switch (k) {
+    case 'b': return v.u <= 1;
+    case 'c': return v.u <= 0x10FFFF && (v.u < 0xD800 || v.u > 0xDFFF);
+    case 'e':
+        for (i = 0; i < en->count; i++)
+            if (en->values[i] == v.i) return 1;
+        return 0;
+    default: return 1;
+    }
+}
+
 /* ---- error reporting ----------------------------------------------------------------- */
 
 static void frame_pos(const ec_Frame *f, uint32_t pc, uint32_t *line, uint32_t *col) {

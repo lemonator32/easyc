@@ -1,7 +1,7 @@
 // Type declarations for easyc.mjs.
 
-/** Values that cross between JavaScript and EasyC. */
-export type EasyCValue = boolean | number | bigint | string;
+/** Values that cross between JavaScript and EasyC. Bytes values are Uint8Arrays. */
+export type EasyCValue = boolean | number | bigint | string | Uint8Array;
 
 export interface EasyCOptions {
     /** Cap on the bytes the state allocates (0 or omitted: unlimited). */

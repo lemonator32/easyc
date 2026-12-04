@@ -76,6 +76,7 @@ typedef struct Checker {
     ec_Type     *ty;      /* builtin types, indexed by kind (arena: outlive the checker) */
     ec_Type     *error_ty;    /* struct error */
     ec_Type     *sb_ty;       /* struct StringBuilder */
+    ec_Type     *bb_ty;       /* struct BytesBuilder */
     ec_Type     *arena_ty;    /* Arena: a built-in handle type (docs/ARENAS.md) */
     ec_PtrMap    host;        /* the host's declarations: interned name -> ec_Sym */
     Unit        *units;
@@ -194,7 +195,7 @@ static int init_builtin_types(Checker *C) {
         {TY_U16, "uint16"},    {TY_U32, "uint"},   {TY_U64, "ulong"},     {TY_F32, "float"},
         {TY_F64, "double"},    {TY_CHAR, "char"},  {TY_STRING, "string"},
         {TY_UNTYPED_INT, "integer constant"},     {TY_UNTYPED_FLOAT, "floating-point constant"},
-        {TY_NULL, "NULL"},     {TY_SBUF, "<buffer>"},
+        {TY_NULL, "NULL"},     {TY_SBUF, "<buffer>"}, {TY_BYTES, "Bytes"},
     };
     size_t i;
     C->ty = (ec_Type *)alloc(C, TY__BUILTIN_COUNT * sizeof *C->ty);
@@ -204,7 +205,8 @@ static int init_builtin_types(Checker *C) {
         t->kind = names[i].k;
         t->name = names[i].name;
         t->slots = names[i].k == TY_VOID ? 0 : 1;
-        t->plain = names[i].k != TY_STRING && names[i].k != TY_NULL && names[i].k != TY_SBUF;
+        t->plain = names[i].k != TY_STRING && names[i].k != TY_NULL && names[i].k != TY_SBUF &&
+                   names[i].k != TY_BYTES;
         t->state = 2;
     }
     return 1;
@@ -228,6 +230,11 @@ static ec_Type *builtin_for_tok(Checker *C, ec_TokKind k) {
     case TK_KW_DOUBLE: return ty(C, TY_F64);
     default: return NULL;
     }
+}
+
+/* string and Bytes share their representation and their read operations. */
+static int is_strlike(const ec_Type *t) {
+    return t->kind == TY_STRING || t->kind == TY_BYTES;
 }
 
 static int is_scalar(const ec_Type *t) {
@@ -270,6 +277,8 @@ static const struct {
     {"max", BI_MAX},
     {"clamp", BI_CLAMP},
     {"sb_appendf", BI_SB_APPENDF},
+    {"to_bytes", BI_TO_BYTES},
+    {"from_bytes", BI_FROM_BYTES},
     {"__repl_show", BI_REPL_SHOW},
     {"__repl_typeof", BI_REPL_TYPEOF},
 };
@@ -319,7 +328,8 @@ static ec_Type *builtin_struct(Checker *C, const char *name, const char *const *
 }
 
 int ec_check_is_builtin(const char *name) {
-    static const char *const others[] = {"error", "StringBuilder", "Arena", "M_PI", "M_E"};
+    static const char *const others[] = {"error", "StringBuilder", "BytesBuilder", "Bytes", "Arena",
+                                         "M_PI", "M_E"};
     size_t i;
     for (i = 0; i < sizeof builtin_funcs / sizeof builtin_funcs[0]; i++)
         if (strcmp(builtin_funcs[i].name, name) == 0) return 1;
@@ -354,6 +364,12 @@ static void declare_builtins(Checker *C) {
         st[0] = ty(C, TY_SBUF);
         C->error_ty = builtin_struct(C, "error", en, et, 3);
         C->sb_ty = builtin_struct(C, "StringBuilder", sn, st, 1);
+        C->bb_ty = builtin_struct(C, "BytesBuilder", sn, st, 1);
+        {
+            ec_Sym *bs = put_builtin(C, SYM_TYPE, "Bytes");
+            if (bs) bs->type = ty(C, TY_BYTES);
+            else C->arena->oom = 1;
+        }
         C->arena_ty = make_type(C, TY_STRUCT);
         if (C->arena_ty) {
             ec_Sym *as = put_builtin(C, SYM_TYPE, "Arena");
@@ -363,7 +379,7 @@ static void declare_builtins(Checker *C) {
             if (as) as->type = C->arena_ty;
             if (!as || !C->arena_ty->name) C->arena_ty = NULL;
         }
-        if (!C->error_ty || !C->sb_ty || !C->arena_ty) C->arena->oom = 1;
+        if (!C->error_ty || !C->sb_ty || !C->bb_ty || !C->arena_ty) C->arena->oom = 1;
     }
     {
         static const struct {
@@ -1507,7 +1523,8 @@ static int op_allowed(ec_TokKind op, const ec_Type *t) {
         return ec_ty_is_int(t) || t->kind == TY_UNTYPED_INT;
     case TK_EQ: case TK_NE:
         return ec_ty_is_numeric(t) || ec_ty_is_untyped(t) || t->kind == TY_BOOL ||
-               t->kind == TY_CHAR || t->kind == TY_STRING || t->kind == TY_ENUM ||
+               t->kind == TY_CHAR || t->kind == TY_STRING || t->kind == TY_BYTES ||
+               t->kind == TY_ENUM ||
                (t->kind == TY_STRUCT && t->plain) || t->kind == TY_PTR || t->kind == TY_FUNC ||
                t->kind == TY_NULL;
     case TK_LT: case TK_LE: case TK_GT: case TK_GE:
@@ -1528,6 +1545,9 @@ static void report_bad_operands(Checker *C, ec_Expr *e, ec_TokKind op, const ec_
         error_at(C, e->span, "'%%' requires integer operands, not '%s'", n.s);
     } else if (t->kind == TY_STRING && op != TK_PLUS) {
         error_at(C, e->span, "operator '%s' cannot be applied to strings", op_name(op));
+    } else if (t->kind == TY_BYTES) {
+        error_at(C, e->span, "operator '%s' cannot be applied to Bytes%s", op_name(op),
+                 op == TK_PLUS ? " (join them with a BytesBuilder)" : "");
     } else if (t->kind == TY_PTR && (op == TK_PLUS || op == TK_MINUS)) {
         error_at(C, e->span, "pointer arithmetic is not supported; use an array or slice "
                              "index instead");
@@ -1834,6 +1854,12 @@ static int check_assignable(Checker *C, ec_Expr *e, const char *what) {
                      what);
             return 0;
         }
+        if (xt->kind == TY_BYTES) {
+            error_at(C, e->span, "cannot %s a byte of Bytes: Bytes are immutable (build them "
+                                 "with a BytesBuilder)",
+                     what);
+            return 0;
+        }
         return check_assignable(C, e->u.index.x, what);
     }
     default:
@@ -1845,6 +1871,7 @@ static int check_assignable(Checker *C, ec_Expr *e, const char *what) {
 }
 
 static int check_init(Checker *C, ec_InitList *il, ec_Type *t, ec_Span sp);
+static int need_plain(Checker *C, ec_Type *t, ec_Span sp, const char *what);
 
 static ec_Type *check_ident(Checker *C, ec_Expr *e) {
     const char *name = e->u.ident.name;
@@ -2000,8 +2027,8 @@ static ec_Type *check_format_call(Checker *C, ec_Expr *e, size_t first, const ch
                 TN tn = tname(at);
                 default_type(C, ap);
                 error_at(C, (*ap)->span, "'%%s' expects a string or bool but the argument is "
-                                         "'%s'",
-                         tn.s);
+                                         "'%s'%s",
+                         tn.s, at->kind == TY_BYTES ? " (format it with bytes_to_hex)" : "");
             }
             break;
         case 'c':
@@ -2051,6 +2078,10 @@ static ec_Type *sig_type(Checker *C, char c) {
     case 'W': return ptr_to(C, C->sb_ty, 0);
     case 'w': return ptr_to(C, C->sb_ty, 1);
     case 'A': return ptr_to(C, C->arena_ty, 0);
+    case 'B': return ty(C, TY_BYTES);
+    case 'X': return ptr_to(C, C->bb_ty, 0);
+    case 'x': return ptr_to(C, C->bb_ty, 1);
+    case 'T': return ptr_to(C, ty(C, TY_STRING), 0);
     default: return err_ty(C);
     }
 }
@@ -2139,6 +2170,7 @@ static int check_index_arg(Checker *C, ec_Expr **ap, const char *what) {
 /* __repl_show(e) formats e's value at run time from a descriptor of its type
  * (vm/show.c), preceded by the type name and a newline:
  *   scalars   a h i l (int8..long) y t u U (byte..ulong) f d b c s
+ *             x (Bytes)
  *   enum      e N : (name = value ,)*
  *   struct    { Name ; (field : D ,)* }   recursion: @k ; (the k-th enclosing struct, 0 = innermost)
  *   arrays    [N] D (fixed)   [] D (slice)   [.] D (dynamic)
@@ -2181,6 +2213,7 @@ static void describe(DescBuf *C, const ec_Type *t, DescBuf *v, const ec_Type **s
     case TY_BOOL: desc_puts(C, v, "b"); return;
     case TY_CHAR: desc_puts(C, v, "c"); return;
     case TY_STRING: desc_puts(C, v, "s"); return;
+    case TY_BYTES: desc_puts(C, v, "x"); return;
     case TY_FUNC: desc_puts(C, v, "F"); return;
     case TY_SBUF: desc_puts(C, v, "B"); return;
     case TY_ENUM:
@@ -2349,6 +2382,33 @@ static ec_Type *check_builtin_call(Checker *C, ec_Expr *e, ec_Builtin b, const c
             return set_type(e, err_ty(C));
         return set_type(e, ty(C, TY_VOID));
     }
+    case BI_TO_BYTES:
+        if (!check_args_count(C, e, name, 1, 1)) return set_type(e, err_ty(C));
+        t = check_expr(C, &args[0]);
+        if (is_err(t)) return set_type(e, err_ty(C));
+        default_type(C, &args[0]);
+        t = args[0]->type;
+        if (!need_plain(C, t, args[0]->span, "to_bytes")) return set_type(e, err_ty(C));
+        return set_type(e, ty(C, TY_BYTES));
+    case BI_FROM_BYTES: {
+        ec_Type *pt;
+        if (!check_args_count(C, e, name, 2, 2)) return set_type(e, err_ty(C));
+        if (!check_expr_to(C, &args[0], ty(C, TY_BYTES), "in argument 1 of 'from_bytes'")) {
+            check_expr(C, &args[1]);
+            return set_type(e, err_ty(C));
+        }
+        pt = check_expr(C, &args[1]);
+        if (is_err(pt)) return set_type(e, err_ty(C));
+        if (pt->kind != TY_PTR || pt->cnst) {
+            TN n = tname(pt);
+            error_at(C, args[1]->span, "from_bytes needs a pointer to the value to fill "
+                                       "(from_bytes(data, &value)), not '%s'%s",
+                     n.s, pt->kind == TY_PTR ? " (it points to const)" : "");
+            return set_type(e, err_ty(C));
+        }
+        if (!need_plain(C, pt->elem, args[1]->span, "from_bytes")) return set_type(e, err_ty(C));
+        return set_type(e, ty(C, TY_BOOL));
+    }
     case BI_ABS:
         if (!check_args_count(C, e, name, 1, 1)) return set_type(e, err_ty(C));
         return set_type(e, check_numeric_args(C, e, 1, name));
@@ -2368,7 +2428,9 @@ static ec_Type *check_builtin_call(Checker *C, ec_Expr *e, ec_Builtin b, const c
               t->kind == TY_STRING)) {
             TN n = tname(t);
             error_at(C, args[0]->span, "to_string cannot format a value of type '%s'%s", n.s,
-                     t->kind == TY_ENUM ? " (cast enum values with (int))" : "");
+                     t->kind == TY_ENUM    ? " (cast enum values with (int))"
+                     : t->kind == TY_BYTES ? " (use bytes_to_hex)"
+                                           : "");
             return set_type(e, err_ty(C));
         }
         return set_type(e, ty(C, TY_STRING));
@@ -2541,7 +2603,7 @@ static ec_Type *check_member(Checker *C, ec_Expr *e) {
         }
         return set_type(e, err_ty(C));
     }
-    if ((is_array_like(t) || t->kind == TY_STRING) && strcmp(name, "len") == 0) {
+    if ((is_array_like(t) || is_strlike(t)) && strcmp(name, "len") == 0) {
         e->u.member.field = -1;
         if (t->kind == TY_ARRAY) set_int_const(e, t->len);
         else if (t->kind == TY_STRING && e->u.member.x->cv.kind == CV_STR)
@@ -2550,7 +2612,7 @@ static ec_Type *check_member(Checker *C, ec_Expr *e) {
     }
     {
         TN n = tname(t);
-        if (is_array_like(t) || t->kind == TY_STRING)
+        if (is_array_like(t) || is_strlike(t))
             error_at(C, e->u.member.name_span, "'%s' has no member named '%s' (only '.len')", n.s,
                      name);
         else
@@ -2564,7 +2626,7 @@ static ec_Type *check_index(Checker *C, ec_Expr *e) {
     int ok = check_index_arg(C, &e->u.index.idx, "an array index");
     ec_Expr *idx = e->u.index.idx;
     if (is_err(t) || !ok) return set_type(e, err_ty(C));
-    if (is_array_like(t) || t->kind == TY_STRING) {
+    if (is_array_like(t) || is_strlike(t)) {
         if (idx->cv.kind == CV_INT) {
             int neg = ec_ty_is_signed(idx->type) && (int64_t)idx->cv.bits < 0;
             if (neg || (t->kind == TY_ARRAY && idx->cv.bits >= t->len)) {
@@ -2574,7 +2636,7 @@ static ec_Type *check_index(Checker *C, ec_Expr *e) {
                 return set_type(e, err_ty(C));
             }
         }
-        if (t->kind == TY_STRING) return set_type(e, ty(C, TY_U8));
+        if (is_strlike(t)) return set_type(e, ty(C, TY_U8));
         return set_type(e, t->elem);
     }
     {
@@ -2591,7 +2653,7 @@ static ec_Type *check_slice(Checker *C, ec_Expr *e) {
     if (e->u.slice.lo) ok &= check_index_arg(C, &e->u.slice.lo, "a slice bound");
     if (e->u.slice.hi) ok &= check_index_arg(C, &e->u.slice.hi, "a slice bound");
     if (is_err(t) || !ok) return set_type(e, err_ty(C));
-    if (t->kind == TY_STRING) return set_type(e, t);
+    if (is_strlike(t)) return set_type(e, t);
     if (t->kind == TY_ARRAY) {
         int ro = 0;
         if (lvalue_info(e->u.slice.x, &ro)) mark_addr_taken(e->u.slice.x);
@@ -2772,35 +2834,17 @@ static ec_Type *check_assign(Checker *C, ec_Expr *e) {
     return set_type(e, lt);
 }
 
-/* C size and alignment of a plain-data type (spec 3.8). */
-static void c_layout(const ec_Type *t, uint64_t *size, uint64_t *align) {
-    size_t i;
-    switch (t->kind) {
-    case TY_BOOL: case TY_I8: case TY_U8: *size = *align = 1; return;
-    case TY_I16: case TY_U16: *size = *align = 2; return;
-    case TY_I32: case TY_U32: case TY_CHAR: case TY_F32: case TY_ENUM: *size = *align = 4; return;
-    case TY_I64: case TY_U64: case TY_F64: *size = *align = 8; return;
-    case TY_ARRAY: {
-        uint64_t es, ea;
-        c_layout(t->elem, &es, &ea);
-        *size = es * t->len;
-        *align = ea;
-        return;
+/* Is t plain data (spec 3.8)? Reports an error naming `what` if not. */
+static int need_plain(Checker *C, ec_Type *t, ec_Span sp, const char *what) {
+    if (t->kind == TY_STRUCT) resolve_struct(C, t);
+    if (!t->plain || t->kind == TY_VOID) {
+        TN n = tname(t);
+        error_at(C, sp, "%s needs a plain-data type (numbers, bool, char, enums and "
+                        "structs or arrays of those), not '%s'",
+                 what, n.s);
+        return 0;
     }
-    case TY_STRUCT: {
-        uint64_t off = 0, maxa = 1;
-        for (i = 0; i < t->nfields; i++) {
-            uint64_t fs, fa;
-            c_layout(t->fields[i].type, &fs, &fa);
-            off = (off + fa - 1) / fa * fa + fs;
-            if (fa > maxa) maxa = fa;
-        }
-        *size = (off + maxa - 1) / maxa * maxa;
-        *align = maxa;
-        return;
-    }
-    default: *size = *align = 0; return;
-    }
+    return 1;
 }
 
 static ec_Type *check_sizeof(Checker *C, ec_Expr *e) {
@@ -2811,15 +2855,8 @@ static ec_Type *check_sizeof(Checker *C, ec_Expr *e) {
         return set_type(e, err_ty(C));
     }
     if (is_err(t)) return set_type(e, t);
-    if (t->kind == TY_STRUCT) resolve_struct(C, t);
-    if (!t->plain || t->kind == TY_VOID) {
-        TN n = tname(t);
-        error_at(C, e->span, "sizeof needs a plain-data type (numbers, bool, char, enums and "
-                             "structs or arrays of those), not '%s'",
-                 n.s);
-        return set_type(e, err_ty(C));
-    }
-    c_layout(t, &size, &align);
+    if (!need_plain(C, t, e->span, "sizeof")) return set_type(e, err_ty(C));
+    ec_ty_c_layout(t, &size, &align);
     set_int_const(e, size);
     return set_type(e, ty(C, TY_UNTYPED_INT));
 }
@@ -3337,11 +3374,12 @@ static void check_foreach(Checker *C, ec_Stmt *s) {
     if (!is_err(it)) {
         if (it->kind == TY_ARRAY || it->kind == TY_DYNARRAY || it->kind == TY_SLICE) elem = it->elem;
         else if (it->kind == TY_STRING) elem = ty(C, TY_CHAR);
+        else if (it->kind == TY_BYTES) elem = ty(C, TY_U8);
         else {
             TN n = tname(it);
             error_at(C, s->u.foreach.iter->span,
-                     "cannot iterate over '%s' (for-each needs an array, a dynamic array or a "
-                     "string)",
+                     "cannot iterate over '%s' (for-each needs an array, a dynamic array, a "
+                     "string or Bytes)",
                      n.s);
         }
     }

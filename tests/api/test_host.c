@@ -196,6 +196,105 @@ done:
     ec_free(S);
 }
 
+/* to_bytes produces the host's own C layout (on little-endian hosts), and
+ * Bytes cross the API as their own type, never as text. */
+typedef struct SavedRec {
+    bool     on;
+    int32_t  id;
+    double   score;
+    uint32_t ch;
+    int32_t  kind;
+    struct { uint8_t b; int16_t s; } in[2];
+    float    f;
+    int64_t  big;
+} SavedRec;
+
+static SavedRec g_saved;
+static int   g_saved_n = -1;
+
+static ec_Status nat_save_slot(ec_State *S, void *ud) {
+    size_t n = 0;
+    const void *p = ec_to_bytes(S, 1, &n);
+    (void)ud;
+    if (ec_type_of(S, 1) != EC_TYPE_BYTES) return ec_throw(S, 1, "not Bytes");
+    if (n != sizeof g_saved) return ec_throw(S, 2, "%zu bytes", n);
+    memcpy(&g_saved, p, sizeof g_saved);
+    g_saved_n = (int)ec_to_int(S, 0);
+    /* the same value is not a string */
+    if (ec_to_string(S, 1, &n)[0] != '\0' || n != 0) return ec_throw(S, 3, "read as text");
+    return EC_OK;
+}
+
+static ec_Status nat_load_slot(ec_State *S, void *ud) {
+    SavedRec v = g_saved;
+    (void)ud;
+    v.id += 1;
+    return ec_push_bytes(S, &v, sizeof v);
+}
+
+EC_TEST(host_bytes) {
+    const char *src =
+        "enum Kind { SMALL = 1, LARGE = 70000 };\n"
+        "struct Inner { byte b; int16 s; };\n"
+        "struct Rec { bool on; int id; double score; char c; Kind k; Inner in[2]; float f; long big; };\n"
+        "export int roundtrip() {\n"
+        "    Rec r = { .on = true, .id = 41, .score = 2.5, .c = 'x', .k = LARGE,\n"
+        "              .in = { {1, -1}, {255, 300} }, .f = 0.5, .big = -7 };\n"
+        "    save_slot(3, to_bytes(r));\n"
+        "    Rec back;\n"
+        "    if (!from_bytes(load_slot(), &back)) return -1;\n"
+        "    return back.id + back.in[1].s;\n"
+        "}\n"
+        "export int count(Bytes b) { return b.len; }\n"
+        "export Bytes echo(Bytes b) { return b; }\n";
+    Sink out;
+    ec_State *S = new_state(&out, 0, EC_LIMIT_ERROR);
+    ec_Module *m;
+    size_t n = 0;
+    const unsigned char *p;
+    if (!S) return;
+    EC_CHECK_EQ_I(sizeof(SavedRec), 48);
+    EC_CHECK_EQ_I(ec_register_native(S, "void save_slot(int n, Bytes data)", nat_save_slot, NULL),
+                  EC_OK);
+    EC_CHECK_EQ_I(ec_register_native(S, "Bytes load_slot()", nat_load_slot, NULL), EC_OK);
+    m = load(t, S, "bytes.ec", src);
+    if (!m) goto done;
+    EC_CHECK_EQ_I(ec_call(S, m, "roundtrip", 0), EC_OK);
+    EC_CHECK_EQ_I(ec_to_int(S, -1), 42 + 300);
+    ec_pop(S, 1);
+    EC_CHECK_EQ_I(g_saved_n, 3);
+    EC_CHECK(g_saved.on && g_saved.id == 41 && g_saved.score == 2.5 && g_saved.ch == 'x');
+    EC_CHECK(g_saved.kind == 70000 && g_saved.in[0].b == 1 && g_saved.in[0].s == -1);
+    EC_CHECK(g_saved.in[1].b == 255 && g_saved.in[1].s == 300);
+    EC_CHECK(g_saved.f == 0.5f && g_saved.big == -7);
+
+    /* Bytes from the host, with NUL and high bytes, and back */
+    EC_CHECK_EQ_I(ec_push_bytes(S, "a\0\xff", 3), EC_OK);
+    EC_CHECK_EQ_I(ec_type_of(S, -1), EC_TYPE_BYTES);
+    EC_CHECK_EQ_I(ec_call(S, m, "echo", 1), EC_OK);
+    p = (const unsigned char *)ec_to_bytes(S, -1, &n);
+    EC_CHECK(n == 3 && p[0] == 'a' && p[1] == 0 && p[2] == 0xff);
+    EC_CHECK_EQ_I(ec_call(S, m, "count", 1), EC_OK);
+    EC_CHECK_EQ_I(ec_to_int(S, -1), 3);
+    ec_pop(S, 1);
+    EC_CHECK_EQ_I(ec_push_bytes(S, NULL, 0), EC_OK);
+    EC_CHECK_EQ_I(ec_call(S, m, "count", 1), EC_OK);
+    EC_CHECK_EQ_I(ec_to_int(S, -1), 0);
+    ec_pop(S, 1);
+    EC_CHECK_EQ_I(ec_push_bytes(S, NULL, 1), EC_ERR_ARG);
+    /* a string is not Bytes, and an int reads as no bytes */
+    EC_CHECK_EQ_I(ec_push_cstring(S, "abc"), EC_OK);
+    EC_CHECK_EQ_I(ec_call(S, m, "count", 1), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "argument 1 of 'count' must be 'Bytes', not a string"));
+    EC_CHECK_EQ_I(ec_push_int(S, 5), EC_OK);
+    ec_to_bytes(S, -1, &n);
+    EC_CHECK_EQ_I(n, 0);
+    ec_pop(S, 1);
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+done:
+    ec_free(S);
+}
+
 /* Every kind of member, with C padding between them. */
 typedef struct Mixed {
     uint8_t  b;
@@ -1189,6 +1288,7 @@ EC_TEST(host_memory_limit) {
 static const ectest_case cases[] = {
     {"host_struct_values_and_pointers", host_struct_values_and_pointers},
     {"host_struct_in_arena", host_struct_in_arena},
+    {"host_bytes", host_bytes},
     {"host_struct_layout", host_struct_layout},
     {"host_struct_registration_errors", host_struct_registration_errors},
     {"host_handles", host_handles},

@@ -16,9 +16,9 @@ const OK = 0, ERR_LOAD = 1, ERR_RUNTIME = 2, ERR_MEMORY = 3, ERR_LIMIT = 4, ERR_
 const STATUS_NAMES = ['ok', 'load', 'runtime', 'memory', 'limit', 'arg', 'yield', 'incomplete'];
 
 // ec_ValueType
-const T_NONE = 0, T_BOOL = 1, T_INT = 2, T_DOUBLE = 3, T_STRING = 4;
+const T_NONE = 0, T_BOOL = 1, T_INT = 2, T_DOUBLE = 3, T_STRING = 4, T_BYTES = 9;
 const TYPE_NAMES = ['none', 'bool', 'int', 'double', 'string', 'struct', 'pointer', 'handle',
-    'function'];
+    'function', 'Bytes'];
 
 const SEVERITIES = ['error', 'warning', 'note'];
 
@@ -317,9 +317,19 @@ export class EasyC {
                 : core._ec_push_double(S, v);
         } else if (typeof v === 'string') {
             st = this._withStrings([v], (p, len) => core._ec_push_string(S, p, len), true);
+        } else if (v instanceof Uint8Array) {
+            // Bytes: copied into the module's memory for the call.
+            const p = v.length ? core._malloc(v.length) : 0;
+            if (v.length && !p) throw new EasyCError('out of memory', 'memory');
+            try {
+                if (p) core.HEAPU8.set(v, p);
+                st = core._ec_push_bytes(S, p, v.length);
+            } finally {
+                if (p) core._free(p);
+            }
         } else {
             throw new TypeError(`cannot pass ${v === null ? 'null' : typeof v} to EasyC ` +
-                '(only booleans, numbers, bigints and strings)');
+                '(only booleans, numbers, bigints, strings and Uint8Arrays)');
         }
         if (st !== OK) throw this._error(st);
     }
@@ -341,6 +351,11 @@ export class EasyC {
             const p = core._ec_to_string(S, index, this._scratch + 8);
             const n = this._u32(this._scratch + 8);
             return new TextDecoder().decode(core.HEAPU8.slice(p, p + n));
+        }
+        case T_BYTES: {
+            const p = core._ec_to_bytes(S, index, this._scratch + 8);
+            const n = this._u32(this._scratch + 8);
+            return core.HEAPU8.slice(p, p + n); // a copy, independent of the module's memory
         }
         default:
             if (core._ec_is_null(S, index)) return null;

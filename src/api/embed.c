@@ -34,6 +34,7 @@ const char *ec_letter_type_name(char letter) {
     case 'b': return "bool";
     case 'c': return "char";
     case 's': return "string";
+    case 'B': return "Bytes";
     case 'a': return "int8";
     case 'h': return "int16";
     case 'i': return "int";
@@ -78,6 +79,7 @@ static void describe(const ec_State *S, const ec_HostVal *hv, char *buf, size_t 
     case EC_TYPE_INT: snprintf(buf, n, "an integer"); return;
     case EC_TYPE_DOUBLE: snprintf(buf, n, "a double"); return;
     case EC_TYPE_STRING: snprintf(buf, n, "a string"); return;
+    case EC_TYPE_BYTES: snprintf(buf, n, "Bytes"); return;
     case EC_TYPE_STRUCT: snprintf(buf, n, "a %s", host_type_name(S, hv->tid)); return;
     case EC_TYPE_POINTER:
         snprintf(buf, n, "a %s%s *", hv->cnst ? "const " : "", host_type_name(S, hv->tid));
@@ -119,6 +121,10 @@ int ec_host_to_slots(const ec_State *S, const ec_HostVal *hv, const ec_XType *xt
         return 0;
     case 's':
         if (hv->type != EC_TYPE_STRING) break;
+        out->ref = hv->v.ref;
+        return 0;
+    case 'B':
+        if (hv->type != EC_TYPE_BYTES) break;
         out->ref = hv->v.ref;
         return 0;
     case 'f':
@@ -179,6 +185,7 @@ int ec_slots_to_host(ec_State *S, const ec_XType *xt, const ec_Value *in, ec_Hos
     switch (xt->k) {
     case 'b': out->type = EC_TYPE_BOOL; out->v.u = in->u != 0; return 0;
     case 's': out->type = EC_TYPE_STRING; out->v.ref = in->ref; return 0;
+    case 'B': out->type = EC_TYPE_BYTES; out->v.ref = in->ref; return 0;
     case 'f': out->type = EC_TYPE_DOUBLE; out->v.f64 = (double)in->f32; return 0;
     case 'd': out->type = EC_TYPE_DOUBLE; out->v.f64 = in->f64; return 0;
     case 'T': {
@@ -333,6 +340,26 @@ double ec_to_double(const ec_State *S, int index) {
     if (hv->type == EC_TYPE_DOUBLE) return hv->v.f64;
     if (hv->type == EC_TYPE_INT) return (double)hv->v.i;
     return 0.0;
+}
+
+ec_Status ec_push_bytes(ec_State *S, const void *data, size_t len) {
+    ec_Value v;
+    if (!S || (!data && len)) return EC_ERR_ARG;
+    if (len > EC_MAX_STRING_LEN) return EC_ERR_ARG;
+    if (reserve1(S) != EC_OK) return EC_ERR_MEMORY;
+    v.ref = NULL; /* empty */
+    if (len) {
+        v.ref = ec_str_new(S, (const char *)data, len);
+        if (!v.ref) return EC_ERR_MEMORY;
+    }
+    return push(S, EC_TYPE_BYTES, v);
+}
+
+const void *ec_to_bytes(const ec_State *S, int index, size_t *len) {
+    const ec_HostVal *hv = slot_at(S, index);
+    const ec_String *s = hv && hv->type == EC_TYPE_BYTES ? (const ec_String *)hv->v.ref : NULL;
+    if (len) *len = ec_str_len(s);
+    return ec_str_data(s);
 }
 
 const char *ec_to_string(const ec_State *S, int index, size_t *len) {

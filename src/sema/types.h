@@ -19,6 +19,7 @@ typedef enum ec_TypeKind {
     TY_UNTYPED_INT, TY_UNTYPED_FLOAT, /* constants before they meet a type */
     TY_NULL,       /* the NULL literal before it meets a pointer type */
     TY_SBUF,       /* internal: StringBuilder's byte buffer reference */
+    TY_BYTES,      /* Bytes: immutable bytes, represented as a string (docs/SERIALIZATION.md) */
     TY_ENUM, TY_STRUCT, TY_ARRAY, TY_DYNARRAY,
     TY_PTR,        /* T *: 2 slots (object, slot offset) */
     TY_SLICE,      /* T[]: 3 slots (object, slot offset, length) */
@@ -125,5 +126,9 @@ void     ec_ty_name(const ec_Type *t, char *buf, size_t n);
 /* Integer range checks for a value held as raw 64 bits. `src_signed` says how
  * to interpret `bits`. */
 int ec_int_fits(uint64_t bits, int src_signed, const ec_Type *to);
+
+/* C size and alignment of a plain-data type (spec 3.8): declaration order and
+ * natural alignment. Also the layout of to_bytes (docs/SERIALIZATION.md). */
+void ec_ty_c_layout(const ec_Type *t, uint64_t *size, uint64_t *align);
 
 #endif /* EC_SEMA_TYPES_H */

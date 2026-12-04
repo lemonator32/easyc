@@ -10,7 +10,7 @@
  *   y byte   t uint16 u uint   U ulong   f float   d double
  *   S string[..]              Z const string[]
  *   I int *  D double *       W StringBuilder *   w const StringBuilder *
- *   A Arena *
+ *   A Arena *    B Bytes    X BytesBuilder *   x const BytesBuilder *   T string *
  * Host functions (ec_register_native) and functions called from C (ec_call)
  * use the scalar letters (b c s a h i l y t u U f d, and v as a result).
  *

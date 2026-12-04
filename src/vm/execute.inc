@@ -508,7 +508,9 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
         case OP_SIDX: {
             const ec_String *s = (const ec_String *)REG(1).ref;
             int64_t i;
-            if (check_index(REG(2), A(3), ec_str_len(s), &i, &E, "a string") != 0) FAIL();
+            if (check_index(REG(2), A(3) & 1, ec_str_len(s), &i, &E,
+                            A(3) & 2 ? "Bytes" : "a string") != 0)
+                FAIL();
             REG(0).u = (unsigned char)ec_str_data(s)[i];
             break;
         }
@@ -518,9 +520,10 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
             ec_String *r;
             GC_CHECK();
             if (lo < 0 || hi < lo || hi > len) {
-                set_err(&E, EC_ERR_RUNTIME, "slice [%lld:%lld] is out of range for a string of "
+                set_err(&E, EC_ERR_RUNTIME, "slice [%lld:%lld] is out of range for %s of "
                                             "length %lld",
-                        (long long)lo, (long long)hi, (long long)len);
+                        (long long)lo, (long long)hi, A(4) ? "Bytes" : "a string",
+                        (long long)len);
                 FAIL();
             }
             if (lo == 0 && hi == len) {
@@ -773,6 +776,57 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
             }
             sv[1].i += lo * A(3);
             sv[2].i = hi - lo;
+            break;
+        }
+        case OP_TOBYTES: {
+            const ec_CImage *img = &fr->mod->cimages[A(2)];
+            const ec_Value *v = &REG(1);
+            ec_String *bs;
+            unsigned char *p;
+            uint32_t i;
+            GC_CHECK();
+            if (img->size == 0) {
+                REG(0).ref = NULL;
+                break;
+            }
+            bs = ec_str_new(S, NULL, img->size);
+            if (!bs) goto oom;
+            p = (unsigned char *)EC_STR_DATA(bs);
+            memset(p, 0, img->size); /* padding */
+            for (i = 0; i < img->nfields; i++) {
+                const ec_CImageField *f = &img->fields[i];
+                ec_cimage_put(f->k, v[f->slot], p + f->off);
+            }
+            REG(0).ref = bs;
+            break;
+        }
+        case OP_FROMBYTES: {
+            const ec_CImage *img = &fr->mod->cimages[A(3)];
+            const ec_String *bs = (const ec_String *)REG(1).ref;
+            const unsigned char *p = (const unsigned char *)ec_str_data(bs);
+            ec_Value *out;
+            uint32_t i;
+            if (ec_str_len(bs) != img->size) {
+                set_err(&E, EC_ERR_RUNTIME, "from_bytes: the data has %u bytes, but the value "
+                                            "needs %u",
+                        (unsigned)ec_str_len(bs), (unsigned)img->size);
+                FAIL();
+            }
+            out = deref(&REG(2), img->nslots ? img->nslots : 1, &E);
+            if (!out) FAIL();
+            /* Validate every field before storing any. */
+            for (i = 0; i < img->nfields; i++) {
+                const ec_CImageField *f = &img->fields[i];
+                ec_Value x = ec_cimage_get(f->k, p + f->off);
+                if (!ec_cimage_valid(f->k, x, f->k == 'e' ? &fr->mod->enums[f->en] : NULL))
+                    break;
+            }
+            REG(0).u = i == img->nfields;
+            if (i < img->nfields) break;
+            for (i = 0; i < img->nfields; i++) {
+                const ec_CImageField *f = &img->fields[i];
+                out[f->slot] = ec_cimage_get(f->k, p + f->off);
+            }
             break;
         }
         case OP_ANEW: {

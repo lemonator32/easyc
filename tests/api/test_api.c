@@ -1153,6 +1153,10 @@ EC_TEST(api_session_layers) {
     EVAL_IS(sess, "view", "<no longer exists> : int[]");
     EVAL_IS(sess, "second", "<no longer exists> : int *");
     EVAL_IS(sess, "view[0:0]", "{} : int[]");
+    /* Bytes show as hexadecimal. */
+    EVAL_IS(sess, "to_bytes((uint16)258)", "<02 01> : Bytes");
+    EVAL_IS(sess, "Bytes nothing;", "");
+    EVAL_IS(sess, "nothing", "<> : Bytes");
     /* Arenas, and arena memory after a reset. */
     EVAL_IS(sess, "Arena *ar = arena_create(0);", "");
     EVAL_IS(sess, "ar", "<Arena> : Arena *");

@@ -126,6 +126,8 @@ ec_Handle *ec_handle_get(ec_State *S, uint32_t tid, void *ptr);
 /* Forget a handle that is being closed or freed. */
 void       ec_handle_forget(ec_State *S, ec_Handle *h);
 
+/* A new string of len bytes copied from data; with NULL data the caller fills
+ * them in before anything else sees the string. */
 ec_String *ec_str_new(ec_State *S, const char *data, size_t len);
 /* Concatenate; returns NULL on OOM or if the result would be too long
  * (*too_long is set in that case). */

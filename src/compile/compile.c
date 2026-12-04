@@ -133,6 +133,7 @@ typedef struct Comp {
     EC_VEC(ec_String *)  strings;
     EC_VEC(ec_Layout)    layouts;
     EC_VEC(ec_EnumInfo)  enums;
+    EC_VEC(ec_CImage)    cimages;
     EC_VEC(ec_Fmt)       fmts;
     ec_PtrMap            layout_of; /* ec_Type* -> index + 1 */
     ec_PtrMap            enum_of;   /* ec_Type* -> index + 1 */
@@ -354,7 +355,7 @@ static int kind_of(const ec_Type *t) {
     case TY_F64: return K_F64;
     case TY_BOOL: return K_BOOL;
     case TY_CHAR: return K_CHAR;
-    case TY_STRING: return K_STR;
+    case TY_STRING: case TY_BYTES: return K_STR;
     default: return K_REF;
     }
 }
@@ -403,7 +404,7 @@ static void flatten(Comp *C, const ec_Type *t, SlotVec *out) {
         return;
     case TY_F32: push_slot(C, out, LK_F32, 0); return;
     case TY_F64: push_slot(C, out, LK_F64, 0); return;
-    case TY_STRING: push_slot(C, out, LK_STR, 0); return;
+    case TY_STRING: case TY_BYTES: push_slot(C, out, LK_STR, 0); return;
     case TY_DYNARRAY: push_slot(C, out, LK_DYN, (uint32_t)layout_index(C, t->elem)); return;
     case TY_ENUM: push_slot(C, out, LK_ENUM, (uint32_t)(int32_t)enum_zero(t)); return;
     case TY_SBUF: push_slot(C, out, LK_REF, 0); return;
@@ -463,6 +464,77 @@ static int32_t layout_index(Comp *C, const ec_Type *t) {
     flatten(C, t, &slots);
     set_layout(C, at, &slots);
     return at;
+}
+
+typedef EC_VEC(ec_CImageField) CFieldVec;
+
+static int32_t enum_index(Comp *C, const ec_Type *t);
+
+/* The scalars of plain-data type t at value slot `slot` and C offset `off`. */
+static void cimage_flatten(Comp *C, const ec_Type *t, uint32_t slot, uint64_t off,
+                           CFieldVec *out) {
+    ec_CImageField f;
+    uint64_t size, align;
+    size_t i;
+    memset(&f, 0, sizeof f);
+    switch (t->kind) {
+    case TY_BOOL: f.k = 'b'; break;
+    case TY_CHAR: f.k = 'c'; break;
+    case TY_I8: f.k = 'a'; break;
+    case TY_I16: f.k = 'h'; break;
+    case TY_I32: f.k = 'i'; break;
+    case TY_I64: f.k = 'l'; break;
+    case TY_U8: f.k = 'y'; break;
+    case TY_U16: f.k = 't'; break;
+    case TY_U32: f.k = 'u'; break;
+    case TY_U64: f.k = 'U'; break;
+    case TY_F32: f.k = 'f'; break;
+    case TY_F64: f.k = 'd'; break;
+    case TY_ENUM:
+        f.k = 'e';
+        f.en = enum_index(C, t);
+        break;
+    case TY_ARRAY:
+        ec_ty_c_layout(t->elem, &size, &align);
+        for (i = 0; i < t->len; i++)
+            cimage_flatten(C, t->elem, slot + (uint32_t)i * t->elem->slots, off + i * size, out);
+        return;
+    case TY_STRUCT: {
+        uint64_t o = off;
+        for (i = 0; i < t->nfields; i++) {
+            ec_ty_c_layout(t->fields[i].type, &size, &align);
+            if (align) o = (o + align - 1) / align * align;
+            cimage_flatten(C, t->fields[i].type, slot + t->fields[i].offset, o, out);
+            o += size;
+        }
+        return;
+    }
+    default:
+        C->err = 1; /* the checker admits plain data only */
+        return;
+    }
+    f.slot = slot;
+    f.off = (uint32_t)off;
+    EC_VEC_PUSH(C->A, out, f, &C->err);
+}
+
+/* The index of a new byte image of plain-data type t. */
+static int32_t cimage_index(Comp *C, const ec_Type *t) {
+    CFieldVec fields = {NULL, 0, 0};
+    ec_CImage img;
+    uint64_t size, align;
+    ec_ty_c_layout(t, &size, &align);
+    cimage_flatten(C, t, 0, 0, &fields);
+    memset(&img, 0, sizeof img);
+    img.size = (uint32_t)size;
+    img.nslots = t->slots;
+    img.nfields = (uint32_t)fields.count;
+    img.fields = (ec_CImageField *)ec_arena_dup(&C->M->arena, fields.items,
+                                                fields.count * sizeof *fields.items);
+    if (fields.count && !img.fields) C->err = 1;
+    EC_VEC_FREE(C->A, &fields);
+    EC_VEC_PUSH(C->A, &C->cimages, img, &C->err);
+    return C->err ? 0 : (int32_t)C->cimages.count - 1;
 }
 
 static int32_t enum_index(Comp *C, const ec_Type *t) {
@@ -1099,16 +1171,19 @@ static void expr_into(Comp *C, ec_Expr *e, int32_t dst) {
             int32_t x = expr_reg(C, e->u.member.x);
             set_pos(C, e);
             xt = e->u.member.x->type;
-            if (xt->kind == TY_STRING) EMIT(C, OP_SLEN, dst, x);
+            if (xt->kind == TY_STRING || xt->kind == TY_BYTES) EMIT(C, OP_SLEN, dst, x);
             else if (xt->kind == TY_SLICE) EMIT(C, OP_MOV, dst, x + 2);
             else EMIT(C, OP_DLEN, dst, x);
             return;
         }
-        if (e->kind == E_INDEX && e->u.index.x->type->kind == TY_STRING) {
+        if (e->kind == E_INDEX && (e->u.index.x->type->kind == TY_STRING ||
+                                   e->u.index.x->type->kind == TY_BYTES)) {
             int32_t s = expr_reg(C, e->u.index.x);
             int32_t i = expr_reg(C, e->u.index.idx);
             set_pos(C, e);
-            EMIT(C, OP_SIDX, dst, s, i, ec_ty_is_signed(e->u.index.idx->type));
+            EMIT(C, OP_SIDX, dst, s, i,
+                 ec_ty_is_signed(e->u.index.idx->type) |
+                     (e->u.index.x->type->kind == TY_BYTES ? 2 : 0));
             return;
         }
         {
@@ -1122,7 +1197,7 @@ static void expr_into(Comp *C, ec_Expr *e, int32_t dst) {
     case E_SLICE: {
         const ec_Type *xt = e->u.slice.x->type;
         int32_t lo, hi;
-        if (xt->kind != TY_STRING) {
+        if (xt->kind != TY_STRING && xt->kind != TY_BYTES) {
             /* Build the whole slice in dst, then narrow it. Bounds are
              * evaluated after the operand, left to right. */
             int32_t full = alloc_slots(C, 3);
@@ -1151,7 +1226,7 @@ static void expr_into(Comp *C, ec_Expr *e, int32_t dst) {
                 EMIT(C, OP_SLEN, hi, str);
             }
             set_pos(C, e);
-            EMIT(C, OP_SUBSTR, dst, str, lo, hi);
+            EMIT(C, OP_SUBSTR, dst, str, lo, hi, xt->kind == TY_BYTES);
         }
         return;
     }
@@ -1302,6 +1377,21 @@ static void builtin_into(Comp *C, ec_Expr *e, int32_t dst) {
         int32_t p = expr_reg(C, args[0]);
         int32_t fi, nv, base = fmt_args(C, e, 1, &fi, &nv);
         EMIT(C, OP_SBFMT, p, fi, base, nv);
+        return;
+    }
+    case BI_TO_BYTES: {
+        int32_t v = expr_reg(C, args[0]);
+        if (dst < 0) dst = alloc_slots(C, 1);
+        set_pos(C, e);
+        EMIT(C, OP_TOBYTES, dst, v, cimage_index(C, args[0]->type));
+        return;
+    }
+    case BI_FROM_BYTES: {
+        int32_t b = expr_reg(C, args[0]);
+        int32_t p = expr_reg(C, args[1]);
+        if (dst < 0) dst = alloc_slots(C, 1);
+        set_pos(C, e);
+        EMIT(C, OP_FROMBYTES, dst, b, p, cimage_index(C, args[1]->type->elem));
         return;
     }
     case BI_COPY: {
@@ -1739,7 +1829,7 @@ static void foreach_stmt(Comp *C, ec_Stmt *s) {
     ec_Expr *it = s->u.foreach.iter;
     const ec_Type *itype = it->type;
     const ec_Type *vt = v->sym->type;
-    const ec_Type *et = itype->kind == TY_STRING ? NULL : itype->elem;
+    const ec_Type *et = itype->kind == TY_STRING || itype->kind == TY_BYTES ? NULL : itype->elem;
     int32_t mark = C->fs->top;
     int32_t var = alloc_slots(C, vt->slots);
     int32_t box = v->sym->boxed ? alloc_slots(C, 1) : -1;
@@ -1749,6 +1839,33 @@ static void foreach_stmt(Comp *C, ec_Stmt *s) {
     v->sym->slot = box >= 0 ? box : var;
     C->fs->pos = s->span.start;
 
+    if (itype->kind == TY_BYTES) {
+        int32_t b = alloc_slots(C, 1), i = alloc_slots(C, 1), lim = alloc_slots(C, 1);
+        int32_t c = alloc_slots(C, 1), one = alloc_slots(C, 1);
+        int widen = kind_of(vt) != K_U8;
+        int32_t elem = widen ? alloc_slots(C, 1) : var;
+        expr_into(C, it, b);
+        load_int(C, i, 0);
+        load_int(C, one, 1);
+        EMIT(C, OP_SLEN, lim, b);
+        top = here(C);
+        C->fs->pos = s->span.start;
+        EMIT(C, OP_LT, c, i, lim, K_I64);
+        jend = EMIT(C, OP_JF, c, 0) + 1;
+        EMIT(C, OP_SIDX, elem, b, i, 1 | 2);
+        if (widen) EMIT(C, OP_CONV, var, elem, K_U8, kind_of(vt));
+        if (box >= 0) new_box(C, vt, box, var);
+        add_local(C, v->sym);
+        li = push_loop(C, s);
+        stmt(C, s->u.foreach.body);
+        cont = here(C);
+        EMIT(C, OP_ADD, i, i, one, K_I64);
+        EMIT(C, OP_JMP, top);
+        pop_loop(C, li, here(C), cont);
+        patch(C, jend, here(C));
+        C->fs->top = mark;
+        return;
+    }
     if (itype->kind == TY_STRING) {
         int32_t str = alloc_slots(C, 1), pos = alloc_slots(C, 1);
         expr_into(C, it, str);
@@ -2367,6 +2484,9 @@ static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int u
     M->nenums = (uint32_t)C.enums.count;
     M->enums = (ec_EnumInfo *)ec_arena_dup(&M->arena, C.enums.items,
                                            C.enums.count * sizeof *C.enums.items);
+    M->ncimages = (uint32_t)C.cimages.count;
+    M->cimages = (ec_CImage *)ec_arena_dup(&M->arena, C.cimages.items,
+                                           C.cimages.count * sizeof *C.cimages.items);
     M->nfmts = (uint32_t)C.fmts.count;
     M->fmts = (ec_Fmt *)ec_arena_dup(&M->arena, C.fmts.items, C.fmts.count * sizeof *C.fmts.items);
     M->nfref = (uint32_t)C.fref.count;
@@ -2402,6 +2522,7 @@ static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int u
     EC_VEC_FREE(C.A, &C.strings);
     EC_VEC_FREE(C.A, &C.layouts);
     EC_VEC_FREE(C.A, &C.enums);
+    EC_VEC_FREE(C.A, &C.cimages);
     EC_VEC_FREE(C.A, &C.fmts);
     EC_VEC_FREE(C.A, &C.fref);
     EC_VEC_FREE(C.A, &C.gmods);

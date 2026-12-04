@@ -83,6 +83,28 @@ static void out_escaped(Show *sh, uint32_t cp, char quote) {
     }
 }
 
+/* Bytes as hexadecimal pairs: <41 ff>, abbreviated after 64 bytes. */
+static void out_bytes(Show *sh, const ec_String *s) {
+    static const char digits[] = "0123456789abcdef";
+    const unsigned char *p = (const unsigned char *)ec_str_data(s);
+    size_t n = ec_str_len(s), i;
+    char buf[48];
+    outs(sh, "<");
+    for (i = 0; i < n && i < 64; i++) {
+        char h[3];
+        h[0] = i ? ' ' : '\0';
+        h[1] = digits[p[i] >> 4];
+        h[2] = digits[p[i] & 15];
+        if (i) out(sh, h, 3);
+        else out(sh, h + 1, 2);
+    }
+    if (n > 64) {
+        snprintf(buf, sizeof buf, " ... (%zu bytes)", n);
+        outs(sh, buf);
+    }
+    outs(sh, ">");
+}
+
 static void out_string(Show *sh, const ec_String *s) {
     const unsigned char *p = (const unsigned char *)ec_str_data(s);
     size_t n = ec_str_len(s), i = 0;
@@ -212,6 +234,7 @@ static void show(Show *sh, const char **d, const ec_Value *v, int depth) {
     case 'd': (*d)++; out_scalar(sh, *v, K_F64); return;
     case 'b': (*d)++; out_scalar(sh, *v, K_BOOL); return;
     case 's': (*d)++; out_string(sh, (const ec_String *)v->ref); return;
+    case 'x': (*d)++; out_bytes(sh, (const ec_String *)v->ref); return;
     case 'c':
         (*d)++;
         outs(sh, "'");

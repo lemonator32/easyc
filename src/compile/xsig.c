@@ -37,6 +37,7 @@ static int put_type(ec_Alloc *A, Buf *b, const ec_Type *t, int is_result, int *o
     case TY_BOOL: c = 'b'; break;
     case TY_CHAR: c = 'c'; break;
     case TY_STRING: c = 's'; break;
+    case TY_BYTES: c = 'B'; break;
     case TY_I8: c = 'a'; break;
     case TY_I16: c = 'h'; break;
     case TY_I32: c = 'i'; break;
@@ -94,7 +95,7 @@ int ec_xsig_next(const char **p, ec_XType *out) {
     memset(out, 0, sizeof *out);
     out->k = *s;
     switch (*s) {
-    case 'v': case 'b': case 'c': case 's': case 'a': case 'h': case 'i': case 'l':
+    case 'v': case 'b': case 'c': case 's': case 'B': case 'a': case 'h': case 'i': case 'l':
     case 'y': case 't': case 'u': case 'U': case 'f': case 'd':
         *p = s + 1;
         return 0;

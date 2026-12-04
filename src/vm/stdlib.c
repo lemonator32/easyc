@@ -387,7 +387,8 @@ static int sb_add(ec_State *S, const ec_Value *p, const char *data, size_t n, ch
     }
     rc = ec_buf_reserve(S, b, n);
     if (rc == -2) {
-        snprintf(err, errn, "%s: StringBuilder text is too long", fname);
+        snprintf(err, errn, "%s: the %s is too long", fname,
+                 fname[0] == 'b' ? "BytesBuilder's content" : "StringBuilder's text");
         return EC_NATIVE_ERROR;
     }
     if (rc) return EC_NATIVE_OOM;
@@ -436,6 +437,113 @@ static int f_sb_clear(ARGS) {
 }
 
 /* ---- table ------------------------------------------------------------------------------------ */
+
+/* ---- Bytes (docs/SERIALIZATION.md) ----------------------------------------------------- */
+
+/* A Bytes value is represented exactly as a string, so the StringBuilder
+ * buffer code serves BytesBuilder, and conversions share the buffer. */
+
+static int f_bb_append(ARGS) {
+    UNUSED_ARGS;
+    return sb_add(S, &a[0], ec_str_data(str(&a[2])), ec_str_len(str(&a[2])), err, errn,
+                  "bb_append");
+}
+static int f_bb_append_byte(ARGS) {
+    char c = (char)(unsigned char)a[2].u;
+    UNUSED_ARGS;
+    return sb_add(S, &a[0], &c, 1, err, errn, "bb_append_byte");
+}
+static int f_bb_len(ARGS) {
+    ec_Value *slot = ptr_slot(&a[0], "bb_len", err, errn);
+    UNUSED_ARGS;
+    if (!slot) return EC_NATIVE_ERROR;
+    ret->i = slot->ref ? ((ec_Buf *)slot->ref)->len : 0;
+    return 0;
+}
+static int f_bb_to_bytes(ARGS) {
+    ec_Value *slot = ptr_slot(&a[0], "bb_to_bytes", err, errn);
+    const ec_Buf *b;
+    UNUSED_ARGS;
+    if (!slot) return EC_NATIVE_ERROR;
+    b = (const ec_Buf *)slot->ref;
+    return make_str(S, ret, b ? b->data : "", b ? b->len : 0);
+}
+static int f_bb_clear(ARGS) {
+    ec_Value *slot = ptr_slot(&a[0], "bb_clear", err, errn);
+    UNUSED_ARGS;
+    if (!slot) return EC_NATIVE_ERROR;
+    if (slot->ref) ((ec_Buf *)slot->ref)->len = 0;
+    return 0;
+}
+
+static int f_string_to_bytes(ARGS) {
+    UNUSED_ARGS;
+    ret->ref = a[0].ref;
+    return 0;
+}
+
+/* Is p[0..n) well-formed UTF-8 (no overlong forms, surrogates or code points
+ * above U+10FFFF)? */
+static int valid_utf8(const unsigned char *p, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        unsigned c = p[i];
+        size_t need, k;
+        uint32_t cp, min;
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        if ((c & 0xE0) == 0xC0) need = 1, cp = c & 0x1F, min = 0x80;
+        else if ((c & 0xF0) == 0xE0) need = 2, cp = c & 0x0F, min = 0x800;
+        else if ((c & 0xF8) == 0xF0) need = 3, cp = c & 0x07, min = 0x10000;
+        else return 0;
+        if (n - i - 1 < need) return 0;
+        for (k = 1; k <= need; k++) {
+            if ((p[i + k] & 0xC0) != 0x80) return 0;
+            cp = (cp << 6) | (p[i + k] & 0x3F);
+        }
+        if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+        i += need + 1;
+    }
+    return 1;
+}
+
+static int f_bytes_to_string(ARGS) {
+    const ec_String *b = str(&a[0]);
+    ec_Value *out = ptr_slot(&a[1], "bytes_to_string", err, errn);
+    UNUSED_ARGS;
+    if (!out) return EC_NATIVE_ERROR;
+    ret->u = 0;
+    if (!valid_utf8((const unsigned char *)ec_str_data(b), ec_str_len(b))) return 0;
+    out->ref = a[0].ref;
+    ret->u = 1;
+    return 0;
+}
+
+static int f_bytes_to_hex(ARGS) {
+    static const char digits[] = "0123456789abcdef";
+    const ec_String *b = str(&a[0]);
+    const unsigned char *p = (const unsigned char *)ec_str_data(b);
+    size_t n = ec_str_len(b), i;
+    UNUSED_ARGS;
+    if (n == 0) {
+        ret->ref = NULL;
+        return 0;
+    }
+    if (n > EC_MAX_STRING_LEN / 2) {
+        snprintf(err, errn, "bytes_to_hex: %zu bytes is too many", n);
+        return EC_NATIVE_ERROR;
+    }
+    S->scratch.count = 0;
+    for (i = 0; i < n; i++) {
+        char h[2];
+        h[0] = digits[p[i] >> 4];
+        h[1] = digits[p[i] & 15];
+        if (scratch_put(S, h, 2) != 0) return EC_NATIVE_OOM;
+    }
+    return make_str(S, ret, S->scratch.items, S->scratch.count);
+}
 
 /* ---- Arenas (docs/ARENAS.md) ------------------------------------------------------------- */
 
@@ -526,6 +634,14 @@ const ec_NativeDesc ec_natives[] = {
     {"sb_len", "i(w)", f_sb_len},
     {"sb_to_string", "s(w)", f_sb_to_string},
     {"sb_clear", "v(W)", f_sb_clear},
+    {"bb_append", "v(XB)", f_bb_append},
+    {"bb_append_byte", "v(Xy)", f_bb_append_byte},
+    {"bb_len", "i(x)", f_bb_len},
+    {"bb_to_bytes", "B(x)", f_bb_to_bytes},
+    {"bb_clear", "v(X)", f_bb_clear},
+    {"string_to_bytes", "B(s)", f_string_to_bytes},
+    {"bytes_to_string", "b(BT)", f_bytes_to_string},
+    {"bytes_to_hex", "s(B)", f_bytes_to_hex},
     {"arena_create", "A(i)", f_arena_create},
     {"arena_reset", "v(A)", f_arena_reset},
     {"arena_destroy", "v(A)", f_arena_destroy},

@@ -71,6 +71,23 @@ typedef struct ec_EnumInfo {
     uint32_t    count;
 } ec_EnumInfo;
 
+/* The byte image of a plain-data type for to_bytes and from_bytes
+ * (docs/SERIALIZATION.md): its scalars, where each lives among the value's
+ * slots, and its offset in the little-endian C layout. */
+typedef struct ec_CImageField {
+    char     k;      /* b c a h i l y t u U f d (as in stdlib.h), e (enum) */
+    uint32_t slot;
+    uint32_t off;
+    int32_t  en;     /* e: index into the module's enums */
+} ec_CImageField;
+
+typedef struct ec_CImage {
+    uint32_t        size;   /* bytes (sizeof) */
+    uint32_t        nslots; /* value slots */
+    uint32_t        nfields;
+    ec_CImageField *fields;
+} ec_CImage;
+
 /* Where a module is in running its global initializers (vm/vm.c). */
 enum { EC_INIT_NONE, EC_INIT_QUEUED, EC_INIT_RUNNING, EC_INIT_DONE };
 
@@ -107,6 +124,8 @@ struct ec_Module {
     uint32_t          nlayouts;
     ec_EnumInfo      *enums;
     uint32_t          nenums;
+    ec_CImage        *cimages;
+    uint32_t          ncimages;
     ec_Fmt           *fmts;
     uint32_t          nfmts;
 

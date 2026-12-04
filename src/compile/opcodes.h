@@ -48,8 +48,8 @@
     X(TRAP, 1)     /* str: throw an internal error */                                      \
     X(CONCAT, 3)   /* d a b */                                                             \
     X(SLEN, 2)     /* d s */                                                               \
-    X(SIDX, 4)     /* d s idx sgn */                                                       \
-    X(SUBSTR, 4)   /* d s lo hi (signed 64-bit bounds) */                                                     \
+    X(SIDX, 4)     /* d s idx flags: flags 1 = idx is signed, 2 = s is Bytes (errors) */  \
+    X(SUBSTR, 5)   /* d s lo hi bytes: signed 64-bit bounds; bytes: s is Bytes (errors) */ \
     X(SNEXT, 4)    /* c s pos target: decode next code point or jump when done */          \
     X(NEWDYN, 2)   /* d lay: empty dynamic array; lay = element layout */                  \
     X(DLEN, 2)     /* d obj */                                                             \
@@ -74,6 +74,8 @@
     X(NATIVE, 3)   /* fn base d: library function; args at base, result at d (-1 none) */  \
     X(HCALL, 3)    /* fn base d: host function (ec_register_native), like NATIVE */        \
     X(COPY, 3)     /* d s esz: copy slice s into slice d */                                \
+    X(TOBYTES, 3)  /* d s img: d <- the bytes of the value at s (cimages[img]) */          \
+    X(FROMBYTES, 4) /* d b p img: decode Bytes R[b] into *R[p]; d <- whether it was valid */ \
     X(FMT, 4)      /* d fmt base nargs: format into a new string */                        \
     X(SBFMT, 4)    /* p fmt base nargs: append formatted text to the StringBuilder *p */   \
     X(ABS, 3)      /* d a k (checked) */                                                   \

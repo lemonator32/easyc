@@ -126,7 +126,7 @@ static void mark_stack(ec_State *S) {
 /* Values the host holds: on the value stack and in references. */
 static void mark_hostval(ec_State *S, const ec_HostVal *hv) {
     switch (hv->type) {
-    case EC_TYPE_STRING: case EC_TYPE_STRUCT: case EC_TYPE_POINTER: case EC_TYPE_HANDLE:
+    case EC_TYPE_STRING: case EC_TYPE_BYTES: case EC_TYPE_STRUCT: case EC_TYPE_POINTER: case EC_TYPE_HANDLE:
         if (hv->v.ref) mark(S, (ec_Obj *)hv->v.ref);
         break;
     default: /* scalars; functions live in their module */

@@ -96,3 +96,34 @@ int ec_int_fits(uint64_t bits, int src_signed, const ec_Type *to) {
         return bits <= hi;
     }
 }
+
+/* C size and alignment of a plain-data type (spec 3.8). */
+void ec_ty_c_layout(const ec_Type *t, uint64_t *size, uint64_t *align) {
+    size_t i;
+    switch (t->kind) {
+    case TY_BOOL: case TY_I8: case TY_U8: *size = *align = 1; return;
+    case TY_I16: case TY_U16: *size = *align = 2; return;
+    case TY_I32: case TY_U32: case TY_CHAR: case TY_F32: case TY_ENUM: *size = *align = 4; return;
+    case TY_I64: case TY_U64: case TY_F64: *size = *align = 8; return;
+    case TY_ARRAY: {
+        uint64_t es, ea;
+        ec_ty_c_layout(t->elem, &es, &ea);
+        *size = es * t->len;
+        *align = ea;
+        return;
+    }
+    case TY_STRUCT: {
+        uint64_t off = 0, maxa = 1;
+        for (i = 0; i < t->nfields; i++) {
+            uint64_t fs, fa;
+            ec_ty_c_layout(t->fields[i].type, &fs, &fa);
+            off = (off + fa - 1) / fa * fa + fs;
+            if (fa > maxa) maxa = fa;
+        }
+        *size = (off + maxa - 1) / maxa * maxa;
+        *align = maxa;
+        return;
+    }
+    default: *size = *align = 0; return;
+    }
+}

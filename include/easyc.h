@@ -233,7 +233,8 @@ typedef enum ec_ValueType {
     EC_TYPE_STRUCT,   /* a plain-data host struct (ec_register_type) */
     EC_TYPE_POINTER,  /* a pointer to a host struct in script memory (may be NULL) */
     EC_TYPE_HANDLE,   /* a handle to a host object (`File *`; may be NULL) */
-    EC_TYPE_FUNCTION  /* a script function pointer (may be NULL) */
+    EC_TYPE_FUNCTION, /* a script function pointer (may be NULL) */
+    EC_TYPE_BYTES     /* Bytes: immutable binary data (not text) */
 } ec_ValueType;
 
 /* Number of values in the current frame. */
@@ -248,6 +249,8 @@ EC_API ec_Status ec_push_double(ec_State *S, double v);
 /* Copies len bytes (UTF-8; may contain NUL). */
 EC_API ec_Status ec_push_string(ec_State *S, const char *s, size_t len);
 EC_API ec_Status ec_push_cstring(ec_State *S, const char *s);
+/* Push a Bytes value: copies len bytes of any value. */
+EC_API ec_Status ec_push_bytes(ec_State *S, const void *data, size_t len);
 
 EC_API ec_ValueType ec_type_of(const ec_State *S, int index);
 /* Read a value. A value of another type reads as 0 / 0.0 / "" (an int reads
@@ -257,6 +260,9 @@ EC_API int64_t     ec_to_int(const ec_State *S, int index);
 EC_API double      ec_to_double(const ec_State *S, int index);
 /* NUL-terminated text; *len (if given) receives the length in bytes. */
 EC_API const char *ec_to_string(const ec_State *S, int index, size_t *len);
+/* The bytes of a Bytes value; *len (if given) receives their number. Valid
+ * while the value is on the stack, like ec_to_string's text. */
+EC_API const void *ec_to_bytes(const ec_State *S, int index, size_t *len);
 
 /* Is the value at `index` a NULL pointer, handle or function pointer? */
 EC_API int ec_is_null(const ec_State *S, int index);

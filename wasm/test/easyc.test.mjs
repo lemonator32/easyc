@@ -42,6 +42,33 @@ test('calls exported functions with values of each kind', async () => {
     ec.close();
 });
 
+test('Bytes cross as Uint8Array, distinct from strings', async () => {
+    const ec = await create();
+    const saved = [];
+    ec.registerNative('void save_slot(int n, Bytes data)', (n, data) => { saved.push([n, data]); });
+    const m = ec.load('bytes.ec', `
+        struct Rec { int id; bool on; };
+        export Bytes encode(int id) { return to_bytes(Rec{ .id = id, .on = true }); }
+        export int decode(Bytes b) { Rec r; return from_bytes(b, &r) ? r.id : -1; }
+        export int count(Bytes b) { return b.len; }
+        export void save(int id) { save_slot(id, encode(id)); }
+    `);
+    const b = m.call('encode', 258);
+    assert.ok(b instanceof Uint8Array);
+    assert.deepEqual([...b], [2, 1, 0, 0, 1, 0, 0, 0]);
+    assert.equal(m.call('decode', b), 258);
+    assert.equal(m.call('decode', new Uint8Array([2, 1, 0, 0, 9, 0, 0, 0])), -1);
+    assert.equal(m.call('count', new Uint8Array([0, 255, 0x80, 0])), 4);
+    assert.equal(m.call('count', new Uint8Array(0)), 0);
+    m.call('save', 7);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0][0], 7);
+    assert.deepEqual([...saved[0][1]], [7, 0, 0, 0, 1, 0, 0, 0]);
+    // A string is not Bytes, and Bytes are not a string.
+    assert.throws(() => m.call('count', 'abcd'), (e) => e instanceof EasyCError && e.status === 'arg');
+    ec.close();
+});
+
 test('rejects bad arguments without leaving values on the stack', async () => {
     const ec = await create();
     const m = ec.load('args.ec', 'export int id(int x) { return x; }');

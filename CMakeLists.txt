@@ -168,6 +168,7 @@ if(EMSCRIPTEN)
         ec_clear_diagnostics ec_load_file ec_set_args ec_run_main ec_resume ec_cancel
         ec_declare ec_call ec_get_top ec_pop ec_push_bool ec_push_int ec_push_double
         ec_push_string ec_type_of ec_to_bool ec_to_int ec_to_double ec_to_string ec_is_null
+        ec_push_bytes ec_to_bytes
         ec_last_error ec_session_new ec_session_free ec_session_eval ec_session_type
         ec_session_load ec_session_reset malloc free)
     list(TRANSFORM EC_WASM_EXPORTS PREPEND "_")

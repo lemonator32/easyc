@@ -1773,7 +1773,7 @@ int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const cha
 
     {
         /* Built-in struct types are ordinary type names. */
-        static const char *const builtin_types[] = {"error", "StringBuilder", "Arena"};
+        static const char *const builtin_types[] = {"error", "StringBuilder", "BytesBuilder", "Bytes", "Arena"};
         size_t i;
         for (i = 0; i < sizeof builtin_types / sizeof builtin_types[0]; i++) {
             const char *n = ec_intern(P.in, builtin_types[i], strlen(builtin_types[i]));

@@ -31,7 +31,7 @@ ec_String *ec_str_new(ec_State *S, const char *data, size_t len) {
     s = (ec_String *)ec_mem_alloc(&S->alloc, sizeof *s + len + 1);
     if (!s) return NULL;
     s->len = (uint32_t)len;
-    if (len) memcpy(EC_STR_DATA(s), data, len);
+    if (len && data) memcpy(EC_STR_DATA(s), data, len); /* NULL data: filled by the caller */
     EC_STR_DATA(s)[len] = '\0'; /* hosts may read the text as a C string */
     return (ec_String *)track(S, &s->obj, OBJ_STRING, sizeof *s + len + 1);
 }
