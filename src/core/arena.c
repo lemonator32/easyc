@@ -4,75 +4,77 @@
 
 #include <string.h>
 
-#define ARENA_ALIGN ((size_t)8)
-#define ARENA_CHUNK ((size_t)16384)
-
 struct ec_ArenaChunk {
     ec_ArenaChunk *next;
-    size_t         size; /* total bytes, header included */
-    size_t         used; /* bytes used, header included */
+    size_t         size; /* usable bytes after the header */
+    size_t         used;
 };
 
-static size_t header_size(void) {
-    return (sizeof(ec_ArenaChunk) + ARENA_ALIGN - 1) & ~(ARENA_ALIGN - 1);
+#define EC_ARENA_ALIGN 8u
+#define EC_ARENA_MIN_CHUNK 8192u
+#define EC_ARENA_HEADER \
+    ((sizeof(ec_ArenaChunk) + EC_ARENA_ALIGN - 1) & ~(size_t)(EC_ARENA_ALIGN - 1))
+
+void ec_arena_init(ec_Arena *Ar, ec_Alloc *A) {
+    Ar->A = A;
+    Ar->head = NULL;
+    Ar->oom = 0;
 }
 
-void ec_arena_init(ec_Arena *ar, ec_Alloc *A) {
-    ar->A = A;
-    ar->head = NULL;
+void ec_arena_free(ec_Arena *Ar) {
+    ec_ArenaChunk *c = Ar->head;
+    while (c) {
+        ec_ArenaChunk *next = c->next;
+        ec_mem_free(Ar->A, c, EC_ARENA_HEADER + c->size);
+        c = next;
+    }
+    Ar->head = NULL;
 }
 
-void *ec_arena_alloc(ec_Arena *ar, size_t n) {
-    ec_ArenaChunk *c = ar->head;
-    size_t need;
+void *ec_arena_alloc(ec_Arena *Ar, size_t n) {
+    ec_ArenaChunk *c = Ar->head;
+    size_t need, total;
     char *p;
 
     if (n == 0) n = 1;
-    if (ec_ckd_add_size(&need, n, ARENA_ALIGN - 1)) return NULL;
-    need &= ~(ARENA_ALIGN - 1);
+    if (ec_ckd_add_size(&need, n, EC_ARENA_ALIGN - 1)) goto fail;
+    need &= ~(size_t)(EC_ARENA_ALIGN - 1);
 
     if (!c || c->size - c->used < need) {
-        size_t body = need > ARENA_CHUNK ? need : ARENA_CHUNK;
-        size_t size;
-        if (ec_ckd_add_size(&size, header_size(), body)) return NULL;
-        c = (ec_ArenaChunk *)ec_mem_alloc(ar->A, size);
-        if (!c) return NULL;
+        size_t size = need > EC_ARENA_MIN_CHUNK ? need : EC_ARENA_MIN_CHUNK;
+        if (c && c->size * 2 > size && c->size < (size_t)1 << 20) size = c->size * 2;
+        if (ec_ckd_add_size(&total, EC_ARENA_HEADER, size)) goto fail;
+        c = (ec_ArenaChunk *)ec_mem_alloc(Ar->A, total);
+        if (!c) goto fail;
         c->size = size;
-        c->used = header_size();
-        if (ar->head && need > ARENA_CHUNK) {
-            /* Oversized block: keep it behind the head so the head's free
-             * space stays available for small allocations. */
-            c->next = ar->head->next;
-            ar->head->next = c;
-        } else {
-            c->next = ar->head;
-            ar->head = c;
-        }
+        c->used = 0;
+        c->next = Ar->head;
+        Ar->head = c;
     }
-
-    p = (char *)c + c->used;
+    p = (char *)c + EC_ARENA_HEADER + c->used;
     c->used += need;
     memset(p, 0, n);
     return p;
+
+fail:
+    Ar->oom = 1;
+    return NULL;
 }
 
-char *ec_arena_strndup(ec_Arena *ar, const char *s, size_t n) {
-    size_t total;
-    char *d;
-    if (ec_ckd_add_size(&total, n, 1)) return NULL;
-    d = (char *)ec_arena_alloc(ar, total);
-    if (!d) return NULL;
-    if (n) memcpy(d, s, n);
-    d[n] = '\0';
+void *ec_arena_dup(ec_Arena *Ar, const void *p, size_t n) {
+    void *d = ec_arena_alloc(Ar, n);
+    if (d && n) memcpy(d, p, n);
     return d;
 }
 
-void ec_arena_free(ec_Arena *ar) {
-    ec_ArenaChunk *c = ar->head;
-    while (c) {
-        ec_ArenaChunk *next = c->next;
-        ec_mem_free(ar->A, c, c->size);
-        c = next;
+char *ec_arena_strndup(ec_Arena *Ar, const char *s, size_t n) {
+    char *d;
+    size_t total;
+    if (ec_ckd_add_size(&total, n, 1)) {
+        Ar->oom = 1;
+        return NULL;
     }
-    ar->head = NULL;
+    d = (char *)ec_arena_alloc(Ar, total);
+    if (d && n) memcpy(d, s, n);
+    return d;
 }

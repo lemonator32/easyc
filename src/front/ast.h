@@ -1,176 +1,291 @@
 /*
- * ast.h - syntax tree produced by the parser.
+ * ast.h - syntax tree produced by the parser and annotated by the checker.
  *
- * Every node has the same shape; what each child slot means depends on the
- * kind and is listed in EC_NODE_LIST below as (a, b, c, d, list, list2)
- * labels. A NULL label means the slot is unused. The dumper is driven by
- * the same table, so it stays in sync with the node definitions.
- *
- * Nodes live in the module's arena and are never freed individually.
+ * All nodes live in the load-time arena. Fields marked "checker" are filled
+ * in during type checking.
  */
 #ifndef EC_FRONT_AST_H
 #define EC_FRONT_AST_H
 
-#include "core/arena.h"
-#include "easyc.h"
 #include "front/token.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
-#define N_ NULL
+typedef struct ec_Type ec_Type;
+typedef struct ec_Sym  ec_Sym;
+typedef struct ec_Expr ec_Expr;
+typedef struct ec_Stmt ec_Stmt;
 
-/* X(kind, "Name", a, b, c, d, list, list2) */
-#define EC_NODE_LIST(X)                                                              \
-    /* ---- types ---- */                                                            \
-    X(TYPE_BUILTIN, "TypeBuiltin", N_, N_, N_, N_, N_, N_) /* op = keyword token */ \
-    X(TYPE_PATH, "TypePath", N_, N_, N_, N_, "", N_)       /* list = Segment */     \
-    X(TYPE_PTR, "TypePtr", "", N_, N_, N_, N_, N_)                                   \
-    X(TYPE_CONST, "TypeConst", "", N_, N_, N_, N_, N_)                               \
-    X(TYPE_NULLABLE, "TypeNullable", "", N_, N_, N_, N_, N_)                         \
-    X(TYPE_ARRAY, "TypeArray", "elem", "size", N_, N_, N_, N_) /* size NULL: slice */ \
-    X(TYPE_FN, "TypeFn", "ret", N_, N_, N_, "params", N_)                            \
-    X(TYPE_STRUCT, "TypeStruct", N_, N_, N_, N_, "", N_) /* anonymous */             \
-    X(TYPE_UNION, "TypeUnion", N_, N_, N_, N_, "", N_)   /* anonymous */             \
-    X(SEGMENT, "Segment", N_, N_, N_, N_, "args", N_)    /* name; generic args */    \
-    /* ---- expressions ---- */                                                      \
-    X(INT, "Int", N_, N_, N_, N_, N_, N_)                                            \
-    X(FLOAT, "Float", N_, N_, N_, N_, N_, N_)                                        \
-    X(CHAR, "Char", N_, N_, N_, N_, N_, N_)                                          \
-    X(STRING, "String", N_, N_, N_, N_, N_, N_)                                      \
-    X(BOOL, "Bool", N_, N_, N_, N_, N_, N_)                                          \
-    X(NULL_LIT, "Null", N_, N_, N_, N_, N_, N_)                                      \
-    X(SELF, "Self", N_, N_, N_, N_, N_, N_)                                          \
-    X(PATH, "Path", N_, N_, N_, N_, "", N_) /* list = Segment */                     \
-    X(UNARY, "Unary", "", N_, N_, N_, N_, N_)                                        \
-    X(POSTFIX, "Postfix", "", N_, N_, N_, N_, N_)                                    \
-    X(BINARY, "Binary", "", "", N_, N_, N_, N_)                                      \
-    X(ASSIGN, "Assign", "", "", N_, N_, N_, N_)                                      \
-    X(TERNARY, "Ternary", "cond", "then", "else", N_, N_, N_)                        \
-    X(CALL, "Call", "callee", N_, N_, N_, "args", N_)                                \
-    X(INDEX, "Index", "", "index", N_, N_, N_, N_)                                   \
-    X(SLICE, "Slice", "", "lo", "hi", N_, N_, N_)                                    \
-    X(MEMBER, "Member", "", N_, N_, N_, N_, N_) /* name */                           \
-    X(NEW, "New", "type", "init", N_, N_, N_, N_)                                    \
-    X(NEW_ARRAY, "NewArray", "elem", "count", N_, N_, N_, N_)                        \
-    X(INIT_LIST, "InitList", "type", N_, N_, N_, "", N_)                             \
-    X(DESIGNATOR, "Designator", "", N_, N_, N_, N_, N_) /* .name = a */              \
-    X(FN_EXPR, "FnExpr", "ret", "body", N_, N_, "params", N_)                        \
-    X(MACRO_CALL, "MacroCall", N_, N_, N_, N_, "", N_) /* name; list = MacroArg */   \
-    X(MACRO_ARG, "MacroArg", N_, N_, N_, N_, N_, N_)   /* lit.toks */                \
-    X(CONVERT, "Convert", "type", "value", N_, N_, N_, N_)                           \
-    X(IS, "Is", "type", "value", N_, N_, N_, N_)                                     \
-    X(SIZEOF, "Sizeof", "type", N_, N_, N_, N_, N_)                                  \
-    X(TYPEOF, "Typeof", "", N_, N_, N_, N_, N_)                                      \
-    X(DEFINED, "Defined", N_, N_, N_, N_, N_, N_) /* name */                         \
-    X(ASSERT, "Assert", "cond", "message", N_, N_, N_, N_)                           \
-    X(UNWRAP, "Unwrap", "", N_, N_, N_, N_, N_)                                      \
-    X(FILE_MACRO, "File", N_, N_, N_, N_, N_, N_)                                    \
-    X(LINE_MACRO, "Line", N_, N_, N_, N_, N_, N_)                                    \
-    X(REQUIRE, "Require", N_, N_, N_, N_, N_, N_) /* lit.str = path */               \
-    /* ---- statements ---- */                                                       \
-    X(BLOCK, "Block", N_, N_, N_, N_, "", N_)                                        \
-    X(EMPTY, "Empty", N_, N_, N_, N_, N_, N_)                                        \
-    X(EXPR_STMT, "ExprStmt", "", N_, N_, N_, N_, N_)                                 \
-    X(IF, "If", "cond", "then", "else", N_, N_, N_)                                  \
-    X(IF_CONST, "IfConst", "cond", N_, N_, N_, "then", "else")                       \
-    X(WHILE, "While", "cond", "body", N_, N_, N_, N_)                                \
-    X(DO_WHILE, "DoWhile", "body", "cond", N_, N_, N_, N_)                           \
-    X(FOR, "For", "init", "cond", "step", "body", N_, N_)                            \
-    X(FOREACH, "ForEach", "var", "iter", "body", N_, N_, N_)                         \
-    X(SWITCH, "Switch", "subject", N_, N_, N_, "", N_)                               \
-    X(CASE, "Case", N_, N_, N_, N_, "values", "body") /* no values: default */       \
-    X(BREAK, "Break", N_, N_, N_, N_, N_, N_)       /* name = label */               \
-    X(CONTINUE, "Continue", N_, N_, N_, N_, N_, N_) /* name = label */               \
-    X(FALLTHROUGH, "Fallthrough", N_, N_, N_, N_, N_, N_)                            \
-    X(RETURN, "Return", "", N_, N_, N_, N_, N_)                                      \
-    X(GOTO, "Goto", N_, N_, N_, N_, N_, N_) /* name = label */                       \
-    X(LABELED, "Labeled", "", N_, N_, N_, N_, N_)                                    \
-    X(TRY, "Try", "body", "catch", "finally", N_, N_, N_)                            \
-    X(CATCH, "Catch", "type", "body", N_, N_, N_, N_) /* name = binding */           \
-    X(THROW, "Throw", "", N_, N_, N_, N_, N_)                                        \
-    X(DEFER, "Defer", "", N_, N_, N_, N_, N_)                                        \
-    /* ---- declarations ---- */                                                     \
-    X(MODULE, "Module", N_, N_, N_, N_, "", N_)                                      \
-    X(LET, "Let", "type", "init", N_, N_, N_, N_)                                    \
-    X(FN_DECL, "FnDecl", "receiver", "ret", "body", N_, "params", "generics")        \
-    X(PARAM, "Param", "type", "default", N_, N_, N_, N_) /* op = EC_RECV_* */        \
-    X(GENERIC_PARAM, "GenericParam", N_, N_, N_, N_, N_, N_)                         \
-    X(STRUCT, "Struct", N_, N_, N_, N_, "fields", "generics")                        \
-    X(UNION, "Union", N_, N_, N_, N_, "fields", "generics")                          \
-    X(FIELD, "Field", "type", N_, N_, N_, N_, N_)                                    \
-    X(ENUM, "Enum", N_, N_, N_, N_, "", N_)                                          \
-    X(ENUM_MEMBER, "EnumMember", "value", N_, N_, N_, N_, N_)                        \
-    X(NAMESPACE, "Namespace", "path", N_, N_, N_, "", N_)                            \
-    X(USING, "Using", "path", N_, N_, N_, N_, N_) /* op = EC_USING_*; name = alias */ \
-    X(DEFINE, "Define", N_, N_, N_, N_, "params", N_) /* lit.toks = body */          \
-    X(MACRO_PARAM, "MacroParam", N_, N_, N_, N_, N_, N_) /* op = EC_MPARAM_* */      \
-    X(INCLUDE, "Include", N_, N_, N_, N_, N_, N_) /* lit.str = path */
+/* ---- constants (checker) ---------------------------------------------------- */
 
-typedef enum ec_NodeKind {
-#define EC_NK_ENUM(k, name, a, b, c, d, l, l2) EC_NK_##k,
-    EC_NODE_LIST(EC_NK_ENUM)
-#undef EC_NK_ENUM
-    EC_NK__COUNT
-} ec_NodeKind;
+typedef enum ec_ConstKind { CV_NONE = 0, CV_INT, CV_FLOAT, CV_BOOL, CV_CHAR, CV_STR } ec_ConstKind;
 
-/* Node flags */
-#define EC_NF_EXPORT    0x01u /* declaration marked export */
-#define EC_NF_CONST     0x02u /* let const */
-#define EC_NF_OPTIONAL  0x04u /* ?. member access */
-#define EC_NF_LEADING   0x08u /* path starts with '::' (enum shorthand) */
-#define EC_NF_PAREN     0x10u /* expression was parenthesized */
-#define EC_NF_TURBOFISH 0x20u /* segment args written as ::<...> */
+typedef struct ec_Const {
+    ec_ConstKind kind;
+    uint64_t     bits;   /* CV_INT/CV_BOOL/CV_CHAR: two's complement or unsigned per type */
+    int          big;    /* untyped CV_INT whose value is > INT64_MAX (bits is unsigned) */
+    double       f;      /* CV_FLOAT */
+    const char  *s;      /* CV_STR (not NUL-terminated) */
+    size_t       slen;
+} ec_Const;
 
-/* PARAM receivers (op) */
-enum { EC_RECV_NONE, EC_RECV_SELF, EC_RECV_CONST_SELF, EC_RECV_PTR_SELF, EC_RECV_PTR_CONST_SELF };
+/* ---- types as written --------------------------------------------------------- */
 
-/* USING forms (op) */
-enum { EC_USING_NAME, EC_USING_NAMESPACE, EC_USING_ENUM, EC_USING_STRUCT, EC_USING_ALIAS };
+typedef enum ec_ArraySuffix { ARR_NONE = 0, ARR_FIXED, ARR_SLICE, ARR_DYN, ARR_MAP } ec_ArraySuffix;
 
-/* MACRO_PARAM kinds (op) */
-enum { EC_MPARAM_EXPR, EC_MPARAM_TYPE, EC_MPARAM_IDENT, EC_MPARAM_BLOCK };
+typedef struct ec_TypeExpr {
+    ec_Span        span;
+    ec_TokKind     base;       /* TK_KW_INT etc., TK_IDENT (named), or TK_KW_AUTO */
+    const char    *name;       /* interned, for TK_IDENT */
+    int            is_const;   /* `const T`: the value (or, for pointers and slices, the
+                                  pointed-to elements) is read-only */
+    int            ptr_depth;
+    int            ptr_const;  /* `T *const p`: the pointer itself is read-only */
+    ec_Span        ptr_span;
+    ec_ArraySuffix array;
+    ec_Expr       *array_len;  /* ARR_FIXED */
+    struct ec_TypeExpr *map_key; /* ARR_MAP: the key type of `V name[K]` */
+    ec_Span        array_span;
+    int            is_funcptr; /* typedef R (*Name)(...): this TypeExpr is R */
+    struct ec_TypeExpr **fparams; /* is_funcptr: parameter types */
+    size_t         nfparams;
+    ec_Type       *resolved;   /* checker */
+} ec_TypeExpr;
 
-typedef struct ec_Node ec_Node;
+/* ---- expressions ------------------------------------------------------------- */
 
-typedef struct ec_NodeList {
-    ec_Node **items;
-    uint32_t  count;
-} ec_NodeList;
+typedef enum ec_ExprKind {
+    E_INT, E_FLOAT, E_CHAR, E_STRING, E_BOOL, E_NULL,
+    E_IDENT,
+    E_UNARY,      /* op: - + ! ~ & * */
+    E_INCDEC,     /* op: TK_INC / TK_DEC; postfix flag */
+    E_BINARY,     /* includes && and || */
+    E_ASSIGN,     /* op: TK_ASSIGN or a compound assignment */
+    E_COND,
+    E_CALL,
+    E_MEMBER,     /* arrow flag for -> */
+    E_INDEX,
+    E_SLICE,
+    E_CAST,
+    E_COMPOUND,   /* T{...} */
+    E_INITLIST,   /* {...} where the type comes from context */
+    E_SIZEOF,
+    E_NEW,
+    E_CONV        /* implicit conversion inserted by the checker */
+} ec_ExprKind;
 
-typedef struct ec_Name {
-    const char *s; /* NUL-terminated, in the arena; NULL if absent */
-    uint32_t    n;
-} ec_Name;
+typedef enum ec_DesigKind { DESIG_NONE = 0, DESIG_FIELD, DESIG_INDEX } ec_DesigKind;
 
-struct ec_Node {
-    uint16_t    kind; /* ec_NodeKind */
-    uint16_t    op;   /* operator token kind, or a kind-specific enum */
-    uint32_t    flags;
+typedef struct ec_InitItem {
+    ec_DesigKind desig;
+    const char  *field;     /* DESIG_FIELD */
+    ec_Expr     *index;     /* DESIG_INDEX */
+    ec_Span      desig_span;
+    ec_Expr     *value;
+    int64_t      slot;      /* checker: resolved field index or element index */
+} ec_InitItem;
+
+typedef struct ec_InitList {
+    ec_InitItem *items;
+    size_t       count;
+} ec_InitList;
+
+typedef enum ec_Builtin {
+    BI_NONE = 0,
+    BI_PRINT, BI_TO_STRING, BI_ASSERT,
+    BI_ARRAY_PUSH, BI_ARRAY_POP, BI_ARRAY_INSERT, BI_ARRAY_REMOVE, BI_ARRAY_CLEAR,
+    BI_WRAPPING_ADD, BI_WRAPPING_SUB, BI_WRAPPING_MUL,
+    BI_FORMAT, BI_COPY, BI_ABS, BI_MIN, BI_MAX, BI_CLAMP,
+    BI_SB_APPENDF,
+    BI_TO_BYTES, BI_FROM_BYTES, /* docs/SERIALIZATION.md */
+    BI_MAP_HAS, BI_MAP_GET, BI_MAP_REMOVE, BI_MAP_CLEAR, /* docs/DEFERRED_FEATURES.md */
+    BI_REPL_SHOW,   /* __repl_show(e): "TYPE\nVALUE" (REPL layers only, api/session.c) */
+    BI_REPL_TYPEOF, /* __repl_typeof(e): the type name of e, not evaluated (REPL layers only) */
+    BI_NATIVE, /* a library function implemented in C (vm/stdlib.c) */
+    BI__COUNT
+} ec_Builtin;
+
+struct ec_Expr {
+    ec_ExprKind kind;
     ec_Span     span;
-    ec_Name     name;
-    ec_Node    *a, *b, *c, *d;
-    ec_NodeList list, list2;
+    ec_Type    *type;   /* checker */
+    ec_Const    cv;     /* checker: constant value if cv.kind != CV_NONE */
+    int         parens; /* written inside parentheses */
     union {
-        uint64_t i;  /* INT; BOOL (0/1) */
-        uint32_t cp; /* CHAR */
-        struct {     /* STRING, FLOAT (text), REQUIRE, INCLUDE */
-            const char *s;
-            size_t      n;
-        } str;
-        struct { /* MACRO_ARG, DEFINE: token index range [first, end) */
-            uint32_t first, end;
-        } toks;
-    } lit;
+        struct { uint64_t value; } ilit;
+        struct { double value; } flit;
+        struct { uint32_t value; } clit;
+        struct { const char *s; size_t len; } slit;
+        struct { int value; } blit;
+        struct { const char *name; ec_Sym *sym; } ident;
+        struct { ec_TokKind op; ec_Expr *x; } unary;
+        struct { ec_TokKind op; int postfix; ec_Expr *x; } incdec;
+        struct { ec_TokKind op; ec_Expr *l, *r; ec_Type *optype; } binary;
+        struct { ec_TokKind op; ec_Expr *lhs, *rhs; ec_Type *optype; } assign;
+        struct { ec_Expr *c, *a, *b; } cond;
+        struct {
+            ec_Expr    *callee;
+            ec_Expr   **args;
+            size_t      nargs;
+            ec_Builtin  builtin; /* checker */
+            int         native;  /* checker: BI_NATIVE / BI_HOST function index */
+            ec_Sym     *func;    /* checker: direct call (NULL for calls through pointers) */
+            struct ec_Fmt *fmt;  /* checker: parsed print format */
+            const char *show;    /* checker: BI_REPL_SHOW value descriptor (vm/show.c) */
+        } call;
+        struct {
+            ec_Expr    *x;
+            const char *name;
+            ec_Span     name_span;
+            int         arrow;
+            int         field;  /* checker: field index, or -1 for .len */
+        } member;
+        struct { ec_Expr *x, *idx; } index;
+        struct { ec_Expr *x, *lo, *hi; } slice;
+        struct { ec_TypeExpr *te; ec_Expr *x; } cast;
+        struct { ec_TypeExpr *te; ec_InitList init; } compound;
+        ec_InitList initlist;
+        struct { ec_TypeExpr *te; } size_of;
+        struct {
+            ec_TypeExpr *te;
+            ec_Expr     *arena;    /* new(arena) T: NULL for the collector */
+            ec_Expr     *count;    /* new T[count] */
+            ec_InitList  init;     /* new T{...} */
+            int          has_init;
+        } new_;
+        struct { ec_Expr *x; } conv;
+    } u;
 };
 
-ec_Node    *ec_node_new(ec_Arena *ar, int kind);
-const char *ec_node_kind_name(int kind);
+/* ---- statements ------------------------------------------------------------- */
 
-/* Write an indented, human-readable tree. tokens/src (optional) let macro
- * arguments and bodies show their source text. The format is a debugging
- * aid and is not stable. */
-void ec_ast_dump(const ec_Node *root, const ec_Token *tokens, const char *src, int spans,
-                 ec_WriteFn out, void *ud);
+typedef struct ec_VarDecl {
+    ec_TypeExpr *te;
+    const char  *name;
+    ec_Span      name_span;
+    ec_Expr     *init;
+    int          is_export;
+    ec_Sym      *sym;   /* checker */
+} ec_VarDecl;
+
+typedef struct ec_SwitchClause {
+    ec_Expr  **labels;   /* case expressions */
+    size_t     nlabels;
+    int        is_default;
+    ec_Span    span;     /* first label */
+    ec_Stmt  **body;
+    size_t     nbody;
+} ec_SwitchClause;
+
+typedef enum ec_StmtKind {
+    S_EMPTY, S_BLOCK, S_DECLS, S_EXPR, S_IF, S_WHILE, S_DO, S_FOR, S_FOREACH, S_SWITCH,
+    S_BREAK, S_CONTINUE, S_FALLTHROUGH, S_RETURN,
+    S_DEFER, S_TRY, S_THROW, S_GOTO
+} ec_StmtKind;
+
+struct ec_Stmt {
+    ec_StmtKind kind;
+    ec_Span     span;
+    const char *label;      /* `name:` prefix (break/continue target, goto target) */
+    ec_Span     label_span;
+    /* checker, labeled statements: the braced block the label lives in and
+     * how many defers of that block precede it */
+    const ec_Stmt *label_block;
+    int         label_defers;
+    int         has_break;  /* checker: some break targets this statement */
+    int         exhaustive; /* checker: switch has a default or covers every enum member */
+    union {
+        struct { ec_Stmt **items; size_t count; } block;
+        struct { ec_VarDecl *items; size_t count; } decls;
+        struct { ec_Expr *e; } expr;
+        struct { ec_Expr *cond; ec_Stmt *then_s, *else_s; } if_;
+        struct { ec_Expr *cond; ec_Stmt *body; } while_; /* S_WHILE and S_DO */
+        struct { ec_Stmt *init; ec_Expr *cond; ec_Expr *step; ec_Stmt *body; } for_;
+        struct { ec_VarDecl var; ec_Expr *iter; ec_Stmt *body; } foreach;
+        struct { ec_Expr *subject; ec_SwitchClause *clauses; size_t nclauses; } switch_;
+        /* break/continue/goto; for goto `target` is the labeled statement */
+        struct { const char *label; ec_Span label_span; ec_Stmt *target; } jump;
+        struct { ec_Expr *value; } ret;
+        struct { ec_Stmt *body; } defer;
+        struct { ec_Stmt *body; ec_VarDecl var; ec_Stmt *handler; } try_;
+        struct { ec_Expr *value; } throw_;
+    } u;
+};
+
+/* ---- declarations ------------------------------------------------------------ */
+
+typedef struct ec_Param {
+    ec_TypeExpr *te;
+    const char  *name;
+    ec_Span      name_span;
+    ec_Sym      *sym; /* checker */
+} ec_Param;
+
+typedef struct ec_FieldDecl {
+    ec_TypeExpr *te;
+    const char  *name;
+    ec_Span      name_span;
+} ec_FieldDecl;
+
+typedef struct ec_EnumItem {
+    const char *name;
+    ec_Span     name_span;
+    ec_Expr    *value; /* may be NULL */
+    ec_Sym     *sym;   /* checker */
+} ec_EnumItem;
+
+typedef enum ec_DeclKind { D_FUNC, D_VAR, D_STRUCT, D_ENUM, D_TYPEDEF, D_IMPORT } ec_DeclKind;
+
+typedef struct ec_Decl {
+    ec_DeclKind kind;
+    ec_Span     span;
+    const char *file;       /* source the declaration was parsed from */
+    int         is_export;
+    /* Declarations provided by the host application (api/embed.c):
+     * host_index is the ec_register_type index of a host type, the
+     * ec_register_native index of a native function, or -1. */
+    int         is_host;
+    int32_t     host_index;
+    int         unit;       /* index of the file in the load (api/load.c); -1 for host
+                               declarations */
+    const char *name;
+    ec_Span     name_span;
+    union {
+        struct {
+            ec_TypeExpr *ret;
+            ec_Param    *params;
+            size_t       nparams;
+            ec_Stmt     *body;
+        } func;
+        ec_VarDecl var;
+        struct {
+            ec_FieldDecl *fields;
+            size_t        nfields;
+            int           opaque; /* host handle type: no fields, used only as `T *` */
+        } struct_;
+        struct { ec_EnumItem *items; size_t nitems; } enum_;
+        struct { ec_TypeExpr *te; } typedef_;
+        struct { const char *path; size_t len; } import;
+    } u;
+    ec_Sym *sym; /* checker */
+} ec_Decl;
+
+typedef struct ec_Ast {
+    const char *file;
+    ec_Decl   **decls;
+    size_t      ndecls;
+    /* Modules (api/load.c): the files this one imports, and whether it was
+     * compiled by an earlier load (then it is checked for its declarations
+     * but not compiled again; `module` is its ec_Module). */
+    struct ec_Ast **imports;
+    size_t          nimports;
+    int             reused;
+    void           *module;
+    /* A REPL layer (api/session.c): every declaration is exported, and of
+     * the names its imports export, the last import's win (later layers
+     * shadow earlier ones) instead of being ambiguous. */
+    int             layered;
+} ec_Ast;
 
 #endif /* EC_FRONT_AST_H */

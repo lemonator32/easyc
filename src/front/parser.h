@@ -1,5 +1,5 @@
 /*
- * parser.h - recursive-descent parser: tokens -> AST.
+ * parser.h - recursive-descent parser producing an ec_Ast.
  */
 #ifndef EC_FRONT_PARSER_H
 #define EC_FRONT_PARSER_H
@@ -7,23 +7,38 @@
 #include "core/arena.h"
 #include "core/diag.h"
 #include "front/ast.h"
-#include "front/lexer.h"
+#include "front/intern.h"
 
-/* Maximum nesting of expressions, statements and types. Keeps the C stack
- * bounded: deepest inputs need a few hundred KiB in unoptimized builds, so
- * WebAssembly hosts should link with a stack of at least 1 MiB (the
- * toolchains default to 64 KiB). */
-#define EC_MAX_NESTING 128
+/* Parse `src` into *out. Nodes are allocated from `arena`. Errors go to
+ * `diags`. Lines are numbered from `first_line` (normally 1). `prelude` (may be NULL) is an already parsed AST, parsed with the
+ * same interns, whose type names are visible in `src`, as are the `ntypes`
+ * interned names in `types` (the types exported by imported files). Returns 0 if parsing succeeded without errors, -1 otherwise (the
+ * partial AST is still usable for further checking). Out-of-memory sets
+ * arena->oom. */
+int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const char *file,
+             const char *src, size_t len, const ec_Ast *prelude, const char *const *types,
+             size_t ntypes, uint32_t first_line, ec_Ast *out);
 
-typedef struct ec_ParseResult {
-    ec_Node *module;     /* MODULE node; may be partial if there were errors */
-    int      incomplete; /* input ended early (unclosed bracket, comment, ...) */
-    int      oom;        /* memory ran out; the result is unusable */
-} ec_ParseResult;
+/* An `import "path";` found by ec_prescan: the decoded path (NUL-terminated)
+ * and the span of the string literal. */
+typedef struct ec_ImportRef {
+    const char *path;
+    size_t      len;
+    ec_Span     span;
+} ec_ImportRef;
 
-/* Parse a whole file. The token array may be modified (to split '>>' in
- * generic argument lists). */
-ec_ParseResult ec_parse(ec_Alloc *A, ec_Arena *arena, ec_DiagList *diags, const char *file,
-                        const char *src, ec_TokenArray *tokens);
+typedef struct ec_Prescan {
+    ec_ImportRef *imports;
+    size_t        nimports;
+    const char  **types; /* interned names of the exported structs, enums and typedefs */
+    size_t        ntypes;
+} ec_Prescan;
+
+/* A quick lexical scan of a file's top level for module loading: what it
+ * imports and which type names it exports (every type name if all_exported) (so files that import it can be
+ * parsed before it is). Errors are left for ec_parse to report. Returns -1
+ * if out of memory. */
+int ec_prescan(ec_Arena *arena, ec_Interns *interns, const char *file, const char *src,
+               size_t len, int all_exported, ec_Prescan *out);
 
 #endif /* EC_FRONT_PARSER_H */

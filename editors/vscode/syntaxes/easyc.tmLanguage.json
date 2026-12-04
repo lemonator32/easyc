@@ -1,0 +1,385 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "EasyC",
+  "scopeName": "source.easyc",
+  "fileTypes": [
+    "ec"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#import"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#statements"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.block.documentation.easyc",
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "captures": {
+            "0": {
+              "name": "punctuation.definition.comment.easyc"
+            }
+          }
+        },
+        {
+          "name": "comment.block.easyc",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "captures": {
+            "0": {
+              "name": "punctuation.definition.comment.easyc"
+            }
+          }
+        },
+        {
+          "name": "comment.line.double-slash.easyc",
+          "begin": "//",
+          "end": "$",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.easyc"
+            }
+          }
+        }
+      ]
+    },
+    "import": {
+      "match": "\\b(import)\\s*(\"[^\"]*\")",
+      "captures": {
+        "1": {
+          "name": "keyword.control.import.easyc"
+        },
+        "2": {
+          "name": "string.quoted.double.import.easyc"
+        }
+      }
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "comment": "struct Name / enum Name",
+          "match": "\\b(struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.easyc"
+            },
+            "2": {
+              "name": "entity.name.type.easyc"
+            }
+          }
+        },
+        {
+          "comment": "typedef ... Name;",
+          "match": "\\b(typedef)\\b[^;{]*?\\b([A-Za-z_][A-Za-z0-9_]*)\\s*;",
+          "captures": {
+            "1": {
+              "name": "storage.type.easyc"
+            },
+            "2": {
+              "name": "entity.name.type.easyc"
+            }
+          }
+        },
+        {
+          "comment": "a function definition or prototype (functions are declared at top level): [export] [const] Type [[..]] [*] name(",
+          "match": "^\\s*(?:(export)\\s+)?(?:(const)\\s+)?(?!(?:return|else|case|new|throw|defer|goto|sizeof|struct|enum|typedef)\\b)([A-Za-z_][A-Za-z0-9_]*)((?:\\s*\\[\\s*(?:\\.\\.)?\\s*\\])*)\\s*((?:\\*\\s*)*)\\s*\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": {
+              "name": "keyword.control.import.easyc"
+            },
+            "2": {
+              "name": "storage.modifier.easyc"
+            },
+            "3": {
+              "patterns": [
+                {
+                  "include": "#types"
+                },
+                {
+                  "match": ".+",
+                  "name": "entity.name.type.easyc"
+                }
+              ]
+            },
+            "4": {
+              "patterns": [
+                {
+                  "include": "#operators"
+                },
+                {
+                  "include": "#punctuation"
+                }
+              ]
+            },
+            "5": {
+              "name": "keyword.operator.pointer.easyc"
+            },
+            "6": {
+              "name": "entity.name.function.easyc"
+            }
+          }
+        }
+      ]
+    },
+    "statements": {
+      "patterns": [
+        {
+          "include": "#comments"
+        },
+        {
+          "include": "#strings"
+        },
+        {
+          "include": "#chars"
+        },
+        {
+          "include": "#numbers"
+        },
+        {
+          "include": "#keywords"
+        },
+        {
+          "include": "#types"
+        },
+        {
+          "include": "#constants"
+        },
+        {
+          "include": "#builtins"
+        },
+        {
+          "include": "#calls"
+        },
+        {
+          "include": "#operators"
+        },
+        {
+          "include": "#punctuation"
+        }
+      ]
+    },
+    "escapes": {
+      "patterns": [
+        {
+          "name": "constant.character.escape.easyc",
+          "match": "\\\\(?:[ntr0\\\\\"']|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]{1,6}\\})"
+        },
+        {
+          "name": "invalid.illegal.escape.easyc",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.easyc",
+      "begin": "\"",
+      "end": "\"|$",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.begin.easyc"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.end.easyc"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#escapes"
+        },
+        {
+          "name": "constant.other.placeholder.easyc",
+          "match": "%(?:%|[-+ 0#]*[0-9]*(?:\\.[0-9]+)?[a-zA-Z])"
+        }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.easyc",
+      "begin": "'",
+      "end": "'|$",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.begin.easyc"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.end.easyc"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#escapes"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.easyc",
+          "match": "\\b0[xX][0-9A-Fa-f_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.easyc",
+          "match": "\\b0[bB][01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.easyc",
+          "match": "\\b0[oO][0-7_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.easyc",
+          "match": "(?:\\b[0-9][0-9_]*\\.(?!\\.)[0-9_]*|(?<![\\w.])\\.[0-9][0-9_]*)(?:[eE][+-]?[0-9]+)?\\b|\\b[0-9][0-9_]*[eE][+-]?[0-9]+\\b"
+        },
+        {
+          "name": "constant.numeric.decimal.easyc",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.easyc",
+          "match": "\\b(if|else|for|while|do|switch|case|default|break|continue|fallthrough|return|goto)\\b"
+        },
+        {
+          "name": "keyword.control.exception.easyc",
+          "match": "\\b(try|catch|throw|defer)\\b"
+        },
+        {
+          "name": "keyword.control.import.easyc",
+          "match": "\\b(import|export)\\b"
+        },
+        {
+          "name": "keyword.operator.new.easyc",
+          "match": "\\b(new|sizeof)\\b"
+        },
+        {
+          "name": "storage.type.easyc",
+          "match": "\\b(struct|enum|typedef|auto)\\b"
+        },
+        {
+          "name": "storage.modifier.easyc",
+          "match": "\\bconst\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.builtin.easyc",
+          "match": "\\b(void|bool|string|char|int8|int16|int32|int64|uint8|uint16|uint32|uint64|int|uint|long|ulong|byte|float|double)\\b"
+        },
+        {
+          "name": "support.type.error.easyc",
+          "match": "\\b(Arena|Bytes|BytesBuilder|error|StringBuilder)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.easyc",
+          "match": "\\b(true|false|NULL)\\b"
+        },
+        {
+          "name": "constant.other.host.easyc",
+          "match": "\\bHOST_(WINDOWS|MACOS|LINUX|WASM)\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "match": "\\b(abs|acos|arena_create|arena_destroy|arena_reset|array_clear|array_insert|array_pop|array_push|array_remove|asin|assert|atan|bb_append|bb_append_byte|bb_clear|bb_len|bb_to_bytes|bytes_to_hex|bytes_to_string|ceil|clamp|copy|cos|exp|floor|fmod|format|from_bytes|hypot|is_inf|is_nan|log|map_clear|map_get|map_has|map_remove|max|min|parse_double|parse_int|pow|print|round|sb_append|sb_append_char|sb_appendf|sb_clear|sb_len|sb_to_string|sin|sqrt|string_compare|string_contains|string_ends_with|string_find|string_join|string_repeat|string_replace|string_split|string_starts_with|string_to_bytes|string_to_lower|string_to_upper|string_trim|tan|to_bytes|to_string|trunc|wrapping_add|wrapping_mul|wrapping_sub)\\b(?=\\s*\\()",
+      "name": "support.function.builtin.easyc"
+    },
+    "calls": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.call.easyc"
+        }
+      }
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.member.easyc",
+          "match": "->|\\.(?!\\.)"
+        },
+        {
+          "name": "keyword.operator.range.easyc",
+          "match": "\\.\\.\\.?"
+        },
+        {
+          "name": "keyword.operator.assignment.compound.easyc",
+          "match": "<<=|>>=|[-+*/%&|^]="
+        },
+        {
+          "name": "keyword.operator.increment.easyc",
+          "match": "\\+\\+|--"
+        },
+        {
+          "name": "keyword.operator.comparison.easyc",
+          "match": "==|!=|<=|>=|<|>"
+        },
+        {
+          "name": "keyword.operator.logical.easyc",
+          "match": "&&|\\|\\||!"
+        },
+        {
+          "name": "keyword.operator.bitwise.easyc",
+          "match": "<<|>>|[&|^~]"
+        },
+        {
+          "name": "keyword.operator.assignment.easyc",
+          "match": "="
+        },
+        {
+          "name": "keyword.operator.arithmetic.easyc",
+          "match": "[-+*/%]"
+        },
+        {
+          "name": "keyword.operator.ternary.easyc",
+          "match": "[?:]"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.terminator.statement.easyc",
+          "match": ";"
+        },
+        {
+          "name": "punctuation.separator.delimiter.easyc",
+          "match": ","
+        },
+        {
+          "name": "punctuation.section.block.easyc",
+          "match": "[{}]"
+        },
+        {
+          "name": "punctuation.section.brackets.easyc",
+          "match": "[\\[\\]]"
+        },
+        {
+          "name": "punctuation.section.parens.easyc",
+          "match": "[()]"
+        }
+      ]
+    }
+  }
+}

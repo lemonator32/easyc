@@ -1,13 +1,15 @@
-# Build trees
+# CMake preset build trees
 /build/
 /out/
 
-# Local CMake overrides
+# Local, per-developer presets
 CMakeUserPresets.json
 
-# Editors / IDEs
-.vs/
+# Editor and OS files
 .vscode/
 .idea/
 *.swp
 .DS_Store
+
+# Python bytecode (bench scripts)
+__pycache__/

@@ -15,9 +15,9 @@ static void *default_alloc(void *ud, void *ptr, size_t old_size, size_t new_size
     return realloc(ptr, new_size);
 }
 
-void ec_alloc_init(ec_Alloc *A, ec_AllocFn fn, void *ud, size_t limit) {
-    A->fn = fn ? fn : default_alloc;
-    A->ud = fn ? ud : NULL;
+void ec_alloc_init(ec_Alloc *A, ec_AllocFn func, void *ud, size_t limit) {
+    A->func = func ? func : default_alloc;
+    A->ud = func ? ud : NULL;
     A->limit = limit;
     A->used = 0;
     A->peak = 0;
@@ -30,7 +30,7 @@ void *ec_mem_realloc(ec_Alloc *A, void *p, size_t old_n, size_t new_n) {
 
     if (new_n == 0) {
         if (p) {
-            A->fn(A->ud, p, old, 0);
+            A->func(A->ud, p, old, 0);
             A->used -= old;
         }
         return NULL;
@@ -44,7 +44,7 @@ void *ec_mem_realloc(ec_Alloc *A, void *p, size_t old_n, size_t new_n) {
         }
     }
 
-    q = A->fn(A->ud, p, old, new_n);
+    q = A->func(A->ud, p, old, new_n);
     if (!q) return NULL;
 
     A->used = A->used - old + new_n;

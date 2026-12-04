@@ -14,7 +14,7 @@
 #include <stddef.h>
 
 typedef struct ec_Alloc {
-    ec_AllocFn fn;
+    ec_AllocFn func;
     void      *ud;
     size_t     limit;     /* 0 = unlimited */
     size_t     used;      /* live bytes */
@@ -22,8 +22,8 @@ typedef struct ec_Alloc {
     int        limit_hit; /* set when a request was refused because of limit */
 } ec_Alloc;
 
-/* fn == NULL selects the C runtime allocator. */
-void ec_alloc_init(ec_Alloc *A, ec_AllocFn fn, void *ud, size_t limit);
+/* func == NULL selects the C runtime allocator. */
+void ec_alloc_init(ec_Alloc *A, ec_AllocFn func, void *ud, size_t limit);
 
 /* Returns NULL on failure (and for n == 0). */
 void *ec_mem_alloc(ec_Alloc *A, size_t n);

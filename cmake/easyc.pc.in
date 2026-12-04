@@ -1,0 +1,10 @@
+prefix=@EC_PC_PREFIX@
+libdir=@EC_PC_LIBDIR@
+includedir=@EC_PC_INCLUDEDIR@
+
+Name: easyc
+Description: @PROJECT_DESCRIPTION@
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir}@EC_PC_CFLAGS@
+Libs: -L${libdir} -l@EC_PC_LIBNAME@@EC_PC_LIBS_EXTRA@
+Libs.private:@EC_PC_LIBS_PRIVATE@

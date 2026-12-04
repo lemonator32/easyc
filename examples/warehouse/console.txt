@@ -1,0 +1,11 @@
+Item *bolt = find_item("bolt")
+item_stock(bolt)
+restock(bolt, 30);
+item_stock(bolt)
+quote(bolt, 12)
+find_item("sprocket") == NULL
+quote(bolt, 0)
+int total = 0;
+for (int i = 1; i <= 3; i++) { total += quote(find_item("nut"), i); }
+total
+item_stock(42)

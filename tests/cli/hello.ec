@@ -1,3 +1,4 @@
-fn int main() {
+int main() {
+    print("Hello, EasyC!");
     return 0;
 }

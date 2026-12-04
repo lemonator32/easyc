@@ -6,13 +6,13 @@
  *   // expect: TEXT        one line of expected stdout (in order)
  *   // error: L:C TEXT     a load-time error at line L, column C whose message
  *                          contains TEXT (all load errors must be expected)
+ *   // error: F:L:C TEXT   the same, in an imported file whose path ends with F
+ *
+ * Imports are read from disk relative to the test file. Helper files live in
+ * directories whose names start with '_', which CMake does not run as tests.
  *   // throws: TEXT        main ends with an uncaught error containing TEXT
  *   // exit: N             expected return value of main (default 0)
  *   // skip: REASON        skip this test (exit code 77, which CTest reports as skipped)
- *   // mode: MODE          run (default): ec_load + ec_run_main
- *                          check: ec_check only (load-time errors, nothing runs)
- *                          ast: ec_check, and stdout is the syntax tree without spans
- *                          incomplete: ec_check must return EC_INCOMPLETE
  *
  * Exit codes: 0 pass, 1 fail, 2 usage/IO error, 77 skipped.
  */
@@ -66,6 +66,7 @@ static void sink_err(void *ud, const char *data, size_t len) {
 }
 
 typedef struct ExpectedError {
+    const char *file; /* NULL: the test file */
     unsigned    line, col;
     const char *text;
     int         matched;
@@ -78,10 +79,7 @@ typedef struct Expectations {
     const char   *throws;
     int           exit_code;
     const char   *skip;
-    int           mode;
 } Expectations;
-
-enum { MODE_RUN, MODE_CHECK, MODE_AST, MODE_INCOMPLETE };
 
 /* If `p` starts with `kw`, return the text after it (and one optional space). */
 static const char *directive(const char *p, const char *kw) {
@@ -121,6 +119,18 @@ static int parse_expectations(char *text, Expectations *E, const char *path) {
                     return -1;
                 }
                 e = &E->errors[E->n_errors];
+                e->file = NULL;
+                if (*v < '0' || *v > '9') {
+                    /* FILE:L:C - cut the file name off at its last ':' before the digits */
+                    char *colon = strchr(v, ':');
+                    if (!colon) {
+                        fprintf(stderr, "%s:%u: malformed error directive\n", path, lineno);
+                        return -1;
+                    }
+                    *colon = '\0';
+                    e->file = v;
+                    v = colon + 1;
+                }
                 if (sscanf(v, "%u:%u%n", &e->line, &e->col, &consumed) != 2) {
                     fprintf(stderr, "%s:%u: malformed error directive (want L:C TEXT)\n", path,
                             lineno);
@@ -137,15 +147,6 @@ static int parse_expectations(char *text, Expectations *E, const char *path) {
                 E->exit_code = atoi(v);
             } else if ((v = directive(p, "skip:")) != NULL) {
                 E->skip = v;
-            } else if ((v = directive(p, "mode:")) != NULL) {
-                if (strcmp(v, "run") == 0) E->mode = MODE_RUN;
-                else if (strcmp(v, "check") == 0) E->mode = MODE_CHECK;
-                else if (strcmp(v, "ast") == 0) E->mode = MODE_AST;
-                else if (strcmp(v, "incomplete") == 0) E->mode = MODE_INCOMPLETE;
-                else {
-                    fprintf(stderr, "%s:%u: unknown mode '%s'\n", path, lineno, v);
-                    return -1;
-                }
             } else {
                 continue;
             }
@@ -156,17 +157,28 @@ static int parse_expectations(char *text, Expectations *E, const char *path) {
     return 0;
 }
 
-static void dump_diagnostics(ec_State *S, const char *src, size_t len) {
+static void dump_diagnostics(ec_State *S, const char *path, const char *src, size_t len) {
     size_t n = 0, i;
     const ec_Diagnostic *d = ec_diagnostics(S, &n);
     for (i = 0; i < n; i++) {
         char buf[2048];
-        ec_diagnostic_format(&d[i], src, len, 0, buf, sizeof buf);
+        int here = !d[i].file || strcmp(d[i].file, path) == 0;
+        ec_diagnostic_format(&d[i], here ? src : NULL, here ? len : 0, 0, buf, sizeof buf);
         fprintf(stderr, "  %s", buf);
     }
 }
 
-static int check_load_errors(ec_State *S, Expectations *E) {
+static int ends_with(const char *s, const char *suffix) {
+    size_t n = strlen(s), m = strlen(suffix);
+    return n >= m && strcmp(s + n - m, suffix) == 0 && (n == m || s[n - m - 1] == '/');
+}
+
+static int same_file(const ExpectedError *e, const ec_Diagnostic *d, const char *path) {
+    if (!e->file) return !d->file || strcmp(d->file, path) == 0;
+    return d->file && ends_with(d->file, e->file);
+}
+
+static int check_load_errors(ec_State *S, Expectations *E, const char *path) {
     size_t n = 0, i, j;
     const ec_Diagnostic *d = ec_diagnostics(S, &n);
     int ok = 1;
@@ -176,25 +188,38 @@ static int check_load_errors(ec_State *S, Expectations *E) {
         if (d[i].severity != EC_SEV_ERROR) continue;
         for (j = 0; j < E->n_errors; j++) {
             ExpectedError *e = &E->errors[j];
-            if (e->line == d[i].line && e->col == d[i].col && strstr(d[i].message, e->text)) {
+            if (e->line == d[i].line && e->col == d[i].col && same_file(e, &d[i], path) &&
+                strstr(d[i].message, e->text)) {
                 e->matched = 1;
                 found = 1;
             }
         }
         if (!found) {
-            fprintf(stderr, "FAIL unexpected error %u:%u: %s\n", (unsigned)d[i].line,
-                    (unsigned)d[i].col, d[i].message);
+            fprintf(stderr, "FAIL unexpected error %s:%u:%u: %s\n", d[i].file ? d[i].file : "",
+                    (unsigned)d[i].line, (unsigned)d[i].col, d[i].message);
             ok = 0;
         }
     }
     for (j = 0; j < E->n_errors; j++) {
         if (!E->errors[j].matched) {
-            fprintf(stderr, "FAIL missing expected error %u:%u: %s\n", E->errors[j].line,
-                    E->errors[j].col, E->errors[j].text);
+            fprintf(stderr, "FAIL missing expected error %s%s%u:%u: %s\n",
+                    E->errors[j].file ? E->errors[j].file : "", E->errors[j].file ? ":" : "",
+                    E->errors[j].line, E->errors[j].col, E->errors[j].text);
             ok = 0;
         }
     }
     return ok;
+}
+
+static int read_file(void *ud, const char *p, char **data, size_t *len) {
+    (void)ud;
+    return ec_host_read_file(p, data, len);
+}
+
+static void free_file(void *ud, char *data, size_t len) {
+    (void)ud;
+    (void)len;
+    free(data);
 }
 
 int main(int argc, char **argv) {
@@ -246,35 +271,13 @@ int main(int argc, char **argv) {
     cfg.out = sink_out;
     cfg.err = sink_err;
     cfg.io_ud = &cap;
+    cfg.read_file = read_file;
+    cfg.free_file = free_file;
     S = ec_new(&cfg);
     if (!S) {
         fputs("lang_runner: ec_new failed\n", stderr);
         rc = 2;
         goto done;
-    }
-
-    if (E->mode != MODE_RUN) {
-        unsigned flags = E->mode == MODE_AST ? EC_CHECK_DUMP_AST | EC_CHECK_NO_SPANS : 0u;
-        ec_Status want = E->mode == MODE_INCOMPLETE ? EC_INCOMPLETE
-                         : E->n_errors            ? EC_ERR_LOAD
-                                                  : EC_OK;
-        st = ec_check(S, path, src, len, flags);
-        /* An error at end of input is "incomplete"; error tests accept both. */
-        if (st != want && !(want == EC_ERR_LOAD && st == EC_INCOMPLETE)) {
-            fprintf(stderr, "FAIL ec_check returned %s, expected %s\n", ec_status_name(st),
-                    ec_status_name(want));
-            dump_diagnostics(S, src, len);
-            ok = 0;
-        } else if (E->n_errors && !check_load_errors(S, E)) {
-            dump_diagnostics(S, src, len);
-            ok = 0;
-        }
-        if (strcmp(buf_str(&cap.out), buf_str(&E->out)) != 0) {
-            fprintf(stderr, "FAIL stdout mismatch\n--- expected ---\n%s--- actual ---\n%s",
-                    buf_str(&E->out), buf_str(&cap.out));
-            ok = 0;
-        }
-        goto report;
     }
 
     st = ec_load(S, path, src, len, &m);
@@ -284,13 +287,13 @@ int main(int argc, char **argv) {
                     ec_status_name(st));
             ok = 0;
         }
-        if (!check_load_errors(S, E)) {
+        if (!check_load_errors(S, E, path)) {
             ok = 0;
-            dump_diagnostics(S, src, len);
+            dump_diagnostics(S, path, src, len);
         }
     } else if (st != EC_OK) {
         fprintf(stderr, "FAIL ec_load returned %s\n", ec_status_name(st));
-        dump_diagnostics(S, src, len);
+        dump_diagnostics(S, path, src, len);
         ok = 0;
     } else {
         int code = 0;
@@ -319,7 +322,6 @@ int main(int argc, char **argv) {
         }
     }
 
-report:
     if (ok) printf("PASS %s\n", path);
     rc = ok ? 0 : 1;
 

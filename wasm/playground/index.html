@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EasyC Playground</title>
+<link rel="stylesheet" href="playground.css">
+<script type="module" src="playground.mjs"></script>
+</head>
+<body>
+<header>
+  <h1>EasyC Playground</h1>
+  <label class="examples">Example
+    <select id="examples">
+      <option value="hello">Hello</option>
+      <option value="structs">Structs and arrays</option>
+      <option value="errors">Errors and cleanup</option>
+      <option value="busy">A long computation</option>
+    </select>
+  </label>
+  <button id="run" type="button" disabled title="Run (Ctrl+Enter)">Run</button>
+  <button id="stop" type="button" disabled title="Stop the running program">Stop</button>
+  <button id="share" type="button" title="Copy a link to this program">Share</button>
+  <span id="status" role="status">Loading…</span>
+</header>
+<main>
+  <section class="editor" aria-label="Program">
+    <div class="code">
+      <pre id="gutter" aria-hidden="true">1</pre>
+      <div class="layers">
+        <pre id="highlight" aria-hidden="true"></pre>
+        <textarea id="source" spellcheck="false" autocomplete="off" autocapitalize="off"
+                  aria-label="EasyC source"></textarea>
+      </div>
+    </div>
+  </section>
+  <section class="output" aria-label="Output">
+    <h2>Output</h2>
+    <div id="output" aria-live="polite"></div>
+  </section>
+  <section class="repl" aria-label="REPL">
+    <h2>REPL <span class="hint">type :help</span></h2>
+    <div id="repl-log" aria-live="polite"></div>
+    <form id="repl-form" autocomplete="off">
+      <span id="repl-prompt">&gt;</span>
+      <input id="repl-input" spellcheck="false" aria-label="REPL input" disabled>
+    </form>
+  </section>
+</main>
+<footer><span id="version"></span> · Programs run in your browser, in a Web Worker, with a 64 MB memory limit.</footer>
+</body>
+</html>

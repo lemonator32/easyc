@@ -1,29 +1,62 @@
 # EasyC Language Specification
 
-*Draft 0.1 · December 1, 2026*
+*Draft 0.3 · December 2, 2026*
 
 ## 1. Overview
 
-EasyC is a mostly statically typed, garbage-collected, interpreted language with C syntax, designed to be embedded in host programs the way Lua and Python are. A source file is parsed, macro-expanded, name-resolved, and type-checked at **load time**, then executed on a bytecode VM at **run time**.
+EasyC is an early-stage language with a working interpreter, which implements this draft. EasyC is a small, statically typed, **C-inspired scripting language** for native applications, with traditional C-style syntax, automatic memory management by default, explicit control where it is needed, checked operations, and a first-class C embedding API. A source file is parsed, name-resolved, and type-checked at **load time**, then executed on a bytecode VM at **run time**.
+
+EasyC is C-inspired, not C-compatible. Its intended points of familiarity are:
+
+- C-style declarations (`int f(int a)`, `Player *p`), expressions, operators, and control flow
+- Structs, enums, explicit types, and pointer syntax (`*`, `&`, `->`)
+- Function pointers
+- A C embedding interface
+
+Its semantics differ substantially from C: memory is garbage-collected, pointers and arrays are bounds- and null-checked, there is no pointer arithmetic, and conversions and arithmetic are checked. C-like syntax does not imply C-like behavior. This specification does not claim source compatibility or that EasyC preserves C's programming model.
+
+### 1.1 Purpose and principles
+
+**Primary purpose:** extend native applications with approachable, familiar scripting. **Secondary purpose:** education, experimentation, and small standalone programs.
+
+1. **Familiarity over novelty.** Prefer recognizable C syntax unless a change meaningfully improves safety or simplicity.
+2. **Safety over compatibility.** Do not reproduce C behavior that creates avoidable hazards.
+3. **Convenience by default, control when needed.** Programs do not need to manage memory to be written, but explicit resource management and allocation facilities exist.
+4. **Embedding is first-class.** The runtime and the C API are designed together. The CLI is a thin host of the same runtime that applications embed.
+5. **Small.** Keep the type system approachable. Features that are not needed for the above are deferred (section 11).
+
+### 1.2 Goals and non-goals
 
 **Goals**
 
-- C-familiar syntax with C’s sharpest edges removed: no preprocessor, no undefined behavior, no unchecked pointers.
-- Static types by default, with `any` as an explicit dynamic escape hatch.
-- A small, Lua-style, C-friendly embedding API with memory and instruction limits.
+- Make native application scripting straightforward for C developers, including integration without a separate runtime installation.
+- Keep the runtime independent of the command-line executable.
+- Provide a C API for creating and destroying VMs, loading and running source, registering native functions and types, calling script functions, exchanging values, and reporting errors (section 10).
+- Keep adoption and performance claims evidence-based until a runnable interpreter and a small embedded host example exist.
 
 **Non-goals**
 
-- Source compatibility with C. EasyC looks like C but is not a superset of it.
-- Manual memory management, pointer arithmetic, or inline assembly.
+- Replacing C, C++, or established general-purpose systems languages.
+- Source compatibility with C, or retaining C's full programming model.
+- A header-file system, a preprocessor, classes and inheritance, operator overloading, or a complex ownership or lifetime system.
+- A complete security boundary for untrusted scripts based on checked operations alone.
+
+### 1.3 Open design questions
+
+- Are the proposed spellings that depart from C (`T name[..]` for dynamic arrays, `new`, `import`, `export`, the `a[i:j]` slice expression) the right ones, or should they be closer to C?
+- ~~Should the first release include `any` and sum types for host-value exchange?~~ Settled: `any` is not planned, maps were added (3.6.1), and sum types stay deferred as a possible checked, tagged union (section 11, [`DEFERRED_FEATURES.md`](DEFERRED_FEATURES.md)).
+- Which audience and host application demonstrate a compelling reason to choose EasyC over Lua, Wren, Janet, or another embedding option? Example hosts and benchmarks exist (10.5), but this is still unvalidated.
+
+The syntax and semantics below are proposals that make these questions concrete. Examples illustrate a direction; they do not by themselves settle the final language.
 
 ## 2. Lexical Structure
 
 - Source is UTF-8. Comments are `// line` and `/* block */` (block comments do not nest). Semicolons are required where C requires them.
-- Identifiers match `[A-Za-z_][A-Za-z0-9_]*`. Macro invocations are an identifier followed by `!`.
+- Identifiers match `[A-Za-z_][A-Za-z0-9_]*`.
 - Integer literals: `42`, `0x2A`, `0b101`, `1_000`. Float literals: `3.14`, `1e-3`. Char literals: `'a'` (a Unicode code point). String literals: `"text"` with escapes `\n \t \\ \" \0 \xNN \u{...}`.
-- Literals `true`, `false`, and `null`.
-- **Reserved words:** `let fn define struct union enum namespace using if else for while do switch case default break continue fallthrough return goto try catch finally throw defer const new self null true false any bool string void`, plus all built-in type names.
+- Literals `true`, `false`, and `NULL`.
+- **Reserved words:** `typedef struct enum const if else for while do switch case default break continue fallthrough return goto try catch throw defer new import export NULL true false bool string void`, plus all built-in type names.
+- There is no preprocessor. `#` is not a valid token.
 
 ## 3. Types
 
@@ -37,187 +70,285 @@ EasyC is a mostly statically typed, garbage-collected, interpreted language with
 | `int` `uint` `long` `ulong` `byte` | Aliases for `int32`, `uint32`, `int64`, `uint64`, `uint8` |
 | `float` `double` | IEEE-754 32-bit and 64-bit |
 | `char` | A Unicode code point (32-bit) |
-| `string` | Immutable UTF-8 text (see 3.7) |
-| `any` | A dynamically typed value, including `null` (see 3.9) |
+| `string` | Immutable UTF-8 text (3.7) |
+| `Bytes` | Immutable binary data (3.7.1) |
 | `void` | No value; only valid as a return type |
 
-### 3.2 Type grammar
+### 3.2 Declarators
 
-Types are self-contained prefix expressions, not C’s inside-out declarators:
+Declarations use C's `type name` form. Declarator syntax is a **restricted subset of C's**:
 
 ```c
-let int x = 1;
-let *int p = &x;               // pointer to int
-let int[10] arr;               // fixed-size array
-let int[] slice = arr[2:5];    // slice
-let fn int(int, int) op;       // function type
-let const string name = "hi";
+int x = 1;
+int *p = &x;                   // pointer to int
+const int *q = &x;             // pointer to read-only int
+int a[5];                      // fixed-size array
+int s[] = a;                   // slice (a checked view)
+int list[..];                  // dynamic array (growable)
+int ages[string];              // map from string to int (3.6.1)
+typedef int (*BinaryOp)(int, int);   // function pointer type
+BinaryOp op = add;
 ```
 
 Rules:
 
-- Postfix `[]` binds tightest, then prefix `*` and `const` (which apply to everything to their right), then postfix `?`, which applies to the whole type on its left.
-- So `*int[]` is a pointer to a slice, `(*int)[]` is a slice of pointers, `*int?` is a nullable pointer to int, and `*(int?)` is a non-null pointer to a nullable int.
-- Parentheses may group any type.
-- Function types are `fn ReturnType(ParamTypes)`. Parameter names are optional in type position, and `void` may be omitted for no result: `fn(int)`.
+- A declarator may contain `*` (pointer), one array suffix (`[N]`, `[]`, `[..]`, or a map's `[K]`, where `K` names a type), or a function-pointer form `T (*name)(Params)`. Arrays of pointers (`int *a[4]`) are allowed. Pointers to arrays and maps, arrays of arrays, and maps of arrays or maps are not: use a struct.
+- Function pointer types are declared through `typedef` (5.3), which is the only place the `(*name)(...)` form is needed.
+- `const` follows C: `const int *p` is a pointer to a read-only `int`, and `int *const p` is a pointer that cannot be reseated.
+- Type names are resolved before parsing declarations, so `a * b;` is an expression statement unless `a` names a type, and `int a[N]` (an array of constant size `N`) and `int m[K]` (a map keyed by type `K`) cannot be confused.
 
-### 3.3 Nullability and zero values
+### 3.3 Zero values and initialization
 
-- A type is **non-nullable** unless it ends in `?` or is `any`. Only nullable types (and `any`) can hold `null`.
-- A declaration without an initializer gets the type’s **zero value**: `0`, `0.0`, `false`, `'\0'`, `""`, zeroed arrays, zeroed structs and unions, the first member of an enum (see 3.8), and `null` for nullable types and `any`.
-- Types with **no zero value** are non-null pointers, non-nullable function types, and structs or arrays containing them. These must be explicitly initialized. `let *int p;` is a load-time error, and a struct with such a member requires every construction to initialize that member.
-- **Narrowing:** after a null check, a nullable local or parameter is treated as non-nullable in the guarded region, as long as it is not assigned or captured-and-mutated within it.
+Every variable is initialized. A declaration without an initializer gets the type's **zero value**: `0`, `0.0`, `false`, `'\0'`, `NULL`, `""`, zeroed arrays and structs, an empty dynamic array or map, and the enum member whose value is `0` (or the first member if none is `0`). Reading an uninitialized variable is therefore impossible. There are no implicit global variables.
+
+### 3.4 Conversions
+
+**Implicit conversions** are limited to those that cannot lose information:
+
+- Widening within the same signedness (`int8` to `int32`), unsigned to a wider signed type, any integer of 32 bits or fewer to `double`, and `float` to `double`.
+- `T *` to `const T *`.
+- A fixed or dynamic array to a slice of the same element type (3.6).
+- An integer literal to any integer type that can represent it; otherwise it is a load-time error.
+
+Everything else needs an explicit C-style cast `(type)expr` (6.1). There are no implicit narrowing conversions:
 
 ```c
-let int? x;                 // null
-if (x != null) { let int y = x; }   // x narrowed to int
-let int z = x ?? 0;
+int x = 10;
+float y = x;     // OK: widening
+int z = 3.14;    // load-time error
+int w = (int)3.14;   // OK: 3 (explicit, truncates toward zero)
 ```
 
-### 3.4 Implicit conversions
+Mixed signed/unsigned arithmetic is a load-time error without a cast. Conditions in `if`, `while`, `for`, `?:`, `&&`, `||`, and `!` must be `bool`: there is no integer or pointer truthiness. Write `if (p != NULL)`.
 
-Implicit conversions are limited to those that cannot lose information:
+### 3.5 Pointers
 
-- Widening within the same signedness (`int8` to `int32`), unsigned to a wider signed type, and any integer of 32 bits or fewer to `double`; `float` to `double`.
-- `T` to `T?`, and any value to `any`.
-- An integer literal converts to any integer type that can represent it, or it is a load-time error.
+- `T *` is a **managed pointer**. It may be `NULL`. It keeps its target alive and may point to a variable, a struct member, an array element, or a heap object. `&x` takes the address of an lvalue, `*p` dereferences, and `p->m` accesses a member. `.` does not auto-dereference: use `->` on pointers and `.` on values, as in C.
+- Dereferencing `NULL` throws an `error`. It never has undefined behavior.
+- Taking the address of a local promotes it to the heap, so pointers to locals are always safe to return.
+- **There is no pointer arithmetic**: no `p + n`, `p++`, or `p[i]`, no pointer subtraction, and no ordering comparisons. `==` and `!=` compare identity. Traverse data with arrays, slices, and `for` loops (3.6).
+- There are no `void *`, no pointer-to-integer casts, and no pointer reinterpretation.
+- **Raw native pointers do not exist in the language.** Native memory is reached through host-registered functions or opaque handle types (4.5, 10.2).
 
-Everything else needs `convert!`. Mixed signed/unsigned arithmetic is an error without an explicit conversion. Conditions in `if`, `while`, `for`, `?:`, `&&`, `||`, and `!` must be `bool`; there is no integer or pointer truthiness.
+### 3.6 Arrays, slices, and dynamic arrays
 
-### 3.5 Pointers and references
+- `T name[N]` is a fixed-size **value** type: `N` is a constant expression and the array is copied on assignment and when passed or returned. Arrays do not decay to pointers.
+- `T name[]` is a **slice**: a bounds-checked view over an array or heap buffer. It has `.len` and is indexed with `s[i]`. Indexing out of range throws an `error`. A fixed or dynamic array converts implicitly to a slice, so functions that read or write elements take slices:
 
-- `*T` is a **managed, non-null pointer**. It keeps its target alive and may point to a variable, a struct member, or an array element. `&x` takes the address of an lvalue. `*p` dereferences.
-- `*T?` may be null. There is **no pointer arithmetic**, no pointer-to-integer casts, and no `->`: the `.` operator auto-dereferences pointers.
-- `*const T` is a pointer through which the target cannot be modified.
-- Taking the address of a local, or capturing it in a closure, promotes it to the heap, so pointers to locals are always safe to return.
-- **References** exist only as method receivers (section 8). They are non-null, cannot be reseated, and cannot be stored or returned.
+```c
+int sum(const int values[]) {
+    int total = 0;
+    for (int v : values) { total += v; }
+    return total;
+}
 
-### 3.6 Arrays, slices, lists, and maps
+int a[4] = {1, 2, 3, 4};
+int t = sum(a);        // 10
+```
 
-- `T[N]` is a fixed-size **value** type (copied on assignment). `N` must be a constant expression.
-- `T[]` is a **slice**: a bounds-checked view of (pointer, offset, length) over an array or heap buffer. It has `.len` and is indexed with `s[i]` or sub-sliced with `s[a:b]`. Indexing out of range throws an `error`.
-- `new T[n]` allocates a zeroed heap buffer and returns a `T[]`.
-- The standard library provides the generic types `list<T>` (growable array) and `map<K, V>` (hash map). Both are reference types with methods (`push`, `pop`, `len`, `get`, `set`, `has`, `remove`) and support `[]` indexing.
-- Initializers use C-style braces with the type given by context or an explicit prefix: `let int[3] a = {1, 2, 3};` and `let auto = int[]{1, 2, 3};`.
+- `T name[..]` is a **dynamic array**: a growable, managed array and a reference type. It has `.len` and is manipulated through the built-in functions `array_push(xs, v)`, `array_pop(xs)`, `array_insert(xs, i, v)`, `array_remove(xs, i)`, and `array_clear(xs)`. It is indexed like a slice with the same bounds checks.
+- `a[i:j]` yields a slice over elements `i` up to `j` of an array, slice, dynamic array, or string. A slice of a dynamic array is valid until the array next grows.
+- `new T[n]` allocates a zeroed, garbage-collected buffer of `n` elements and returns a slice (4.2).
+- Initializers use C-style braces and designators: `int a[3] = {1, 2, 3};`, `int xs[..] = {1, 2, 3};`.
+- Bounds checking is always on.
+
+#### 3.6.1 Maps
+
+`V name[K]` is a **map** from keys of type `K` to values of type `V`. Like a dynamic array it is a managed reference type: assignment and passing share the map, and the zero value is a new empty map. A function that returns a map uses a `typedef` (`typedef int Counts[string];`).
+
+```c
+int ages[string];
+ages["bob"] = 42;              // insert, or replace the value
+ages["bob"]++;                 // update in place
+int a = ages["bob"];           // throws an error if the key is missing
+if (map_has(ages, "ann")) { ... }
+for (string name : ages) print("%s %d", name, ages[name]);
+```
+
+- **Keys** may be integers, `char`, `bool`, enums, `string` and `Bytes`: the types whose `==` compares values and never fails. Floating-point keys are not allowed (NaN is not equal to itself, and `0.0 == -0.0` while their bits differ), and neither are structs or pointers.
+- **Reading a missing key throws an `error`**, as an index out of range does. `map_has(m, k)` tests for a key and `map_get(m, k, &v)` stores its value and returns whether it was present. `map_remove(m, k)` removes a key and returns whether it was present; `map_clear(m)` removes every key. `m.len` is the number of entries.
+- **Iteration** (`for (K k : m)`) visits keys in insertion order, the same on every platform and every run. Replacing a value keeps its key's position; removing a key and inserting it again moves it to the end. Adding or removing keys while a loop iterates over the map throws an `error` at the loop's next step; replacing values is allowed.
+- **No address of a map element can be taken**, because entries move when the map grows: `&m[k]`, `&m[k].field`, slicing an array inside an entry, and passing such an array as a slice are load-time errors. Reading, assigning and updating entries in place (`m[k].hp -= 1`) are allowed. To share an entry, store pointers in the map.
+- Maps have no `==`, no brace initializer, and no `const` form yet.
 
 ### 3.7 Strings
 
-- `string` is an immutable, length-carrying UTF-8 byte sequence, not null-terminated. It is a value-like type: `==` compares contents, and `+` concatenates.
-- `s.len` is the length in bytes. `s[i]` yields a `byte`. Slicing `s[a:b]` yields a `string`. Unicode iteration is through `std::string` functions or `for (let char c : s)`.
-- The zero value is `""`. Mutable text is built with `std::StringBuilder`.
+- `string` is an immutable, length-carrying UTF-8 byte sequence, not null-terminated. `==` compares contents and `+` concatenates.
+- `s.len` is the length in bytes. `s[i]` yields a `byte`. `s[a:b]` yields a `string`. `for (char c : s)` iterates over code points.
+- The zero value is `""`. Mutable text is built with the built-in `StringBuilder` type.
+- `print` accepts a printf-style format and arguments that are type-checked at load time when the format is a literal: `print("Hello, %s!", name);`. String interpolation (`"Hello, {name}!"`) is deferred until the core language works.
 
-### 3.8 struct, union, enum
+#### 3.7.1 Bytes
+
+- `Bytes` is an immutable, length-carrying byte sequence that is not text. `b.len`, `b[i]` (a `byte`), `b[a:b]` (a `Bytes`), `for (byte x : b)`, `==` and `!=` work as for strings; `+`, ordering, `switch` and formatting do not. The zero value is empty. `Bytes` and `string` do not convert implicitly; `string_to_bytes`, `bytes_to_string` (which checks for valid UTF-8) and `bytes_to_hex` convert explicitly. Bytes are built with the built-in `BytesBuilder` type.
+- `to_bytes(v)` returns the bytes of a plain-data value (3.8): its C layout with every number in little-endian order and every padding byte 0. A `bool` is one byte, a `char` a 4-byte code point, and an enum a 4-byte signed value. The encoding is the same on every platform.
+- `from_bytes(data, &v)` decodes such bytes into a plain-data variable. Data whose length is not `sizeof` of its type throws an `error`. A `bool` byte other than 0 or 1, an enum value that is no member, or an invalid code point makes it return `false` and store nothing; otherwise it stores the value and returns `true`.
+- There is no view of a value's memory as bytes: values are not stored in their C layout, and a view could create values the type system rules out.
+
+### 3.8 Structs and enums
 
 ```c
-struct Point { float x; float y; }
+struct Player {
+    string name;
+    int health;
+    int max_health;
+};
 
-union Number { int64 i; double d; }
+enum Color { RED, GREEN = 5, BLUE };
 
-enum Color { Red, Green = 5, Blue }
-
-let Point p = Point{ .x = 1.0, .y = 2.0 };
-let struct { int a; int b; } anon;       // anonymous type in a declaration
+Player player = { .name = "Alice", .health = 100, .max_health = 100 };
 ```
 
-- Types are declared as blocks with no `typedef` and no trailing `;`. Members are `type name;`.
-- **Structs are value types**: assignment, argument passing, and return copy them. Share with `*Point`. Structs whose members are all plain data (numbers, `bool`, `char`, arrays of those, and nested plain structs) have **C-compatible layout** (declaration order, natural alignment), so hosts can share them directly.
-- **Unions** are restricted to plain-data members and are zero-filled before every write, so no stale bits are readable. Reading a member other than the last one written reinterprets the bytes and is well-defined for plain data.
-- **Enums** are collected into a namespace: `Color::Red`. The zero value is the member whose value is `0`; if none exists, the type has no zero value. Where the enum type can be inferred, `::Member` may be used: `value == ::Red`, `case ::Green:`. Enums convert to and from integers only through `convert!`.
-- `==` is defined for plain-data structs (member-wise), enums, pointers (by identity), and strings (by content). Other types do not support it unless a method defines it.
+- Struct and enum names are type names; the `struct` and `enum` keywords are not needed at the point of use. Declarations end with `;` as in C.
+- **Structs are value types**: assignment, argument passing, and return copy them. Share with `Player *`. Omitted members in an initializer get zero values.
+- Structs whose members are all plain data (numbers, `bool`, `char`, arrays of those, and nested plain structs) have **C-compatible layout** (declaration order, natural alignment), so hosts can share them by layout.
+- **Enum members** are global constants, as in C, and two enums declaring the same member name is a load-time error. Enums convert to and from integers only through a cast, and a value with no matching member throws. `switch` over an enum with no `default` must cover every member.
+- `==` is defined for plain-data structs (member-wise), enums, pointers (identity), and strings (by content).
+- Unions are deferred (section 11).
 
-### 3.9 `any`
+## 4. Memory Management
 
-`any` holds any value, including `null`, and carries its runtime type.
+EasyC uses a **mixed model** with three categories. Ordinary programs only ever use the first.
 
-- Assigning any value to `any` boxes it (value types are copied in).
-- On `any` values, operators, member access, indexing, and calls are resolved dynamically and throw an `error` on mismatch. Arithmetic follows the same promotion rules as static types.
-- Getting a typed value back requires `convert!(T, v)`, which throws on mismatch, or `convert!(T?, v)`, which yields `null`. `typeof!(v)` returns a type name as a `string`, and `is!(T, v)` yields a `bool`.
-- Results of operations on `any` are themselves `any`.
+### 4.1 Garbage-collected memory (the default)
 
-## 4. Declarations
+Structs, strings, slices' buffers, dynamic arrays, and anything created with `new` are garbage-collected. Nothing needs to be released. A promoted local (3.5) is also garbage-collected. **GC-managed objects can never be manually freed.** There is no `free`, which removes the double-free and dangling-pointer cases of C.
 
-The top level of a file contains **declarations only**: `let`, `fn`, types, `namespace`, `using`, `define`, `include!`, `require!`, and `if const`. Code runs from `fn main()`.
-
-### 4.1 Variables
+### 4.2 `new`
 
 ```c
-let x = 5;               // inferred (int)
-let int y = 5;
-let int z;               // zero value
-let int? n;              // null
-let const MAX = 100;     // constant (usable in array sizes and if const)
+Player *player = new Player;                       // zeroed
+Player *boss = new Player{ .name = "Boss", .health = 500 };
+int buf[] = new int[1024];                         // zeroed slice
 ```
 
-`let` accepts either `name = expr` (inferred type) or `type name` followed by `=` or `;`. Type position is only parsed where a declaration is expected, so `a * b;` is never ambiguous. Global initializers may be arbitrary expressions and run once per file, in textual order, when the file is first loaded.
+`new T` allocates a zeroed `T` and returns `T *`. `new T{ ... }` initializes it. `new T[n]` returns a slice. A negative or too-large size throws an `error`, and the host's memory limit applies.
 
-### 4.2 Functions
+### 4.3 Explicitly managed resources and `defer`
 
-```c
-fn int add(int a, int b) { return a + b; }
-fn greet(string name) { std::print("hi " + name); }   // return type inferred
-```
-
-- The return type may be omitted and is inferred; all `return` statements must unify to one type, and with no `return` value it is `void`.
-- Parameters are `type name` separated by commas. Default parameter values are allowed after required ones: `fn f(int a, int b = 0)`.
-- Top-level functions are visible throughout their file regardless of order.
-- Function names are not overloaded.
-
-### 4.3 Compile-time `if`
-
-`if const (cond) { ... } else { ... }` is evaluated at load time and may appear at top level or in a function body. `cond` must be a constant expression: literals, `let const` values, host-supplied constants, and `defined!(name)`. The untaken branch is **parsed but not resolved or type-checked**, so it may reference names that do not exist on the current platform.
+Files, sockets, operating-system handles, and other external resources have explicit lifecycles. They are host-registered **resource types** (10.2) created and closed through functions:
 
 ```c
-if const (defined!(HOST_WINDOWS)) {
-    fn string sep() { return "\\"; }
-} else {
-    fn string sep() { return "/"; }
+void read_save_file() {
+    File *file = file_open("save.dat", FILE_READ);
+    if (file == NULL) { return; }
+    defer file_close(file);
+
+    // Read file contents.
 }
 ```
 
-## 5. Expressions
+- `defer stmt;` schedules `stmt` to run when the enclosing **block** exits, in last-in-first-out order, whether by `break`, `continue`, `return`, or an error.
+- Using a resource after it is closed throws an `error`. A host may also register a finalizer so an unclosed resource is cleaned up when collected, but scripts should not rely on this.
+
+### 4.4 Arenas (optional manual allocation)
+
+For temporary data and performance-sensitive code, scripts can allocate from an **arena** and release everything at once:
+
+```c
+Arena *arena = arena_create(1024);
+defer arena_destroy(arena);
+
+Player *p = new(arena) Player;
+int scratch[] = new(arena) int[256];
+```
+
+- `new(arena) T` and `new(arena) T[n]` allocate from the arena instead of the collector. Arena allocations are zeroed and count against the memory limit.
+- `arena_reset(arena)` and `arena_destroy(arena)` invalidate every allocation made from it. Pointers and slices into an invalidated arena stay valid values (they can be compared, copied, and stored), but reading or writing through them throws an `error`.
+- `Arena` is a built-in handle type: it can only be used through a pointer, and an `Arena *` cannot cross the C API. `arena_create(chunk_bytes)` takes the size of the blocks the arena allocates from (0 picks a default). Using a `NULL` or destroyed arena (allocating from it, resetting it, or destroying it again) throws an `error`.
+- The collector traces arena memory, so it may hold strings, dynamic arrays, and pointers to collected objects, and collected objects may hold pointers into an arena. An arena that is never destroyed is collected like any other object once nothing refers to it or to its memory.
+- `new(arena)` cannot create dynamic arrays, and strings are never allocated in an arena.
+
+### 4.5 Native memory
+
+Scripts cannot hold raw native pointers. A host application shares memory with scripts by registering plain-data structs (shared by layout), opaque handle types, and native functions that operate on them. Any raw or unchecked operation belongs behind that deliberately restricted host interface.
+
+## 5. Declarations
+
+The top level of a file contains **declarations only**: variables, functions, `struct`, `enum`, `typedef`, and `import`. There are no header files and no forward declarations: top-level names are visible throughout their file regardless of order. Code runs from `main`.
+
+### 5.1 Variables
+
+```c
+int y = 5;
+int z;                // zero value
+const int MAX = 100;  // constant (usable in array sizes)
+auto x = 5;           // inferred type (int)
+```
+
+`auto` infers a local or global's type from its initializer. Global initializers may be arbitrary expressions and run once per file, in textual order, when the file is first loaded.
+
+### 5.2 Functions
+
+```c
+int add(int a, int b) { return a + b; }
+void greet(string name) { print("hi %s", name); }
+```
+
+- Return types are always written. Parameters are `type name` separated by commas.
+- Function names are not overloaded. There are no default parameter values.
+- A function name used as a value is a function pointer (5.3).
+- Proper tail calls are not guaranteed.
+
+### 5.3 Type aliases and function pointers
+
+`typedef Type Name;` gives a new name to a type, and is how function pointer types are written:
+
+```c
+typedef int (*BinaryOp)(int, int);
+typedef Node *NodeRef;
+
+int apply(BinaryOp op, int a, int b) { return op(a, b); }
+int r = apply(add, 2, 3);
+```
+
+- Aliases are transparent: an alias and its underlying type are the same type.
+- A function pointer may be `NULL`; calling it throws an `error`. Function pointers compare by identity.
+- Function pointers do not capture variables. Closures are deferred (section 11).
+
+## 6. Expressions
 
 Operators and precedence follow C, with these differences:
 
 - No comma operator. Assignment may be used as an expression but not directly as a condition.
-- Added: `??` (null coalescing), `?.` (null-propagating member access or call), and `s[a:b]` slicing.
-- `new T` allocates a zero-initialized `T` and returns `*T`; `new T{ ... }` initializes it. `new T[n]` returns `T[]`.
-- Integer overflow, division by zero, out-of-range shifts, and failed conversions throw an `error`. Wrapping arithmetic is available as `std::wrapping_add` and similar.
+- Pointer arithmetic does not exist (3.5).
+- Added: `a[i:j]` slicing (3.6).
+- Integer overflow, division by zero, out-of-range shifts, and failed conversions throw an `error`. Wrapping arithmetic is available as `wrapping_add`, `wrapping_sub`, and `wrapping_mul`.
 - Floating-point follows IEEE-754 (no exception on NaN or infinity).
 - Evaluation order is left to right for operands and arguments.
 
-### 5.1 `convert!`
+### 6.1 Casts
 
-`convert!(type, value)` replaces C casts.
+`(type)expr` is the only explicit conversion and replaces C's unchecked casts.
 
-- **Numeric:** narrowing that does not fit throws. `float` or `double` to integer truncates toward zero and throws on NaN or out-of-range values.
-- **To `string`:** numbers, `bool`, and `char` format to text. Parsing text into numbers is `std::parse_int` and `std::parse_double`, which return nullable results.
-- **Nullable to non-nullable:** throws if the value is `null`.
-- **`any` to `T`:** checked; throws on mismatch.
-- **Nullable targets (`T?`):** failure yields `null` instead of throwing.
-- **Enum and integer:** allowed in both directions; a value with no matching member is an error.
+- **Numeric:** narrowing that does not fit throws. `float` or `double` to an integer truncates toward zero and throws on NaN or out-of-range values.
+- **Enum and integer:** allowed in both directions; a value with no matching member throws.
+- **Pointer casts:** none, apart from the implicit `T *` to `const T *`.
 - **Unrelated types:** a load-time error.
+- To text: `to_string(value)` formats numbers, `bool`, and `char`. Parsing is `bool parse_int(string s, int *out)` and `bool parse_double(string s, double *out)`, which return whether parsing succeeded.
 
-### 5.2 Built-in macros
+### 6.2 Built-in functions
 
-`convert!`, `include!`, `require!`, `typeof!`, `is!`, `sizeof!` (plain-data types only), `defined!`, `assert!(cond, msg?)`, `unwrap!(x)` (throws if null), `file!()`, and `line!()`.
+These are ordinary functions known to the type checker, not macros: `print`, `to_string`, `parse_int`, `parse_double`, `assert(cond, msg)`, `array_push`, `array_pop`, `array_insert`, `array_remove`, `array_clear`, `map_has`, `map_get`, `map_remove`, `map_clear`, `arena_create`, `arena_reset`, `arena_destroy`, `to_bytes`, `from_bytes`, `copy(dst, src)` (copies `src.len` elements into a slice at least as long, with `memmove` semantics), and `sizeof(T)` for plain-data types. The standard library will add math, string, and I/O functions (I/O only when the host allows it).
 
-## 6. Statements
+## 7. Statements
 
-C’s `if`, `else`, `while`, `do/while`, `for`, `return`, `break`, `continue`, and blocks are unchanged, with these additions.
+C's `if`, `else`, `while`, `do/while`, `for`, `return`, `break`, `continue`, and blocks are unchanged, with these additions:
 
-- **`for` bindings are per-iteration**, so closures capture a distinct variable each time around.
-- **`for (let T x : expr)`** iterates over arrays, slices, `list`, strings (as `char`), and `map` (as key/value structs). It also accepts an iterator function of type `fn T?()`, ending when it returns `null`.
+- **`for` bindings are per-iteration.**
+- **`for (T x : expr)`** iterates over arrays, slices, dynamic arrays, strings (as `char`), `Bytes` (as `byte`), and the keys of maps, in insertion order (3.6.1).
 - **Labels:** `outer: for (...) { ... break outer; }`. `continue label;` also works.
+- `defer` runs at block exit (4.3).
 
-### 6.1 `switch`
+### 7.1 `switch`
 
 ```c
 switch (color) {
-    case ::Red:
-    case ::Green:       // stacked labels share a body
+    case RED:
+    case GREEN:         // stacked labels share a body
         handle();
         break;
-    case ::Blue, ::Other:   // comma form
+    case BLUE:
         fallthrough;
     default:
         other();
@@ -225,146 +356,129 @@ switch (color) {
 }
 ```
 
-- Every non-empty case body must end in `break`, `fallthrough`, `return`, `continue`, `throw`, or `goto`. Otherwise it is a load-time error.
+- Every non-empty case body must end in `break`, `fallthrough`, `return`, `continue`, `throw`, or `goto`; otherwise it is a load-time error.
 - `break` inside a `switch` exits the switch only; use a labeled break to exit an enclosing loop.
-- A `switch` over an enum with no `default` must cover every member.
 - Cases may switch on integers, `char`, enums, and strings.
 
-### 6.2 `goto`
+### 7.2 `goto`
 
-`goto label;` may only jump within the same function. It may not jump into a block, past a `let` initialization into its scope, or into a `try`. Jumping out of `try`, `defer` scopes, or nested blocks is allowed and runs the intervening cleanup.
+`goto label;` may only jump within the same function. It may not jump into a block, past a variable initialization into its scope, or into a `try`. Jumping out of `try` blocks and `defer` scopes is allowed and runs the intervening cleanup.
 
-### 6.3 `defer`
+## 8. Errors
 
-`defer stmt;` schedules `stmt` to run when the enclosing function exits, in last-in-first-out order, whether by return or by error.
-
-## 7. Functions as Values
-
-Functions are first-class. Anonymous functions use `fn` without a name:
-
-```c
-let add = fn int(int a, int b) { return a + b; };
-
-fn make_counter() {
-    let n = 0;
-    return fn() { n += 1; return n; };
-}
-
-let doubled = std::map(arr, fn(x) { return x * 2; });   // param types inferred
-```
-
-- In expression position, `fn` followed by `(` or a type is anonymous. In declaration position, `fn` followed by a name is a named function.
-- **Parameter types may be omitted only** in an anonymous function whose expected type is known from context.
-- **Capture is by reference.** Captured locals live on the heap and are shared between the closure and its creator. Capturing a struct captures the variable, not a copy.
-- Named functions may be declared inside function bodies and may refer to themselves.
-- Function values compare by identity. Nullable function types are written `fn int(int)?`.
-- Proper tail calls are guaranteed: `return f(x);` does not grow the call stack.
-- `Type::method` is an ordinary function value. `obj.method` without a call produces a **bound closure** that aliases `obj` (the variable is promoted as in 3.5).
-- A generic function used as a value needs a concrete instantiation: `let f = map::<int, string>;`, or inference from the target type.
-
-## 8. Methods
-
-Methods are declared outside the type with a qualified name:
-
-```c
-struct Vec { float x; float y; }
-
-fn float Vec::length(const self) { return std::sqrt(self.x * self.x + self.y * self.y); }
-fn void Vec::scale(self, float k) { self.x *= k; self.y *= k; }
-fn void Vec::reset(*self) { *self = Vec{}; }
-fn Vec Vec::origin() { return Vec{}; }        // static: no self
-```
-
-| First parameter | Receiver |
-| --- | --- |
-| `self` | Mutable reference |
-| `const self` | Immutable reference |
-| `*self` | Mutable pointer |
-| `*const self` | Pointer to const |
-| (none) | Static method |
-
-- `object.method(args)` is exactly `Type::method(object, args)`. The compiler takes the address of an lvalue or dereferences a pointer as needed to match the receiver.
-- Methods may be added to any type, including built-ins (`fn int int::squared(const self)`), from any file. A method name that collides with a member of the type is a load-time error. Two methods of the same name on the same type are also an error.
-- Generic types declare methods with their parameters: `fn T Box<T>::get(const self)`.
-- `using struct Name;` brings `Name`’s methods into scope as plain function names. `using Name::method;` imports one.
-
-## 9. Generics
-
-```c
-fn T max<T>(T a, T b) { return a > b ? a : b; }
-struct Pair<A, B> { A first; B second; }
-
-let m = max(1, 2);                   // inferred
-let n = max::<double>(1.0, 2.5);     // explicit: ::<> in expressions
-let Pair<int, string> p;             // no :: needed in type position
-let q = Pair::<int, string>{ .first = 1, .second = "x" };
-```
-
-- Generic parameters may be omitted at call sites when inferable. Explicit arguments in expressions use `::<...>`.
-- Generics are **instantiated at load time** (monomorphized) and type-checked at each instantiation. Errors name the instantiation. Constraint syntax is reserved for a future version.
-- Anonymous functions cannot be generic.
-
-## 10. Macros
-
-```c
-define swap!(a, b) {
-    let tmp = a;
-    a = b;
-    b = tmp;
-}
-
-define max_of!(a, b) { ((a) > (b) ? (a) : (b)) }
-
-swap!(x, y);
-```
-
-- Macros are **AST-based and hygienic**. Arguments are parsed as syntax trees and substituted as units, so no parenthesization tricks are needed, and names the macro introduces (`tmp` above) cannot collide with the caller’s names.
-- Parameters are expressions by default. A kind may be annotated: `type T`, `ident name`, `block body`, `expr e`.
-- The body is a template. A body that is a single expression is an expression macro; otherwise it expands to statements or declarations, depending on the call site.
-- Macros are collected before expansion, so definition order does not matter. Expansion depth is limited (default 256).
-- Macros may be exported from a file like any other declaration.
-
-## 11. Namespaces and Modules
-
-### 11.1 Namespaces
-
-```c
-namespace math::geo {
-    struct Point { float x; float y; }
-    fn float dist(Point a, Point b) { ... }
-}
-
-using math::geo::dist;            // one member
-using namespace math::geo;        // wildcard
-using enum Color;                 // enum members as bare names
-using struct Vec;                 // type’s methods as functions
-using d = math::geo::dist;        // alias
-```
-
-Namespaces nest and may be reopened. `using` is block-scoped, so a wildcard import inside a function does not leak outward. Ambiguous names from two wildcards are an error only when the name is used. The `::` operator resolves, in order: namespace member, enum member, then type method.
-
-### 11.2 Files, `export`, `include!`, `require!`
-
-- Each file is a module. Declarations are **private unless marked `export`**: `export fn f() {}`, `export struct S {}`, `export let const X = 1;`, `export define m!() {}`, `export namespace n {}`.
-- `include!("path");` imports all exports of a file into the current scope, like `using namespace`.
-- `let name = require!("path");` binds `name` to the file’s exports as a **static namespace alias**, used as `name::member`. It may only appear at top level or in a top-level `if const`.
-- Paths must be string literals. They resolve relative to the importing file, then through host-configured search paths, with a default `.ec` extension. The host may replace the loader entirely (for virtual file systems or sandboxing).
-- **Each file loads once**, keyed by its canonical identifier. Every import of it shares the same exports and the same global state. Its global initializers run at first load, after the initializers of the files it imports.
-- **Circular imports** are allowed. Declarations are collected before any initializer runs, so functions and types can refer to each other. If an initializer reads a global of a file in the cycle that has not been initialized yet, it throws an `error`.
-- `fn main()` is invoked only for the entry file. Imported files’ `main` functions are never run, and the host may call any exported function.
-
-## 12. Errors
+Runtime failures (bounds violations, `NULL` dereference, overflow, failed casts, use after close) throw an `error`. Scripts may also throw their own:
 
 ```c
 try {
-    let n = convert!(int, risky());
+    int n = (int)risky();
 } catch (error e) {
-    std::print(e.message);
-} finally {
-    cleanup();
+    print("%s", e.message);
 }
 
 throw error{ .message = "bad input", .code = 12 };
 ```
 
-- The built-in `struct error { string message; int code; string trace; any data; }`
+- The built-in `struct error { string message; int code; string trace; }`.
+- Cleanup belongs in `defer`; there is no `finally`.
+- An uncaught `error` in `main` stops the program, reports the message and trace to the host's error sink, and makes the CLI exit with status 70.
+- Exceeding a host-imposed instruction or memory limit is **not catchable** by scripts; it is reported to the host (10.4).
+
+## 9. Modules
+
+There are no namespaces. Each file is a module, and a file's top level is one flat scope.
+
+- Declarations are **private unless marked `export`**: `export int f() {}`, `export struct S {};`, `export typedef int (*Op)(int);`, `export const int X = 1;`.
+- `import "path";` imports all exports of a file into the current file's top-level scope. It may only appear at top level. Imports are not re-exported: a file sees the exports of the files it imports, not of the files they import, and `export import` is an error.
+- A name declared in the importing file hides an imported name. If two imported files export the same name, using that name is a load-time error that names both files; declaring the name locally resolves it. Use a name prefix (`geo_dist`) to keep related names apart, as C libraries do.
+- Paths must be string literals. They resolve relative to the importing file, then through host-configured search paths, with a default `.ec` extension (added when the last path component has no extension). A candidate path is normalized lexically (`.` and `dir/..` components are removed, `\` becomes `/`); the result is the file's canonical identifier. The host may replace the loader entirely (for virtual file systems or sandboxing).
+- **Each file loads once**, keyed by its canonical identifier. Every import of it shares the same exports and global state. Its global initializers run at first load, after the initializers of the files it imports.
+- **Circular imports** are allowed. Declarations are collected before any initializer runs. In a cycle, the file reached first through the imports is initialized last. If an initializer reads or writes a global of a file in the cycle that has not been initialized yet, directly or through a function of that file, it throws an `error`. Calling such a function is allowed as long as it does not use its file's globals.
+- The entry function is `int main()` or `int main(string args[])`, invoked only for the entry file. Imported files' `main` functions are never run, and the host may call any exported function.
+- Host-provided constants (`ec_declare`, 10.2) appear as global `const` values in every file.
+
+## 10. Embedding
+
+The runtime is a library with one public header, `include/easyc.h`, and the `easyc` CLI is a client of that same header. This section states what the embedding API guarantees. The comments in `include/easyc.h` specify each function exactly, and [`docs/EMBEDDING.md`](EMBEDDING.md) explains how to use them.
+
+### 10.1 States and workflow
+
+All work happens in an `ec_State`. States are independent: they share no globals, heap, host declarations, or registered functions. A state is not thread-safe, so each one is used by one thread at a time. An `ec_Config` sets the allocator, the memory and instruction limits, where `print` output and error traces go, and how source files are read. The core library never touches the file system itself: `ec_load_file` and `import` read files only through the host's `read_file` callback.
+
+```c
+#include <easyc.h>
+#include <stdio.h>
+#include <string.h>
+
+static ec_Status log_message(ec_State *S, void *ud) {
+    (void)ud;
+    fprintf(stderr, "script: %s\n", ec_to_string(S, 0, NULL));
+    return EC_OK;
+}
+
+int main(void) {
+    static const char src[] = "int main() { log_message(\"hello\"); return 0; }";
+    ec_State *S = ec_new(NULL);
+    ec_Module *m;
+    int exit_code = 0;
+    ec_register_native(S, "void log_message(string msg)", log_message, NULL);
+    if (ec_load(S, "script.ec", src, strlen(src), &m) != EC_OK ||
+        ec_run_main(S, m, &exit_code) != EC_OK) {
+        size_t n = 0;
+        const ec_Diagnostic *d = ec_diagnostics(S, &n);
+        if (n > 0) fprintf(stderr, "%s\n", d[0].message);
+        exit_code = 1;
+    }
+    ec_free(S);
+    return exit_code;
+}
+```
+
+Every API function returns an `ec_Status` (or a value that signals failure, such as `NULL`). The library never terminates the process, never uses `setjmp`/`longjmp`, and does not stop on a misused call: it reports one as `EC_ERR_ARG` with a diagnostic.
+
+### 10.2 Host capabilities
+
+A host extends the language for its scripts with three kinds of declarations, made before it loads the scripts that use them:
+
+- **`ec_declare`** adds constants, enums, and `typedef`s, written in EasyC syntax. They appear as global declarations in every file.
+- **`ec_register_type`** adds a plain-data struct, which is shared with C by layout and copied in and out, or an opaque **handle** or **resource** type (`File *`). Scripts cannot create, dereference, or alter a handle; they can only pass back handles the host gave them. A resource is closed explicitly. Using one after it is closed throws an `error`, and an optional finalizer runs if an open resource is collected or the state is freed.
+- **`ec_register_native`** adds a native function, given as an EasyC prototype such as `"int clamp_hp(int hp)"`. Scripts call it like any function, and the type checker checks those calls against the prototype.
+
+Each declaration is checked when it is made. Scripts cannot redefine host declarations, and host declarations cannot change while a run is in progress or suspended.
+
+Values cross between C and EasyC on a **value stack**. The types that can cross are `bool`, integers, `char`, floating-point numbers, `string`, `Bytes` (as its own value type, never as text), host structs (by value or pointer), handles, and function pointers whose own parameter and result types can cross. A host calls only the functions a script marks with `export`: by name with `ec_call`, or through a function handle that it looks up once with `ec_find_function` and calls with `ec_call_function`. A script passes a callback to the host as a function-pointer value, which the host calls with `ec_call_value`. Arguments are checked against the function's parameter types before it runs, and natives may call back into scripts.
+
+### 10.3 Garbage collection and native references
+
+The collector is **non-moving mark-and-sweep**. Values on the value stack are roots. To keep a script value longer, a host takes a reference (`ec_ref_new`) and releases it when done (`ec_ref_release`). `ec_free` releases any references that remain. Native code must not keep any other pointer to a script value, such as a string's text, after the value leaves the stack. Function handles need no reference, because script functions live as long as their state. Hosts can set `gc_stress` in the configuration to collect at every allocation, which exposes native code that breaks this rule.
+
+### 10.4 Errors, limits, and isolation
+
+When a run ends with an uncaught `error`, `ec_last_error` describes it exactly as a script would see it in `catch`: its message, its code (`-1` for errors raised by the runtime), and its trace, plus where it was raised. The same error is written to the configured error sink. Load errors are reported as diagnostics with file, line, and column.
+
+Hosts can set a memory limit, which covers everything the state allocates, and an instruction limit for each run. A map operation counts as one step, so map keys are hashed with a seeded hash that scripts cannot predict, keeping them from choosing keys that collide; hosts running untrusted scripts should set `ec_Config.hash_seed` from a random source. `ec_interrupt` stops a run from another thread or a signal handler. Exceeding a limit is **not catchable** by scripts (section 8). In yield mode, a run that uses up its instruction budget is suspended rather than stopped, and `ec_resume` continues it with a fresh budget.
+
+A script has no ambient authority: the language and its standard library have no file, network, process, clock, or environment access, so a script affects the world only through the natives its host registers. Checked operations, unforgeable handles, limits, and independent states contain a script, but they are not a complete security sandbox. Native functions run with the host's privileges and are the trust boundary. Memory and time spent inside natives are not counted against the limits. Hostile code needs operating-system isolation as well.
+
+### 10.5 Validation
+
+Three example host applications exercise the API (`examples/`): a scripted robot, a scheduler that runs untrusted scripts side by side, and a warehouse with hot-reloaded rules and an in-app console. `bench/README.md` compares interpreter performance, the host code for the same task, and the cost of calls between C and scripts with Lua, Wren, and Janet. Whether EasyC gives a C developer a compelling reason to choose it over those languages is still unvalidated. A graphical or game demonstration with its logic scripted in EasyC would test that best.
+
+## 11. Deferred features
+
+These were in earlier drafts or are common in other languages. They are excluded from the first implementation until a demonstrated need exists. Earlier-draft syntax is shown for reference only.
+
+| Feature | Status |
+| --- | --- |
+| Macros (`define`, `name!(...)`) and `if const` | Deferred; no preprocessor |
+| Generics | Not initially |
+| `any` | No: it would move type errors to run time, and every need found has a typed answer ([`DEFERRED_FEATURES.md`](DEFERRED_FEATURES.md)) |
+| Sum types, tuples, intersection types | Deferred; use a struct with an enum tag. Sum types may return once, as a checked, tagged `union` |
+| Nullable-type syntax `T?`, `??`, `?.` | Dropped; pointers may be `NULL` and are checked |
+| Methods and `Type.method` syntax | Dropped; use functions with a name prefix (`Player_damage(&p, 5)`) |
+| Closures and anonymous functions | Deferred; function pointers only. A callback takes an id and looks its data up in a map, as C's `void *user_data` does |
+| Unions | Deferred: the precise collector needs to know which slots hold references, so a union of references needs a runtime tag (see sum types) |
+| Pointer arithmetic, `alloc!`, `free!`, `resize!` | Dropped in favor of slices, `new`, and arenas |
+| Classes, inheritance, operator overloading, multiple inheritance | No |
+| Async/await | Later, if needed |
+| Complex ownership or lifetime system | No |
+| String interpolation | After the core language works |

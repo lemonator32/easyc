@@ -1,0 +1,58 @@
+name: Playground
+
+# Builds the browser playground (build/wasm-emscripten/playground) and
+# publishes it to GitHub Pages. In the repository's settings, Pages must use
+# "GitHub Actions" as its source.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time; a newer push replaces a queued one, but a
+# deployment in progress is allowed to finish.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - uses: mymindstorm/setup-emsdk@v14
+
+      - name: Configure
+        run: cmake --preset wasm-emscripten -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build --preset wasm-emscripten --target easyc_playground
+
+      # The JavaScript API and playground tests, under Node.
+      - name: Test
+        run: ctest --preset wasm-emscripten -R '^wasm/'
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/wasm-emscripten/playground
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

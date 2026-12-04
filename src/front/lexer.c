@@ -1,716 +1,560 @@
 #include "front/lexer.h"
 
-#include "core/utf8.h"
-
+#include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
-static const char *const token_descs[] = {
-#define EC_TK_DESC(name, desc) desc,
-    EC_TOKEN_LIST(EC_TK_DESC)
-#undef EC_TK_DESC
+static const char *const tok_spellings[TK__COUNT] = {
+#define X(name, s) s,
+    EC_TOKENS(X)
+#undef X
 };
 
-const char *ec_token_desc(int kind) {
-    if (kind < 0 || kind >= EC_TK__COUNT) return "token";
-    return token_descs[kind];
+const char *ec_tok_spelling(ec_TokKind k) {
+    return (k >= 0 && k < TK__COUNT) ? tok_spellings[k] : "?";
 }
 
-/* ---- lexer state -------------------------------------------------------- */
-
-typedef struct Lx {
-    const char    *src;
-    size_t         len, pos;
-    uint32_t       line, col;
-    int            line_start;
-    ec_DiagList   *diags;
-    const char    *file;
-    ec_Arena      *arena;
-    ec_TokenArray *out;
-    int            oom;
-    /* scratch buffer for decoding string literals */
-    char          *buf;
-    size_t         buf_len, buf_cap;
-} Lx;
-
-typedef struct Pos {
-    size_t   off;
-    uint32_t line, col;
-} Pos;
-
-static Pos here(const Lx *L) {
-    Pos p;
-    p.off = L->pos;
-    p.line = L->line;
-    p.col = L->col;
-    return p;
-}
-
-static int peek(const Lx *L, size_t ahead) {
-    size_t i = L->pos + ahead;
-    return i < L->len ? (unsigned char)L->src[i] : -1;
-}
-
-static void advance(Lx *L) {
-    unsigned char c = (unsigned char)L->src[L->pos++];
-    if (c == '\n') {
-        L->line++;
-        L->col = 1;
-        L->line_start = 1;
-    } else if (!ec_utf8_is_cont(c)) {
-        L->col++;
+void ec_lex_init(ec_Lexer *L, const char *file, const char *src, size_t len, ec_DiagList *d) {
+    L->src = src;
+    L->len = len;
+    L->pos = 0;
+    L->cur.line = 1;
+    L->cur.col = 1;
+    L->file = file;
+    L->diags = d;
+    /* Skip a UTF-8 byte order mark. */
+    if (len >= 3 && (unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB &&
+        (unsigned char)src[2] == 0xBF) {
+        L->pos = 3;
     }
 }
 
-static void advance_n(Lx *L, size_t n) {
-    while (n-- && L->pos < L->len) advance(L);
+void ec_lex_error(ec_DiagList *d, const char *file, ec_Span sp, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    ec_diag_addv(d, EC_SEV_ERROR, file, sp.start.line, sp.start.col, sp.end.line, sp.end.col, fmt,
+                 ap);
+    va_end(ap);
 }
 
-static void error_at(Lx *L, Pos start, Pos end, const char *fmt, const char *arg) {
-    uint32_t el = end.line, ec = end.col;
-    if (end.off <= start.off) el = ec = 0;
-    if (ec_diag_add(L->diags, EC_SEV_ERROR, L->file, start.line, start.col, el, ec, fmt, arg) != 0)
-        L->oom = 1;
+/* ---- UTF-8 ---------------------------------------------------------------- */
+
+size_t ec_utf8_encode(uint32_t cp, char out[4]) {
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
 }
 
-static ec_Token *push(Lx *L, int kind, Pos start) {
-    ec_TokenArray *T = L->out;
-    ec_Token *t;
-    if (T->count == T->cap) {
-        size_t ncap = T->cap ? T->cap * 2 : 256;
-        ec_Token *items =
-            (ec_Token *)ec_mem_realloc_array(T->A, T->items, T->cap, ncap, sizeof *items);
-        if (!items) {
-            L->oom = 1;
-            return NULL;
+size_t ec_utf8_decode(const unsigned char *s, size_t n, uint32_t *cp) {
+    uint32_t c;
+    size_t need, i;
+    if (n == 0) {
+        *cp = 0xFFFD;
+        return 1;
+    }
+    c = s[0];
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    } else if ((c & 0xE0) == 0xC0) {
+        need = 1;
+        c &= 0x1F;
+    } else if ((c & 0xF0) == 0xE0) {
+        need = 2;
+        c &= 0x0F;
+    } else if ((c & 0xF8) == 0xF0) {
+        need = 3;
+        c &= 0x07;
+    } else {
+        *cp = 0xFFFD;
+        return 1;
+    }
+    if (need >= n) {
+        *cp = 0xFFFD;
+        return 1;
+    }
+    for (i = 1; i <= need; i++) {
+        if ((s[i] & 0xC0) != 0x80) {
+            *cp = 0xFFFD;
+            return 1;
         }
-        T->items = items;
-        T->cap = ncap;
+        c = (c << 6) | (s[i] & 0x3F);
     }
-    t = &T->items[T->count++];
-    memset(t, 0, sizeof *t);
-    t->kind = (uint16_t)kind;
-    t->flags = (uint16_t)(L->line_start ? EC_TOKF_LINE_START : 0);
-    t->off = (uint32_t)start.off;
-    t->len = (uint32_t)(L->pos - start.off);
-    t->span.line = start.line;
-    t->span.col = start.col;
-    t->span.end_line = L->line;
-    t->span.end_col = L->col;
-    L->line_start = 0;
+    /* Reject overlong forms, surrogates and out-of-range values. */
+    if ((need == 1 && c < 0x80) || (need == 2 && c < 0x800) || (need == 3 && c < 0x10000) ||
+        c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) {
+        *cp = 0xFFFD;
+        return 1;
+    }
+    *cp = c;
+    return need + 1;
+}
+
+/* ---- scanning --------------------------------------------------------------- */
+
+static int peek(const ec_Lexer *L, size_t ahead) {
+    size_t p = L->pos + ahead;
+    return p < L->len ? (unsigned char)L->src[p] : -1;
+}
+
+static void advance(ec_Lexer *L) {
+    unsigned char c;
+    if (L->pos >= L->len) return;
+    c = (unsigned char)L->src[L->pos++];
+    if (c == '\n') {
+        L->cur.line++;
+        L->cur.col = 1;
+    } else if ((c & 0xC0) != 0x80) {
+        L->cur.col++;
+    }
+}
+
+static int is_ident_start(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int is_digit(int c) {
+    return c >= '0' && c <= '9';
+}
+
+static int is_ident_char(int c) {
+    return is_ident_start(c) || is_digit(c);
+}
+
+/* Skips whitespace and comments. Returns nonzero if anything was skipped. */
+static int skip_space(ec_Lexer *L) {
+    int skipped = 0;
+    for (;;) {
+        int c = peek(L, 0);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v') {
+            advance(L);
+        } else if (c == '/' && peek(L, 1) == '/') {
+            while (L->pos < L->len && peek(L, 0) != '\n') advance(L);
+        } else if (c == '/' && peek(L, 1) == '*') {
+            ec_Span sp;
+            sp.start = L->cur;
+            advance(L);
+            advance(L);
+            for (;;) {
+                if (L->pos >= L->len) {
+                    sp.end = L->cur;
+                    sp.end.line = sp.start.line;
+                    sp.end.col = sp.start.col + 2;
+                    ec_lex_error(L->diags, L->file, sp, "unterminated block comment");
+                    return 1;
+                }
+                if (peek(L, 0) == '*' && peek(L, 1) == '/') {
+                    advance(L);
+                    advance(L);
+                    break;
+                }
+                advance(L);
+            }
+        } else {
+            return skipped;
+        }
+        skipped = 1;
+    }
+}
+
+static ec_TokKind keyword(const char *s, size_t n) {
+    int k;
+    for (k = TK_FIRST_KEYWORD; k < TK__COUNT; k++) {
+        const char *kw = tok_spellings[k];
+        if (strlen(kw) == n && memcmp(kw, s, n) == 0) return (ec_TokKind)k;
+    }
+    return TK_IDENT;
+}
+
+static ec_Token finish(ec_Lexer *L, ec_Token t, ec_TokKind k) {
+    t.kind = k;
+    t.len = (size_t)(L->src + L->pos - t.text);
+    t.span.end = L->cur;
     return t;
 }
 
-static int buf_put(Lx *L, const char *s, size_t n) {
-    if (L->buf_len + n > L->buf_cap) {
-        size_t ncap = L->buf_cap ? L->buf_cap : 64;
-        char *nb;
-        while (ncap < L->buf_len + n) ncap *= 2;
-        nb = (char *)ec_mem_realloc(L->out->A, L->buf, L->buf_cap, ncap);
-        if (!nb) {
-            L->oom = 1;
+/* Scan a quoted literal body; returns 0 if terminated. */
+static int scan_quoted(ec_Lexer *L, int quote) {
+    advance(L); /* opening quote */
+    for (;;) {
+        int c = peek(L, 0);
+        if (c < 0 || c == '\n') return -1;
+        if (c == quote) {
+            advance(L);
+            return 0;
+        }
+        if (c == '\\') {
+            advance(L);
+            if (peek(L, 0) < 0 || peek(L, 0) == '\n') return -1;
+        }
+        advance(L);
+    }
+}
+
+ec_Token ec_lex_next(ec_Lexer *L) {
+    ec_Token t;
+    int c;
+
+    t.space_before = skip_space(L);
+    t.text = L->src + L->pos;
+    t.span.start = L->cur;
+    t.len = 0;
+
+    c = peek(L, 0);
+    if (c < 0) return finish(L, t, TK_EOF);
+
+    if (is_ident_start(c)) {
+        while (is_ident_char(peek(L, 0))) advance(L);
+        t = finish(L, t, TK_IDENT);
+        t.kind = keyword(t.text, t.len);
+        return t;
+    }
+
+    if (is_digit(c) || (c == '.' && is_digit(peek(L, 1)))) {
+        int is_float = 0;
+        if (c == '0' && (peek(L, 1) == 'x' || peek(L, 1) == 'X' || peek(L, 1) == 'b' ||
+                         peek(L, 1) == 'B' || peek(L, 1) == 'o' || peek(L, 1) == 'O')) {
+            advance(L);
+            advance(L);
+            while (is_ident_char(peek(L, 0))) advance(L);
+            return finish(L, t, TK_INT);
+        }
+        while (is_digit(peek(L, 0)) || peek(L, 0) == '_') advance(L);
+        if (peek(L, 0) == '.' && peek(L, 1) != '.') {
+            is_float = 1;
+            advance(L);
+            while (is_digit(peek(L, 0)) || peek(L, 0) == '_') advance(L);
+        }
+        if (peek(L, 0) == 'e' || peek(L, 0) == 'E') {
+            int n = peek(L, 1);
+            if (is_digit(n) || ((n == '+' || n == '-') && is_digit(peek(L, 2)))) {
+                is_float = 1;
+                advance(L);
+                if (n == '+' || n == '-') advance(L);
+                while (is_digit(peek(L, 0))) advance(L);
+            }
+        }
+        /* Swallow any suffix so the decoder can report it as one token. */
+        while (is_ident_char(peek(L, 0))) advance(L);
+        return finish(L, t, is_float ? TK_FLOAT : TK_INT);
+    }
+
+    if (c == '"' || c == '\'') {
+        if (scan_quoted(L, c) != 0) {
+            t = finish(L, t, TK_ERROR);
+            ec_lex_error(L->diags, L->file, t.span, c == '"' ? "unterminated string literal"
+                                                             : "unterminated character literal");
+            return t;
+        }
+        return finish(L, t, c == '"' ? TK_STRING : TK_CHAR);
+    }
+
+    advance(L);
+#define TWO(ch, k2, k1) \
+    if (peek(L, 0) == (ch)) { advance(L); return finish(L, t, k2); } return finish(L, t, k1)
+
+    switch (c) {
+    case '{': return finish(L, t, TK_LBRACE);
+    case '}': return finish(L, t, TK_RBRACE);
+    case '(': return finish(L, t, TK_LPAREN);
+    case ')': return finish(L, t, TK_RPAREN);
+    case '[': return finish(L, t, TK_LBRACKET);
+    case ']': return finish(L, t, TK_RBRACKET);
+    case ';': return finish(L, t, TK_SEMI);
+    case ',': return finish(L, t, TK_COMMA);
+    case ':': return finish(L, t, TK_COLON);
+    case '?': return finish(L, t, TK_QUESTION);
+    case '~': return finish(L, t, TK_TILDE);
+    case '.':
+        if (peek(L, 0) == '.') {
+            advance(L);
+            if (peek(L, 0) == '.') {
+                advance(L);
+                return finish(L, t, TK_ELLIPSIS);
+            }
+            return finish(L, t, TK_DOTDOT);
+        }
+        return finish(L, t, TK_DOT);
+    case '+':
+        if (peek(L, 0) == '+') { advance(L); return finish(L, t, TK_INC); }
+        TWO('=', TK_PLUS_ASSIGN, TK_PLUS);
+    case '-':
+        if (peek(L, 0) == '-') { advance(L); return finish(L, t, TK_DEC); }
+        if (peek(L, 0) == '>') { advance(L); return finish(L, t, TK_ARROW); }
+        TWO('=', TK_MINUS_ASSIGN, TK_MINUS);
+    case '*': TWO('=', TK_STAR_ASSIGN, TK_STAR);
+    case '/': TWO('=', TK_SLASH_ASSIGN, TK_SLASH);
+    case '%': TWO('=', TK_PERCENT_ASSIGN, TK_PERCENT);
+    case '^': TWO('=', TK_CARET_ASSIGN, TK_CARET);
+    case '=': TWO('=', TK_EQ, TK_ASSIGN);
+    case '!': TWO('=', TK_NE, TK_BANG);
+    case '&':
+        if (peek(L, 0) == '&') { advance(L); return finish(L, t, TK_ANDAND); }
+        TWO('=', TK_AMP_ASSIGN, TK_AMP);
+    case '|':
+        if (peek(L, 0) == '|') { advance(L); return finish(L, t, TK_OROR); }
+        TWO('=', TK_PIPE_ASSIGN, TK_PIPE);
+    case '<':
+        if (peek(L, 0) == '<') {
+            advance(L);
+            TWO('=', TK_SHL_ASSIGN, TK_SHL);
+        }
+        TWO('=', TK_LE, TK_LT);
+    case '>':
+        if (peek(L, 0) == '>') {
+            advance(L);
+            TWO('=', TK_SHR_ASSIGN, TK_SHR);
+        }
+        TWO('=', TK_GE, TK_GT);
+    case '#': {
+        size_t save = L->pos;
+        while (peek(L, 0) == ' ') advance(L);
+        if (L->len - L->pos >= 7 && memcmp(L->src + L->pos, "include", 7) == 0) {
+            while (L->pos < L->len && peek(L, 0) != '\n') advance(L);
+            t = finish(L, t, TK_ERROR);
+            ec_lex_error(L->diags, L->file, t.span,
+                         "EasyC has no preprocessor; use 'import \"file\";' instead of #include");
+            return t;
+        }
+        (void)save;
+        while (L->pos < L->len && peek(L, 0) != '\n') advance(L);
+        t = finish(L, t, TK_ERROR);
+        ec_lex_error(L->diags, L->file, t.span,
+                     "EasyC has no preprocessor ('#' is not a valid token)");
+        return t;
+    }
+    default:
+        break;
+    }
+#undef TWO
+
+    /* Consume the rest of a multi-byte character so it is reported once. */
+    while (L->pos < L->len && ((unsigned char)L->src[L->pos] & 0xC0) == 0x80) advance(L);
+    t = finish(L, t, TK_ERROR);
+    if (c >= 0x20 && c < 0x7F) {
+        ec_lex_error(L->diags, L->file, t.span, "unexpected character '%c'", c);
+    } else {
+        ec_lex_error(L->diags, L->file, t.span, "unexpected character in source");
+    }
+    return t;
+}
+
+/* ---- literal decoding --------------------------------------------------------- */
+
+int ec_lex_int_value(ec_DiagList *d, const char *file, const ec_Token *t, uint64_t *out) {
+    const char *s = t->text, *end = t->text + t->len;
+    unsigned base = 10;
+    uint64_t v = 0;
+    int ndigits = 0, last_us = 0;
+
+    if (t->len > 1 && s[0] == '0') {
+        switch (s[1]) {
+        case 'x': case 'X': base = 16; s += 2; break;
+        case 'b': case 'B': base = 2; s += 2; break;
+        case 'o': case 'O': base = 8; s += 2; break;
+        default:
+            if (is_digit(s[1]) || s[1] == '_') {
+                ec_lex_error(d, file, t->span,
+                             "leading zeros are not allowed in integer literals (EasyC has no "
+                             "C-style octal; write 0o%.*s for octal)",
+                             (int)(t->len - 1), t->text + 1);
+                return -1;
+            }
+        }
+    }
+    for (; s < end; s++) {
+        unsigned dv;
+        char c = *s;
+        if (c == '_' && ndigits > 0) {
+            last_us = 1;
+            continue;
+        }
+        if (c >= '0' && c <= '9') dv = (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') dv = (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') dv = (unsigned)(c - 'A' + 10);
+        else dv = 99;
+        if (dv >= base) {
+            if (base == 10 && ndigits > 0 &&
+                (c == 'u' || c == 'U' || c == 'l' || c == 'L' || c == 'f' || c == 'F')) {
+                ec_lex_error(d, file, t->span,
+                             "integer literal suffixes are not supported; use a cast such as "
+                             "(long)%.*s",
+                             (int)(s - t->text), t->text);
+            } else {
+                ec_lex_error(d, file, t->span, "invalid digit '%c' in integer literal", c);
+            }
             return -1;
         }
-        L->buf = nb;
-        L->buf_cap = ncap;
+        last_us = 0;
+        ndigits++;
+        if (v > (UINT64_MAX - dv) / base) {
+            ec_lex_error(d, file, t->span, "integer literal is too large");
+            return -1;
+        }
+        v = v * base + dv;
     }
-    memcpy(L->buf + L->buf_len, s, n);
-    L->buf_len += n;
+    if (ndigits == 0 || last_us) {
+        ec_lex_error(d, file, t->span, "malformed integer literal");
+        return -1;
+    }
+    *out = v;
     return 0;
 }
 
-/* ---- character classes -------------------------------------------------- */
+int ec_lex_float_value(ec_DiagList *d, const char *file, const ec_Token *t, double *out) {
+    char buf[128];
+    size_t i, n = 0;
+    char *endp;
 
-static int is_digit(int c) { return c >= '0' && c <= '9'; }
-static int is_alpha(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
-static int is_alnum(int c) { return is_alpha(c) || is_digit(c); }
+    for (i = 0; i < t->len; i++) {
+        char c = t->text[i];
+        if (c == '_') continue;
+        if (!(is_digit(c) || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-')) {
+            ec_lex_error(d, file, t->span,
+                         "invalid suffix on floating-point literal (EasyC has no 'f' suffix; "
+                         "a literal converts to float where needed)");
+            return -1;
+        }
+        if (n + 1 >= sizeof buf) {
+            ec_lex_error(d, file, t->span, "floating-point literal is too long");
+            return -1;
+        }
+        buf[n++] = c;
+    }
+    buf[n] = '\0';
+    /* TODO(M5): locale-independent parser (plan 4.2). The library never calls
+     * setlocale, so strtod sees the "C" locale unless the host changes it. */
+    errno = 0;
+    *out = strtod(buf, &endp);
+    if (*endp != '\0') {
+        ec_lex_error(d, file, t->span, "malformed floating-point literal");
+        return -1;
+    }
+    if (errno == ERANGE && (*out > 1.0 || *out < -1.0)) {
+        ec_lex_error(d, file, t->span, "floating-point literal is out of range");
+        return -1;
+    }
+    return 0;
+}
 
-static int hex_val(int c) {
+static int hexval(int c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
 }
 
-/* ---- UTF-8 validation pre-pass ------------------------------------------ */
-
-static void validate_utf8(Lx *L) {
-    const unsigned char *s = (const unsigned char *)L->src;
-    size_t i = 0;
-    uint32_t line = 1, col = 1;
-    while (i < L->len) {
-        uint32_t cp;
-        int n;
-        if (s[i] < 0x80) {
-            if (s[i] == '\n') {
-                line++;
-                col = 1;
-            } else {
-                col++;
-            }
-            i++;
-            continue;
-        }
-        n = ec_utf8_decode(s + i, L->len - i, &cp);
-        if (n == 0) {
-            if (ec_diag_add(L->diags, EC_SEV_ERROR, L->file, line, col, 0, 0,
-                            "invalid UTF-8 byte 0x%02X", (unsigned)s[i]) != 0)
-                L->oom = 1;
-            /* one error per bad sequence: skip its continuation bytes */
-            n = 1;
-            while (i + (size_t)n < L->len && ec_utf8_is_cont(s[i + (size_t)n])) n++;
-        }
-        i += (size_t)n;
-        col++;
-    }
-}
-
-/* ---- whitespace and comments -------------------------------------------- */
-
-static void skip_trivia(Lx *L) {
-    for (;;) {
-        int c = peek(L, 0);
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v') {
-            advance(L);
-        } else if (c == '/' && peek(L, 1) == '/') {
-            while (L->pos < L->len && L->src[L->pos] != '\n') advance(L);
-        } else if (c == '/' && peek(L, 1) == '*') {
-            Pos start = here(L);
-            advance_n(L, 2);
-            for (;;) {
-                if (L->pos >= L->len) {
-                    Pos end = start;
-                    end.off = start.off + 2;
-                    end.col = start.col + 2;
-                    error_at(L, start, end, "%s", "unterminated block comment");
-                    L->out->incomplete = 1;
-                    return;
-                }
-                if (L->src[L->pos] == '*' && peek(L, 1) == '/') {
-                    advance_n(L, 2);
-                    break;
-                }
-                advance(L);
-            }
-        } else {
-            return;
-        }
-    }
-}
-
-/* ---- identifiers and keywords ------------------------------------------- */
-
-static int keyword_kind(const char *s, size_t n) {
-    int k;
-    for (k = EC_TK_FIRST_KEYWORD; k < EC_TK__COUNT; k++) {
-        const char *d = token_descs[k]; /* "'let'" */
-        if (strncmp(d + 1, s, n) == 0 && d[n + 1] == '\'' && d[n + 2] == '\0') return k;
-    }
-    return EC_TK_IDENT;
-}
-
-static void lex_ident(Lx *L, Pos start) {
-    int kind;
-    while (is_alnum(peek(L, 0))) advance(L);
-    kind = keyword_kind(L->src + start.off, L->pos - start.off);
-    if (kind == EC_TK_IDENT && peek(L, 0) == '!' && peek(L, 1) != '=') {
-        advance(L);
-        kind = EC_TK_MACRO;
-    }
-    push(L, kind, start);
-}
-
-/* ---- numbers ------------------------------------------------------------ */
-
-/* Reject '_' that is doubled, trailing, or next to a non-digit. */
-static int underscores_ok(const char *s, size_t n) {
-    size_t i;
-    for (i = 0; i < n; i++) {
-        if (s[i] != '_') continue;
-        if (i == 0 || i + 1 == n) return 0;
-        if (!is_alnum((unsigned char)s[i - 1]) || s[i - 1] == '_') return 0;
-        if (!is_alnum((unsigned char)s[i + 1])) return 0;
-        if (s[i - 1] == 'x' || s[i - 1] == 'X' || s[i - 1] == 'b' || s[i - 1] == 'B') {
-            if (i == 2 && s[0] == '0') return 0; /* 0x_1 */
-        }
-        if (s[i - 1] == 'e' || s[i - 1] == 'E' || s[i + 1] == 'e' || s[i + 1] == 'E') {
-            /* decimal only: 1_e5 / 1e_5; hex digits e/E are fine */
-            if (!(n > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))) return 0;
-        }
-    }
-    return 1;
-}
-
-static void lex_number(Lx *L, Pos start) {
-    int base = 10, is_float = 0, bad = 0;
-    size_t digits_start;
-    ec_Token *t;
-
-    if (peek(L, 0) == '0' && (peek(L, 1) == 'x' || peek(L, 1) == 'X')) {
-        base = 16;
-        advance_n(L, 2);
-    } else if (peek(L, 0) == '0' && (peek(L, 1) == 'b' || peek(L, 1) == 'B')) {
-        base = 2;
-        advance_n(L, 2);
-    }
-    digits_start = L->pos;
-
-    if (base != 10) {
-        while (is_alnum(peek(L, 0))) advance(L);
-    } else {
-        while (is_digit(peek(L, 0)) || peek(L, 0) == '_') advance(L);
-        if (peek(L, 0) == '.' && is_digit(peek(L, 1))) {
-            is_float = 1;
-            advance(L);
-            while (is_digit(peek(L, 0)) || peek(L, 0) == '_') advance(L);
-        }
-        if ((peek(L, 0) == 'e' || peek(L, 0) == 'E') &&
-            (is_digit(peek(L, 1)) ||
-             ((peek(L, 1) == '+' || peek(L, 1) == '-') && is_digit(peek(L, 2))))) {
-            is_float = 1;
-            advance_n(L, 2);
-            while (is_digit(peek(L, 0)) || peek(L, 0) == '_') advance(L);
-        }
-        if (is_alnum(peek(L, 0))) {
-            Pos sfx = here(L);
-            while (is_alnum(peek(L, 0))) advance(L);
-            {
-                char tmp[64];
-                size_t n = L->pos - sfx.off;
-                if (n > sizeof tmp - 1) n = sizeof tmp - 1;
-                memcpy(tmp, L->src + sfx.off, n);
-                tmp[n] = '\0';
-                error_at(L, sfx, here(L), "invalid suffix '%s' on number", tmp);
-            }
-            push(L, EC_TK_ERROR, start);
-            return;
-        }
-    }
-
-    {
-        const char *s = L->src + start.off;
-        size_t n = L->pos - start.off;
-        size_t i;
-
-        if (L->pos == digits_start) {
-            error_at(L, start, here(L), "%s",
-                     base == 16 ? "hexadecimal literal has no digits"
-                                : "binary literal has no digits");
-            bad = 1;
-        } else if (!underscores_ok(s, n)) {
-            error_at(L, start, here(L), "%s", "misplaced '_' in number");
-            bad = 1;
-        }
-
-        if (!bad && is_float) {
-            char *text = (char *)ec_arena_alloc(L->arena, n + 1);
-            size_t m = 0;
-            if (!text) {
-                L->oom = 1;
-                return;
-            }
-            for (i = 0; i < n; i++)
-                if (s[i] != '_') text[m++] = s[i];
-            text[m] = '\0';
-            t = push(L, EC_TK_FLOAT, start);
-            if (t) {
-                t->v.str.s = text;
-                t->v.str.n = m;
-            }
-            return;
-        }
-
-        if (!bad) {
-            uint64_t v = 0;
-            for (i = (size_t)(digits_start - start.off); i < n; i++) {
-                int d;
-                if (s[i] == '_') continue;
-                d = hex_val((unsigned char)s[i]);
-                if (d < 0 || d >= base) {
-                    char tmp[2];
-                    Pos p = start;
-                    p.off += i;
-                    p.col += (uint32_t)i;
-                    tmp[0] = s[i];
-                    tmp[1] = '\0';
-                    error_at(L, p, p, base == 16 ? "invalid digit '%s' in hexadecimal literal"
-                                                 : "invalid digit '%s' in binary literal",
-                             tmp);
-                    bad = 1;
-                    break;
-                }
-                if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) {
-                    error_at(L, start, here(L), "%s", "integer literal is too large");
-                    bad = 1;
-                    break;
-                }
-                v = v * (uint64_t)base + (uint64_t)d;
-            }
-            if (!bad) {
-                t = push(L, EC_TK_INT, start);
-                if (t) t->v.i = v;
-                return;
-            }
-        }
-        push(L, EC_TK_ERROR, start);
-    }
-}
-
-/* ---- string and char literals ------------------------------------------- */
-
-/* Decode the escape at L->pos (which is the backslash). Returns the code
- * point, or -1 after reporting an error. Always consumes at least the
- * backslash and one more character (if present). */
-static long lex_escape(Lx *L) {
-    Pos start = here(L);
-    int c;
-    advance(L); /* backslash */
-    c = peek(L, 0);
-    switch (c) {
-    case 'n': advance(L); return '\n';
-    case 't': advance(L); return '\t';
-    case 'r': advance(L); return '\r';
-    case '0': advance(L); return 0;
-    case '\\': advance(L); return '\\';
-    case '"': advance(L); return '"';
-    case '\'': advance(L); return '\'';
-    case 'x': {
-        int h1, h2;
-        advance(L);
-        h1 = hex_val(peek(L, 0));
-        h2 = h1 >= 0 ? hex_val(peek(L, 1)) : -1;
-        if (h1 < 0 || h2 < 0) {
-            error_at(L, start, here(L), "%s", "'\\x' must be followed by two hex digits");
-            return -1;
-        }
-        advance_n(L, 2);
-        if (h1 * 16 + h2 > 0x7F) {
-            error_at(L, start, here(L), "%s",
-                     "'\\x' escapes are limited to 00-7F; use '\\u{...}' for other characters");
-            return -1;
-        }
-        return h1 * 16 + h2;
-    }
-    case 'u': {
-        unsigned long v = 0;
-        int n = 0;
-        advance(L);
-        if (peek(L, 0) != '{') {
-            error_at(L, start, here(L), "%s", "expected '{' after '\\u'");
-            return -1;
-        }
-        advance(L);
-        while (hex_val(peek(L, 0)) >= 0 && n < 7) {
-            v = v * 16 + (unsigned long)hex_val(peek(L, 0));
-            advance(L);
-            n++;
-        }
-        if (peek(L, 0) != '}' || n == 0 || n > 6) {
-            while (L->pos < L->len && peek(L, 0) != '}' && peek(L, 0) != '\n' &&
-                   peek(L, 0) != '"' && peek(L, 0) != '\'')
-                advance(L);
-            if (peek(L, 0) == '}') advance(L);
-            error_at(L, start, here(L), "%s", "'\\u{...}' needs 1 to 6 hex digits");
-            return -1;
-        }
-        advance(L);
-        if (v > 0x10FFFFul || (v >= 0xD800ul && v <= 0xDFFFul)) {
-            error_at(L, start, here(L), "%s", "'\\u{...}' is not a valid Unicode scalar value");
-            return -1;
-        }
-        return (long)v;
-    }
-    default:
-        if (c < 0 || c == '\n') {
-            error_at(L, start, here(L), "%s", "incomplete escape sequence");
-        } else {
-            char tmp[5] = {0};
-            uint32_t cp;
-            int n = ec_utf8_decode((const unsigned char *)L->src + L->pos, L->len - L->pos, &cp);
-            if (n <= 0) n = 1;
-            memcpy(tmp, L->src + L->pos, (size_t)n);
-            advance_n(L, (size_t)n);
-            error_at(L, start, here(L), "unknown escape sequence '\\%s'", tmp);
-        }
-        return -1;
-    }
-}
-
-/* Consume one literal character (escape or raw code point) inside quotes.
- * Returns the code point, or -1 on a reported error, -2 on invalid UTF-8
- * (already reported by the pre-pass). */
-static long lex_literal_char(Lx *L) {
-    uint32_t cp;
-    int n;
-    if (peek(L, 0) == '\\') return lex_escape(L);
-    n = ec_utf8_decode((const unsigned char *)L->src + L->pos, L->len - L->pos, &cp);
-    if (n == 0) {
-        advance(L);
-        while (L->pos < L->len && ec_utf8_is_cont((unsigned char)L->src[L->pos])) advance(L);
-        return -2;
-    }
-    advance_n(L, (size_t)n);
-    return (long)cp;
-}
-
-static void lex_string(Lx *L, Pos start) {
-    int bad = 0;
-    ec_Token *t;
-    char *s;
-
-    advance(L); /* opening quote */
-    L->buf_len = 0;
-    for (;;) {
-        int c = peek(L, 0);
-        long cp;
-        char enc[4];
-        if (c < 0 || c == '\n') {
-            Pos end = start;
-            end.off++;
-            end.col++;
-            error_at(L, start, end, "%s", "unterminated string literal");
-            push(L, EC_TK_ERROR, start);
-            return;
-        }
-        if (c == '"') {
-            advance(L);
-            break;
-        }
-        cp = lex_literal_char(L);
-        if (cp < 0) {
-            bad = 1;
-            continue;
-        }
-        if (buf_put(L, enc, (size_t)ec_utf8_encode((uint32_t)cp, enc)) != 0) return;
-    }
-
-    if (bad) {
-        push(L, EC_TK_ERROR, start);
-        return;
-    }
-    s = ec_arena_strndup(L->arena, L->buf ? L->buf : "", L->buf_len);
-    if (!s) {
-        L->oom = 1;
-        return;
-    }
-    t = push(L, EC_TK_STRING, start);
-    if (t) {
-        t->v.str.s = s;
-        t->v.str.n = L->buf_len;
-    }
-}
-
-static void lex_char(Lx *L, Pos start) {
-    long cp = -1;
-    int count = 0, bad = 0;
-    ec_Token *t;
-
-    advance(L); /* opening quote */
-    for (;;) {
-        int c = peek(L, 0);
-        long v;
-        if (c < 0 || c == '\n') {
-            Pos end = start;
-            end.off++;
-            end.col++;
-            error_at(L, start, end, "%s", "unterminated character literal");
-            push(L, EC_TK_ERROR, start);
-            return;
-        }
-        if (c == '\'') {
-            advance(L);
-            break;
-        }
-        v = lex_literal_char(L);
-        if (v < 0) bad = 1;
-        else if (count == 0) cp = v;
-        count++;
-    }
-
-    if (!bad && count != 1) {
-        error_at(L, start, here(L), "%s",
-                 count == 0 ? "empty character literal"
-                            : "character literal must contain exactly one character");
-        bad = 1;
-    }
-    if (bad) {
-        push(L, EC_TK_ERROR, start);
-        return;
-    }
-    t = push(L, EC_TK_CHAR, start);
-    if (t) t->v.cp = (uint32_t)cp;
-}
-
-/* ---- punctuation -------------------------------------------------------- */
-
-static int lex_punct(Lx *L) {
-    int c = peek(L, 0), c1 = peek(L, 1), c2 = peek(L, 2);
-    int kind = EC_TK_ERROR, n = 1;
-
-#define ONE(ch, k)   case ch: kind = k; break;
-    switch (c) {
-    ONE('(', EC_TK_LPAREN)
-    ONE(')', EC_TK_RPAREN)
-    ONE('{', EC_TK_LBRACE)
-    ONE('}', EC_TK_RBRACE)
-    ONE('[', EC_TK_LBRACKET)
-    ONE(']', EC_TK_RBRACKET)
-    ONE(';', EC_TK_SEMI)
-    ONE(',', EC_TK_COMMA)
-    ONE('.', EC_TK_DOT)
-    ONE('~', EC_TK_TILDE)
-    case ':':
-        if (c1 == ':') kind = EC_TK_COLONCOLON, n = 2;
-        else kind = EC_TK_COLON;
-        break;
-    case '?':
-        if (c1 == '?') kind = EC_TK_QQ, n = 2;
-        else if (c1 == '.') kind = EC_TK_QDOT, n = 2;
-        else kind = EC_TK_QUESTION;
-        break;
-    case '+':
-        if (c1 == '+') kind = EC_TK_PLUSPLUS, n = 2;
-        else if (c1 == '=') kind = EC_TK_PLUS_ASSIGN, n = 2;
-        else kind = EC_TK_PLUS;
-        break;
-    case '-':
-        if (c1 == '-') kind = EC_TK_MINUSMINUS, n = 2;
-        else if (c1 == '=') kind = EC_TK_MINUS_ASSIGN, n = 2;
-        else if (c1 == '>') kind = EC_TK_ARROW, n = 2;
-        else kind = EC_TK_MINUS;
-        break;
-    case '*':
-        if (c1 == '=') kind = EC_TK_STAR_ASSIGN, n = 2;
-        else kind = EC_TK_STAR;
-        break;
-    case '/':
-        if (c1 == '=') kind = EC_TK_SLASH_ASSIGN, n = 2;
-        else kind = EC_TK_SLASH;
-        break;
-    case '%':
-        if (c1 == '=') kind = EC_TK_PERCENT_ASSIGN, n = 2;
-        else kind = EC_TK_PERCENT;
-        break;
-    case '&':
-        if (c1 == '&') kind = EC_TK_ANDAND, n = 2;
-        else if (c1 == '=') kind = EC_TK_AMP_ASSIGN, n = 2;
-        else kind = EC_TK_AMP;
-        break;
-    case '|':
-        if (c1 == '|') kind = EC_TK_OROR, n = 2;
-        else if (c1 == '=') kind = EC_TK_PIPE_ASSIGN, n = 2;
-        else kind = EC_TK_PIPE;
-        break;
-    case '^':
-        if (c1 == '=') kind = EC_TK_CARET_ASSIGN, n = 2;
-        else kind = EC_TK_CARET;
-        break;
-    case '!':
-        if (c1 == '=') kind = EC_TK_NE, n = 2;
-        else kind = EC_TK_BANG;
-        break;
-    case '=':
-        if (c1 == '=') kind = EC_TK_EQ, n = 2;
-        else kind = EC_TK_ASSIGN;
-        break;
-    case '<':
-        if (c1 == '<' && c2 == '=') kind = EC_TK_SHL_ASSIGN, n = 3;
-        else if (c1 == '<') kind = EC_TK_SHL, n = 2;
-        else if (c1 == '=') kind = EC_TK_LE, n = 2;
-        else kind = EC_TK_LT;
-        break;
-    case '>':
-        if (c1 == '>' && c2 == '=') kind = EC_TK_SHR_ASSIGN, n = 3;
-        else if (c1 == '>') kind = EC_TK_SHR, n = 2;
-        else if (c1 == '=') kind = EC_TK_GE, n = 2;
-        else kind = EC_TK_GT;
-        break;
-    default:
+/* Decode one (possibly escaped) element starting at *p. For \x escapes the
+ * value is a raw byte (*is_byte = 1). */
+static int decode_elem(ec_DiagList *d, const char *file, const ec_Token *t, const char **p,
+                       const char *end, uint32_t *cp, int *is_byte) {
+    const char *s = *p;
+    *is_byte = 0;
+    if (*s != '\\') {
+        *p = s + ec_utf8_decode((const unsigned char *)s, (size_t)(end - s), cp);
         return 0;
     }
-#undef ONE
-    {
-        Pos start = here(L);
-        advance_n(L, (size_t)n);
-        push(L, kind, start);
+    s++;
+    switch (*s) {
+    case 'n': *cp = '\n'; break;
+    case 't': *cp = '\t'; break;
+    case 'r': *cp = '\r'; break;
+    case '0': *cp = 0; break;
+    case '\\': *cp = '\\'; break;
+    case '"': *cp = '"'; break;
+    case '\'': *cp = '\''; break;
+    case 'x': {
+        int h1 = s + 1 < end ? hexval(s[1]) : -1, h2 = s + 2 < end ? hexval(s[2]) : -1;
+        if (h1 < 0 || h2 < 0) {
+            ec_lex_error(d, file, t->span, "\\x escape needs exactly two hex digits");
+            return -1;
+        }
+        *cp = (uint32_t)(h1 * 16 + h2);
+        *is_byte = 1;
+        s += 2;
+        break;
     }
-    return 1;
+    case 'u': {
+        uint32_t v = 0;
+        int nd = 0;
+        if (s + 1 >= end || s[1] != '{') {
+            ec_lex_error(d, file, t->span, "\\u escape must be written \\u{XXXX}");
+            return -1;
+        }
+        s += 2;
+        while (s < end && *s != '}') {
+            int h = hexval(*s);
+            if (h < 0 || nd >= 6) {
+                ec_lex_error(d, file, t->span, "invalid \\u{...} escape");
+                return -1;
+            }
+            v = v * 16 + (uint32_t)h;
+            nd++;
+            s++;
+        }
+        if (s >= end || nd == 0 || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) {
+            ec_lex_error(d, file, t->span, "invalid \\u{...} escape (not a Unicode scalar value)");
+            return -1;
+        }
+        *cp = v;
+        break;
+    }
+    default:
+        ec_lex_error(d, file, t->span, "unknown escape sequence '\\%c'", *s);
+        return -1;
+    }
+    *p = s + 1;
+    return 0;
 }
 
-/* ---- driver ------------------------------------------------------------- */
-
-int ec_lex(ec_Alloc *A, ec_Arena *arena, ec_DiagList *diags, const char *file, const char *src,
-           size_t len, ec_TokenArray *out) {
-    Lx L;
-
-    memset(out, 0, sizeof *out);
-    out->A = A;
-
-    memset(&L, 0, sizeof L);
-    L.src = src ? src : "";
-    L.len = src ? len : 0;
-    L.line = 1;
-    L.col = 1;
-    L.line_start = 1;
-    L.diags = diags;
-    L.file = file;
-    L.arena = arena;
-    L.out = out;
-
-    validate_utf8(&L);
-
-    /* UTF-8 byte order mark */
-    if (L.len >= 3 && memcmp(L.src, "\xEF\xBB\xBF", 3) == 0) L.pos = 3;
-
-    while (!L.oom) {
-        Pos start;
-        int c;
-        skip_trivia(&L);
-        if (L.pos >= L.len) break;
-        start = here(&L);
-        c = peek(&L, 0);
-        if (is_alpha(c)) lex_ident(&L, start);
-        else if (is_digit(c)) lex_number(&L, start);
-        else if (c == '"') lex_string(&L, start);
-        else if (c == '\'') lex_char(&L, start);
-        else if (!lex_punct(&L)) {
-            uint32_t cp;
-            int n = ec_utf8_decode((const unsigned char *)L.src + L.pos, L.len - L.pos, &cp);
-            if (n == 0) { /* invalid UTF-8: reported by the pre-pass */
-                advance(&L);
-                while (L.pos < L.len && ec_utf8_is_cont((unsigned char)L.src[L.pos])) advance(&L);
-            } else {
-                char tmp[16];
-                advance_n(&L, (size_t)n);
-                if (cp >= 0x21 && cp < 0x7F) {
-                    tmp[0] = '\'';
-                    tmp[1] = (char)cp;
-                    tmp[2] = '\'';
-                    tmp[3] = '\0';
-                } else {
-                    static const char hex[] = "0123456789ABCDEF";
-                    int i, w = cp > 0xFFFF ? 6 : 4;
-                    tmp[0] = 'U';
-                    tmp[1] = '+';
-                    for (i = 0; i < w; i++) tmp[2 + i] = hex[(cp >> (4 * (w - 1 - i))) & 0xF];
-                    tmp[2 + w] = '\0';
-                }
-                error_at(&L, start, here(&L), "unexpected character %s", tmp);
-            }
-            push(&L, EC_TK_ERROR, start);
-        }
+int ec_lex_char_value(ec_DiagList *d, const char *file, const ec_Token *t, uint32_t *out) {
+    const char *p = t->text + 1, *end = t->text + t->len - 1;
+    int is_byte;
+    if (p >= end) {
+        ec_lex_error(d, file, t->span, "empty character literal");
+        return -1;
     }
-
-    if (!L.oom) push(&L, EC_TK_EOF, here(&L));
-    ec_mem_free(A, L.buf, L.buf_cap);
-    if (L.oom) {
-        ec_tokens_free(out);
+    if (decode_elem(d, file, t, &p, end, out, &is_byte) != 0) return -1;
+    if (p != end) {
+        ec_lex_error(d, file, t->span,
+                     "character literal holds more than one character (use \"...\" for strings)");
         return -1;
     }
     return 0;
 }
 
-void ec_tokens_free(ec_TokenArray *t) {
-    if (t->A) ec_mem_free(t->A, t->items, t->cap * sizeof *t->items);
-    t->items = NULL;
-    t->count = t->cap = 0;
+int ec_lex_string_value(ec_DiagList *d, const char *file, const ec_Token *t, char *buf,
+                        size_t *out_len) {
+    const char *p = t->text + 1, *end = t->text + t->len - 1;
+    size_t n = 0;
+    while (p < end) {
+        uint32_t cp;
+        int is_byte;
+        if (*p != '\\') { /* copy raw bytes verbatim */
+            buf[n++] = *p++;
+            continue;
+        }
+        if (decode_elem(d, file, t, &p, end, &cp, &is_byte) != 0) return -1;
+        if (is_byte) buf[n++] = (char)cp;
+        else n += ec_utf8_encode(cp, buf + n);
+    }
+    *out_len = n;
+    return 0;
 }

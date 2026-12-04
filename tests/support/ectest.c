@@ -50,7 +50,7 @@ int ectest_run(const ectest_case *cases, size_t count, int argc, char **argv) {
         if (filter && !strstr(cases[i].name, filter)) continue;
         t.name = cases[i].name;
         t.failures = 0;
-        cases[i].fn(&t);
+        cases[i].func(&t);
         ran++;
         if (t.failures) {
             failed++;

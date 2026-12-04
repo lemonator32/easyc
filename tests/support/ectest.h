@@ -15,7 +15,7 @@ typedef void (*ectest_fn)(ectest_ctx *t);
 
 typedef struct ectest_case {
     const char *name;
-    ectest_fn   fn;
+    ectest_fn   func;
 } ectest_case;
 
 void ectest_fail(ectest_ctx *t, const char *file, int line, const char *fmt, ...);

@@ -79,11 +79,11 @@ EC_TEST(diag_format_header_only) {
 }
 
 EC_TEST(diag_format_snippet_range) {
-    const char *src = "fn int main() {\nlet value = foo;\n}\n";
+ const char *src = "int main() {\nint value = foo;\n}\n";
     ec_Diagnostic d = make("t.ec", 2, 13, 2, 16, "undefined name 'foo'");
     EC_CHECK_STR(fmt(&d, src, 0),
                  "t.ec:2:13: error: undefined name 'foo'\n"
-                 " 2 | let value = foo;\n"
+ " 2 | int value = foo;\n"
                  "   |             ^~~\n");
     EC_CHECK_STR(fmt(&d, src, EC_FORMAT_NO_SNIPPET), "t.ec:2:13: error: undefined name 'foo'\n");
 }

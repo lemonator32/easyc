@@ -42,6 +42,13 @@
       "cacheVariables": { "CMAKE_C_COMPILER": "gcc" }
     },
     {
+      "name": "linux-gcc-release",
+      "inherits": "linux-gcc",
+      "displayName": "Linux (GCC, Release)",
+      "description": "Optimized build: for benchmarks (bench/run.py) and release-only warnings",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
       "name": "linux-clang",
       "inherits": "base",
       "displayName": "Linux (Clang)",
@@ -76,6 +83,7 @@
     { "name": "windows-clang-cl", "configurePreset": "windows-clang-cl" },
     { "name": "macos-universal", "configurePreset": "macos-universal" },
     { "name": "linux-gcc", "configurePreset": "linux-gcc" },
+    { "name": "linux-gcc-release", "configurePreset": "linux-gcc-release" },
     { "name": "linux-clang", "configurePreset": "linux-clang" },
     { "name": "linux-clang-asan", "configurePreset": "linux-clang-asan" },
     { "name": "wasm-emscripten", "configurePreset": "wasm-emscripten" },
@@ -92,6 +100,7 @@
     { "name": "windows-clang-cl", "inherits": "base", "configurePreset": "windows-clang-cl" },
     { "name": "macos-universal", "inherits": "base", "configurePreset": "macos-universal" },
     { "name": "linux-gcc", "inherits": "base", "configurePreset": "linux-gcc" },
+    { "name": "linux-gcc-release", "inherits": "base", "configurePreset": "linux-gcc-release" },
     { "name": "linux-clang", "inherits": "base", "configurePreset": "linux-clang" },
     { "name": "linux-clang-asan", "inherits": "base", "configurePreset": "linux-clang-asan" },
     { "name": "wasm-emscripten", "inherits": "base", "configurePreset": "wasm-emscripten" },

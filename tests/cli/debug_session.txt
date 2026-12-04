@@ -1,0 +1,25 @@
+next
+next
+step
+bt
+up
+locals
+down
+finish
+break 7
+break add
+info breakpoints
+continue
+continue
+print s
+print calls
+print nothing
+delete 2
+continue
+list
+
+delete
+nonsense
+continue
+print total
+continue

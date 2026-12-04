@@ -1,0 +1,27 @@
+{
+  "name": "easyc",
+  "version": "@PROJECT_VERSION@",
+  "description": "@PROJECT_DESCRIPTION@ (WebAssembly build for browsers and Node)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./easyc.mjs",
+  "types": "./easyc.d.ts",
+  "exports": {
+    ".": {
+      "types": "./easyc.d.ts",
+      "default": "./easyc.mjs"
+    }
+  },
+  "files": [
+    "easyc.mjs",
+    "easyc.d.ts",
+    "easyc-core.mjs",
+    "easyc-core.wasm",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": ["easyc", "scripting", "interpreter", "webassembly", "embedding"]
+}
