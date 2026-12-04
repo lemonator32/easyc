@@ -868,7 +868,7 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
                 } else {
                     int rc = ec_host_to_slots(S, &S->hstack.items[S->hstack.count - 1], &hf->ret,
                                               &REG(2), why, sizeof why);
-                    ec_xtype_name(S, &hf->ret, tn, sizeof tn);
+                    if (rc != 0) ec_xtype_name(S, &hf->ret, tn, sizeof tn);
                     if (rc == -2)
                         set_err(&E, EC_ERR_RUNTIME, "native function '%s' returned %s, which "
                                                     "does not fit in its result type '%s'",

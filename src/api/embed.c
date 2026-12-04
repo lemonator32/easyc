@@ -1132,11 +1132,18 @@ static ec_Status push_result(ec_State *S, const char *sig, const ec_Value *resul
     return push_hv(S, &hv);
 }
 
+/* Free a buffer of n + 1 values made by invoke(), unless it is the stack buffer. */
+static void free_buf(ec_State *S, ec_Value *buf, const ec_Value *stack_buf, uint32_t n) {
+    if (buf && buf != stack_buf) ec_mem_free(&S->alloc, buf, (n + 1) * sizeof *buf);
+}
+
 /* Call function fi of module m with the top nargs values. */
 static ec_Status invoke(ec_State *S, ec_Module *m, uint32_t fi, int nargs, const char *name) {
     const ec_Func *f = &m->funcs[fi];
     const char *sig = f->sig, *p, *q;
     ec_XType ret, xt;
+    /* Most calls need only a few slots: avoid allocating for them. */
+    ec_Value vbuf[8], rbuf[8];
     ec_Value *vals, *results;
     uint32_t nslots = 0, rslots, off;
     size_t first, i;
@@ -1157,11 +1164,14 @@ static ec_Status invoke(ec_State *S, ec_Module *m, uint32_t fi, int nargs, const
         nslots += ec_xtype_slots(S, &xt);
     }
     rslots = ec_xtype_slots(S, &ret);
-    vals = (ec_Value *)ec_mem_alloc_array(&S->alloc, nslots + 1, sizeof *vals);
-    results = (ec_Value *)ec_mem_alloc_array(&S->alloc, rslots + 1, sizeof *results);
+    vals = nslots + 1 <= 8 ? vbuf
+                           : (ec_Value *)ec_mem_alloc_array(&S->alloc, nslots + 1, sizeof *vals);
+    results = rslots + 1 <= 8
+                  ? rbuf
+                  : (ec_Value *)ec_mem_alloc_array(&S->alloc, rslots + 1, sizeof *results);
     if (!vals || !results) {
-        if (vals) ec_mem_free(&S->alloc, vals, (nslots + 1) * sizeof *vals);
-        if (results) ec_mem_free(&S->alloc, results, (rslots + 1) * sizeof *results);
+        free_buf(S, vals, vbuf, nslots);
+        free_buf(S, results, rbuf, rslots);
         ec_pop(S, nargs);
         return EC_ERR_MEMORY;
     }
@@ -1172,8 +1182,8 @@ static ec_Status invoke(ec_State *S, ec_Module *m, uint32_t fi, int nargs, const
         ec_xsig_next(&p, &xt);
         rc = ec_host_to_slots(S, &S->hstack.items[first + i], &xt, &vals[off], why, sizeof why);
         if (rc != 0) {
-            ec_mem_free(&S->alloc, vals, (nslots + 1) * sizeof *vals);
-            ec_mem_free(&S->alloc, results, (rslots + 1) * sizeof *results);
+            free_buf(S, vals, vbuf, nslots);
+            free_buf(S, results, rbuf, rslots);
             ec_xtype_name(S, &xt, tn, sizeof tn);
             if (rc == -2)
                 return call_error(S, m->file, nargs,
@@ -1188,7 +1198,7 @@ static ec_Status invoke(ec_State *S, ec_Module *m, uint32_t fi, int nargs, const
     ec_pop(S, nargs);
     memset(results, 0, (rslots + 1) * sizeof *results);
     st = ec_vm_run(S, m, fi, vals, nslots, results, rslots);
-    ec_mem_free(&S->alloc, vals, (nslots + 1) * sizeof *vals);
+    free_buf(S, vals, vbuf, nslots);
     if (st == EC_YIELD) {
         S->susp = SUSP_CALL;
         S->susp_sig = sig;
@@ -1196,7 +1206,7 @@ static ec_Status invoke(ec_State *S, ec_Module *m, uint32_t fi, int nargs, const
     } else if (st == EC_OK) {
         st = push_result(S, sig, results);
     }
-    ec_mem_free(&S->alloc, results, (rslots + 1) * sizeof *results);
+    free_buf(S, results, rbuf, rslots);
     return st;
 }
 
