@@ -334,6 +334,12 @@ static void show(Show *sh, const char **d, const ec_Value *v, int depth) {
                 outs(sh, "{...}");
                 return;
             }
+            /* The elements may no longer exist: the dynamic array it views shrank. */
+            if (buf && (uint64_t)v[1].i + (uint64_t)v[2].i * slots_of(sh, elem) >
+                           (uint64_t)buf->len * buf->esz) {
+                outs(sh, "<no longer exists>");
+                return;
+            }
             show_elems(sh, elem, buf ? buf->data + v[1].i : NULL, buf ? (uint64_t)v[2].i : 0,
                        depth);
             return;
@@ -387,6 +393,10 @@ static void show(Show *sh, const char **d, const ec_Value *v, int depth) {
         } else {
             const ec_Dyn *dyn = (const ec_Dyn *)obj;
             const char *e = elem;
+            if ((uint64_t)v[1].i + slots_of(sh, elem) > (uint64_t)dyn->len * dyn->esz) {
+                outs(sh, "<no longer exists>");
+                return;
+            }
             outs(sh, "&");
             show(sh, &e, dyn->data + v[1].i, depth + 1);
         }

@@ -1142,6 +1142,18 @@ EC_TEST(api_session_layers) {
         }
     }
 
+    /* A slice or pointer whose elements are gone is not read. */
+    EVAL_IS(sess, "int shrink[..];", "");
+    EC_CHECK_EQ_I(eval(sess, "array_push(shrink, 1); array_push(shrink, 2);").st, EC_OK);
+    EVAL_IS(sess, "int view[] = shrink[0:2];", "");
+    EVAL_IS(sess, "int *second = &shrink[1];", "");
+    EVAL_IS(sess, "view", "{1, 2} : int[]");
+    EVAL_IS(sess, "second", "&2 : int *");
+    EC_CHECK_EQ_I(eval(sess, "array_clear(shrink);").st, EC_OK);
+    EVAL_IS(sess, "view", "<no longer exists> : int[]");
+    EVAL_IS(sess, "second", "<no longer exists> : int *");
+    EVAL_IS(sess, "view[0:0]", "{} : int[]");
+
     /* :type does not evaluate. */
     EC_CHECK_EQ_I(ec_session_type(sess, "(double)g()", 11, type, sizeof type), EC_OK);
     EC_CHECK_STR(type, "double");
