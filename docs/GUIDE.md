@@ -371,6 +371,63 @@ end bad
 caught: step failed
 ```
 
+### Arenas
+
+Data that lives for one step of a program, such as one frame of a game or one
+request, can come from an **arena** instead of the collector.
+`new(arena) T` and `new(arena) T[n]` allocate from it, and `arena_reset`
+releases everything allocated from it at once. Allocating from an arena is
+cheaper than `new`, and the memory is released when you say so rather than
+when the collector runs:
+
+```c
+struct Particle {
+    double x;
+    double speed;
+};
+
+double simulate(Arena *arena, int count) {
+    Particle ps[] = new(arena) Particle[count];
+    double sum = 0;
+    for (int i = 0; i < count; i++) {
+        ps[i].speed = i;
+        ps[i].x += ps[i].speed * 0.5;
+        sum += ps[i].x;
+    }
+    return sum;
+}
+
+int main() {
+    Arena *arena = arena_create(0);
+    defer arena_destroy(arena);
+    for (int frame = 1; frame <= 3; frame++) {
+        arena_reset(arena);              // free last frame's particles
+        print("frame %d: %.1f", frame, simulate(arena, frame * 10));
+    }
+    Particle *p = new(arena) Particle;
+    arena_reset(arena);
+    try {
+        print("%.1f", p->x);
+    } catch (error e) {
+        print("caught: %s", e.message);
+    }
+    return 0;
+}
+```
+
+```text
+frame 1: 22.5
+frame 2: 95.0
+frame 3: 217.5
+caught: arena memory was used after arena_reset or arena_destroy
+```
+
+Using memory after its arena was reset or destroyed is an error, never a
+crash or a read of someone else's data. Arena memory may hold strings, dynamic
+arrays and pointers to other objects, and other objects may point into it.
+`arena_create(n)` takes the size in bytes of the blocks the arena allocates
+from (0 picks a default); it is only a tuning hint.
+
 ## Function pointers
 
 A function's name can be used as a value. Give function pointer types a name

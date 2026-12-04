@@ -47,6 +47,24 @@ Measured on a 12th Gen Intel Core i7-1260P (WSL2, 2 cores), with GCC 13.3 at `-O
 
 `strings` barely changed. Its time goes to allocation: each new string is registered with the collector's object set, which the collector needs for scanning frames conservatively. Making that cheaper is a separate piece of work.
 
+## Arenas
+
+`alloc/new.ec` and `alloc/arena.ec` build the same per-frame data (a 500-node
+list and a 256-element scratch array, 4,000 frames), from the collector and
+from an arena reset each frame:
+
+```sh
+python3 bench/run.py --runs 5 alloc/new alloc/arena
+```
+
+| Benchmark | Time |
+| --- | --- |
+| `alloc/new` | 0.363 s |
+| `alloc/arena` | 0.175 s |
+
+The arena is 2.1 times faster (see [`ARENAS.md`](../docs/ARENAS.md)). These
+two are not in the default set, which `run.py` takes from `bench/*.ec`.
+
 ## Comparison with other languages
 
 [`compare/`](compare) has the same six programs in Lua, Wren and Janet. `compare/build.py` downloads pinned releases (checked against SHA-256 hashes) and compiles each interpreter with the same compiler and flags as EasyC's release build. `compare/run.py` runs all four and checks every output against the EasyC original:

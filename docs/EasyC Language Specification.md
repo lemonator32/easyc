@@ -4,7 +4,7 @@
 
 ## 1. Overview
 
-EasyC is an early-stage language with a working interpreter. The interpreter implements this draft except for arenas (§4.4), which are specified but not yet implemented. EasyC is a small, statically typed, **C-inspired scripting language** for native applications, with traditional C-style syntax, automatic memory management by default, explicit control where it is needed, checked operations, and a first-class C embedding API. A source file is parsed, name-resolved, and type-checked at **load time**, then executed on a bytecode VM at **run time**.
+EasyC is an early-stage language with a working interpreter, which implements this draft. EasyC is a small, statically typed, **C-inspired scripting language** for native applications, with traditional C-style syntax, automatic memory management by default, explicit control where it is needed, checked operations, and a first-class C embedding API. A source file is parsed, name-resolved, and type-checked at **load time**, then executed on a bytecode VM at **run time**.
 
 EasyC is C-inspired, not C-compatible. Its intended points of familiarity are:
 
@@ -45,7 +45,6 @@ Its semantics differ substantially from C: memory is garbage-collected, pointers
 
 - Are the proposed spellings that depart from C (`T name[..]` for dynamic arrays, `new`, `import`, `export`, the `a[i:j]` slice expression) the right ones, or should they be closer to C?
 - Should the first release include `any` and sum types for host-value exchange, or are typed native handles enough (section 11)?
-- How should arenas interact with the collector (4.4)?
 - Which audience and host application demonstrate a compelling reason to choose EasyC over Lua, Wren, Janet, or another embedding option? Example hosts and benchmarks exist (10.5), but this is still unvalidated.
 
 The syntax and semantics below are proposals that make these questions concrete. Examples illustrate a direction; they do not by themselves settle the final language.
@@ -228,8 +227,9 @@ int scratch[] = new(arena) int[256];
 
 - `new(arena) T` and `new(arena) T[n]` allocate from the arena instead of the collector. Arena allocations are zeroed and count against the memory limit.
 - `arena_reset(arena)` and `arena_destroy(arena)` invalidate every allocation made from it. Pointers and slices into an invalidated arena stay valid values (they can be compared, copied, and stored), but reading or writing through them throws an `error`.
-- Hosts can create arenas per script execution and reclaim all temporary allocations afterward.
-- How the collector treats pointers stored in arena memory is an open question (1.3).
+- `Arena` is a built-in handle type: it can only be used through a pointer, and an `Arena *` cannot cross the C API. `arena_create(chunk_bytes)` takes the size of the blocks the arena allocates from (0 picks a default). Using a `NULL` or destroyed arena (allocating from it, resetting it, or destroying it again) throws an `error`.
+- The collector traces arena memory, so it may hold strings, dynamic arrays, and pointers to collected objects, and collected objects may hold pointers into an arena. An arena that is never destroyed is collected like any other object once nothing refers to it or to its memory.
+- `new(arena)` cannot create dynamic arrays, and strings are never allocated in an arena.
 
 ### 4.5 Native memory
 

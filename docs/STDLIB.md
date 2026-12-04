@@ -19,6 +19,7 @@ own; see [`EMBEDDING.md`](EMBEDDING.md).
 - [Strings](#strings): `string_find`, `string_contains`, `string_starts_with`, `string_ends_with`, `string_compare`, `string_trim`, `string_to_upper`, `string_to_lower`, `string_replace`, `string_repeat`, `string_split`, `string_join`
 - [Parsing](#parsing): `parse_int`, `parse_double`
 - [StringBuilder](#stringbuilder): `sb_append`, `sb_append_char`, `sb_appendf`, `sb_len`, `sb_to_string`, `sb_clear`
+- [Arenas](#arenas): `arena_create`, `arena_reset`, `arena_destroy`
 - [Predefined constants](#predefined-constants): `M_PI`, `M_E`, and the `easyc` tool's `HOST_` constants
 
 ## Output and formatting
@@ -268,6 +269,23 @@ Pass a `StringBuilder` by pointer. Once text has been appended, a copy of the
 `StringBuilder` value shares its text with the original; use `sb_to_string`
 to keep a snapshot.
 
+## Arenas
+
+`Arena` is a built-in handle type: scripts hold `Arena *` values and pass them
+to these functions and to `new(arena)` (see
+[the guide](GUIDE.md#arenas)).
+
+| Function | Effect |
+| --- | --- |
+| `Arena *arena_create(int chunk_bytes)` | a new arena that allocates from blocks of `chunk_bytes` bytes (0: 4096); a larger allocation gets a block of its own. A negative size is an error |
+| `void arena_reset(Arena *arena)` | releases every allocation from the arena, keeping its memory for reuse |
+| `void arena_destroy(Arena *arena)` | releases every allocation and the arena's memory; the arena cannot be used again |
+
+After `arena_reset` or `arena_destroy`, reading or writing memory allocated
+from the arena is an error. Passing a `NULL` or destroyed arena to these
+functions or to `new` is an error, so destroying an arena twice is one too. An
+arena that is never destroyed is collected like any other object.
+
 ## Predefined constants
 
 Every program sees `M_PI` and `M_E`. Programs run by the `easyc` tool also
@@ -275,4 +293,4 @@ see the `bool` constants `HOST_LINUX`, `HOST_MACOS`, `HOST_WINDOWS` and
 `HOST_WASM`, of which exactly one is `true`, and the tool accepts
 `-D NAME[=VALUE]` to declare more (see the [README](../README.md#building)).
 An application that embeds EasyC declares the constants it wants with
-`ec_define_const`; the `HOST_` constants are not predefined there.
+`ec_declare`; the `HOST_` constants are not predefined there.

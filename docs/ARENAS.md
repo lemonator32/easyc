@@ -1,6 +1,6 @@
 # Design: arenas
 
-*Status: proposed, December 2026.*
+*Status: implemented, December 2026.*
 
 This note designs arenas (spec §4.4), the last deferred part of milestone 2,
 and answers open question 6 of the implementation plan: how the collector
@@ -183,7 +183,9 @@ detached buffer, so fix it first: show a stale slice or pointer as
 7. Documentation: spec §4.4 (answer the open question, drop the host
    bullet), `docs/GUIDE.md`, `docs/STDLIB.md`, and the plan.
 
-## Decisions for review
+## Decisions
+
+Approved as proposed:
 
 1. Chunks per type, so the collector is unchanged. The alternative, mixed
    chunks with a per-allocation layout table, saves memory for programs that
@@ -192,3 +194,33 @@ detached buffer, so fix it first: show a stale slice or pointer as
    pointers can never see new data.
 3. Destroying an arena twice throws rather than doing nothing.
 4. No host API for arenas yet.
+
+## Implementation notes
+
+- `OBJ_ARENA` and the chunk functions are in `src/vm/object.c`; the
+  collector marks an arena's chunks (`src/vm/gc.c`). A chunk's buffer is
+  exactly `capacity × element size` slots, so a spare buffer is reused only
+  by a chunk of the same size. `arena_reset` frees the spares the previous
+  reset kept but nothing reused, so spares never pile up.
+- `new(arena)` compiles to one instruction, `ANEW`. The arena functions are
+  ordinary library functions (`src/vm/stdlib.c`).
+- `arena_reset` and `arena_destroy` never allocate: the arena reserves room
+  for its spare buffers whenever it adds a chunk.
+- Every length check that can see a dead chunk reports the arena message;
+  the `for` loop over a slice goes through the same checks.
+
+## Results
+
+`bench/alloc/` builds a 500-node list and a 256-element scratch array per
+frame for 4,000 frames, once with `new` and once from an arena reset each
+frame. Measured as in [`bench/README.md`](../bench/README.md) (i7-1260P,
+WSL2, GCC 13.3 `-O3`), best of 5 runs:
+
+| Benchmark | Time |
+| --- | --- |
+| `alloc/new` | 0.363 s |
+| `alloc/arena` | 0.175 s |
+
+The arena version is 2.1 times faster. The collector still traces the arena's
+memory, since the nodes hold pointers; the gain comes from bump allocation and
+from having one heap object per chunk instead of one per node.
