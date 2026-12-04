@@ -81,6 +81,8 @@ See [`docs/EMBEDDING.md`](docs/EMBEDDING.md) for the full guide.
 
 ## Language specification
 
+New to EasyC? Start with [`docs/GUIDE.md`](docs/GUIDE.md), a tour of the language by example, and keep [`docs/STDLIB.md`](docs/STDLIB.md), the standard library reference, at hand.
+
 The complete draft specification is available in [`docs/EasyC Language Specification.md`](docs/EasyC%20Language%20Specification.md).
 
 Topics covered include:
@@ -258,6 +260,8 @@ CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as err
 │   └── lang/           # golden .ec tests
 ├── .github/workflows/ # CI matrix: every preset, warnings as errors
 ├── docs/
+│   ├── GUIDE.md        # a tour of the language
+│   ├── STDLIB.md       # standard library reference
 │   ├── EMBEDDING.md    # guide to the C API
 │   ├── EasyC Language Specification.md
 │   └── IMPLEMENTATION_PLAN.md
