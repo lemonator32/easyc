@@ -65,6 +65,10 @@ jobs:
       - name: Test
         run: ctest --preset wasm-emscripten
 
+      - name: Check the npm package
+        working-directory: build/wasm-emscripten/npm
+        run: npm pack --dry-run
+
   wasm-wasi:
     name: wasm-wasi
     runs-on: ubuntu-latest

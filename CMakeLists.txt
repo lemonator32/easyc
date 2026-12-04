@@ -154,6 +154,51 @@ if(EC_BUILD_CLI)
     ec_configure_executable(easyc_cli)
 endif()
 
+# ---- WebAssembly package --------------------------------------------------------
+
+# An npm package (build/<preset>/npm) for browsers, workers and Node: the
+# library and wasm/bindings.c compiled to easyc-core.{mjs,wasm}, and the
+# JavaScript wrapper wasm/easyc.mjs with its typings. `npm pack` in that
+# directory makes the tarball.
+if(EMSCRIPTEN)
+    set(EC_NPM_DIR ${PROJECT_BINARY_DIR}/npm)
+    set(EC_WASM_EXPORTS
+        ec_free ec_version ec_status_name ec_memory_used ec_interrupt ec_collect_garbage
+        ec_clear_diagnostics ec_load_file ec_set_args ec_run_main ec_resume ec_cancel
+        ec_declare ec_call ec_get_top ec_pop ec_push_bool ec_push_int ec_push_double
+        ec_push_string ec_type_of ec_to_bool ec_to_int ec_to_double ec_to_string ec_is_null
+        ec_last_error ec_session_new ec_session_free ec_session_eval ec_session_type
+        ec_session_load ec_session_reset malloc free)
+    list(TRANSFORM EC_WASM_EXPORTS PREPEND "_")
+    string(REPLACE ";" "," EC_WASM_EXPORTS "${EC_WASM_EXPORTS}")
+
+    add_executable(easyc_wasm wasm/bindings.c)
+    target_link_libraries(easyc_wasm PRIVATE easyc_static ec_warnings)
+    set_target_properties(easyc_wasm PROPERTIES
+        OUTPUT_NAME easyc-core
+        SUFFIX .mjs
+        RUNTIME_OUTPUT_DIRECTORY ${EC_NPM_DIR})
+    target_link_options(easyc_wasm PRIVATE
+        --no-entry
+        -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createEasyCCore
+        -sENVIRONMENT=web,worker,node
+        -sFILESYSTEM=0 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1MB
+        "-sEXPORTED_FUNCTIONS=${EC_WASM_EXPORTS}"
+        "-sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8,HEAP32,HEAPU32")
+
+    configure_file(wasm/package.json.in ${EC_NPM_DIR}/package.json @ONLY)
+    set(EC_NPM_FILES)
+    foreach(f wasm/easyc.mjs wasm/easyc.d.ts wasm/README.md LICENSE)
+        get_filename_component(name ${f} NAME)
+        add_custom_command(OUTPUT ${EC_NPM_DIR}/${name}
+            COMMAND ${CMAKE_COMMAND} -E copy ${PROJECT_SOURCE_DIR}/${f} ${EC_NPM_DIR}/${name}
+            DEPENDS ${PROJECT_SOURCE_DIR}/${f}
+            VERBATIM)
+        list(APPEND EC_NPM_FILES ${EC_NPM_DIR}/${name})
+    endforeach()
+    add_custom_target(easyc_npm ALL DEPENDS ${EC_NPM_FILES} easyc_wasm)
+endif()
+
 # ---- install -----------------------------------------------------------------------
 
 # Installs the header, the libraries with a CMake package (find_package(easyc)
@@ -459,6 +504,14 @@ if(EC_BUILD_TESTS)
         set_tests_properties(package/install-and-consume PROPERTIES
             PASS_REGULAR_EXPRESSION "package test passed"
             TIMEOUT 300)
+    endif()
+
+    # The JavaScript package, under Node (the Emscripten toolchain's emulator).
+    if(EMSCRIPTEN AND CMAKE_CROSSCOMPILING_EMULATOR)
+        add_test(NAME wasm/js
+            COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR}
+                    ${PROJECT_SOURCE_DIR}/wasm/test/easyc.test.mjs ${EC_NPM_DIR})
+        set_tests_properties(wasm/js PROPERTIES TIMEOUT 120)
     endif()
 
     if(EC_BUILD_EXAMPLES)
