@@ -162,9 +162,19 @@ function startWorker() {
     ready = false;
     worker = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
     worker.onmessage = (e) => onMessage(e.data);
-    worker.onerror = (e) => {
+    worker.onerror = async (e) => {
         status.textContent = 'The EasyC worker failed to start';
-        append(output, `error: ${e.message || 'the worker failed to start'}\n`, 'err');
+        let message = e.message || 'the worker failed to start';
+        // The usual cause: serving wasm/playground, which has the page's
+        // sources but not the EasyC module the build copies next to them.
+        try {
+            const r = await fetch(new URL('./easyc.mjs', import.meta.url), { method: 'HEAD' });
+            if (!r.ok) {
+                message = 'easyc.mjs is missing next to this page. Serve the built playground '
+                    + '(build/wasm-emscripten/playground), not wasm/playground';
+            }
+        } catch { /* keep the worker's message */ }
+        append(output, `error: ${message}\n`, 'err');
     };
     updateButtons();
 }
