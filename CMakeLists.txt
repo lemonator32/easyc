@@ -29,6 +29,22 @@ option(EC_BUILD_EXAMPLES "Build the example host applications" ${PROJECT_IS_TOP_
 option(EC_GC_STRESS    "Collect garbage on every allocation (debug aid)" OFF)
 set(EC_SANITIZE "" CACHE STRING "Sanitizers to enable, e.g. address,undefined (MSVC: address only)")
 
+# Tests run under Node with V8's baseline compiler only. Its optimizing
+# compiler takes about 470 MB per process to compile the interpreter loop
+# (a single large function, compiled twice: with and without debug checks),
+# so every test would peak at about 550 MB instead of 80 MB, and a parallel
+# `ctest -j` can exhaust a small machine's memory. Whether V8 optimizes the
+# code correctly is not what these tests check. Set before any target is
+# created: targets copy the emulator when they are created.
+if(EMSCRIPTEN AND CMAKE_CROSSCOMPILING_EMULATOR AND
+   NOT CMAKE_CROSSCOMPILING_EMULATOR MATCHES "--liftoff-only")
+    execute_process(COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} --liftoff-only -e 0
+                    RESULT_VARIABLE ec_liftoff_rc OUTPUT_QUIET ERROR_QUIET)
+    if(ec_liftoff_rc EQUAL 0)
+        set(CMAKE_CROSSCOMPILING_EMULATOR "${CMAKE_CROSSCOMPILING_EMULATOR};--liftoff-only")
+    endif()
+endif()
+
 if(PROJECT_IS_TOP_LEVEL)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/bin)
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/lib)
