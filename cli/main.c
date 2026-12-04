@@ -177,6 +177,28 @@ static int cmd_load(int argc, char **argv, int run) {
         return EXIT_SOFTWARE;
     }
 
+    /* Scripts can tell which platform they run on: exactly one of these is true. */
+    if (ec_declare(S,
+#if defined(__wasi__) || defined(__EMSCRIPTEN__)
+                   "const bool HOST_WINDOWS = false; const bool HOST_MACOS = false;"
+                   "const bool HOST_LINUX = false; const bool HOST_WASM = true;"
+#elif defined(_WIN32)
+                   "const bool HOST_WINDOWS = true; const bool HOST_MACOS = false;"
+                   "const bool HOST_LINUX = false; const bool HOST_WASM = false;"
+#elif defined(__APPLE__)
+                   "const bool HOST_WINDOWS = false; const bool HOST_MACOS = true;"
+                   "const bool HOST_LINUX = false; const bool HOST_WASM = false;"
+#else
+                   "const bool HOST_WINDOWS = false; const bool HOST_MACOS = false;"
+                   "const bool HOST_LINUX = true; const bool HOST_WASM = false;"
+#endif
+                   ) != EC_OK) {
+        fputs("easyc: cannot create interpreter state (memory limit too small?)\n", stderr);
+        ec_free(S);
+        free(src);
+        return EXIT_SOFTWARE;
+    }
+
     color = o.color >= 0 ? o.color : ec_term_stderr_color();
 
     st = ec_load(S, o.file, src, len, &m);

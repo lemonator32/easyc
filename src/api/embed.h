@@ -5,28 +5,43 @@
 #define EC_API_EMBED_H
 
 #include "api/state.h"
+#include "core/arena.h"
+#include "front/ast.h"
+#include "front/intern.h"
 
 #include <stddef.h>
 
-/* Convert a host value to a VM slot of the type with signature letter
- * `letter` (vm/stdlib.h). Returns 0; -1 if the value has the wrong type
+/* Convert a host value to the VM slots of exchange type xt (compile/xsig.h;
+ * ec_xtype_slots slots). Returns 0; -1 if the value has the wrong type
  * (`why` describes it: "a string"); or -2 if an integer is out of range
  * (`why` holds the value). */
-int ec_host_to_slot(const ec_HostVal *hv, char letter, ec_Value *out, char *why, size_t whyn);
+int ec_host_to_slots(const ec_State *S, const ec_HostVal *hv, const ec_XType *xt, ec_Value *out,
+                     char *why, size_t whyn);
 
-/* Convert a VM slot of type `letter` to a host value. */
-void ec_slot_to_host(char letter, ec_Value v, ec_HostVal *out);
+/* Convert VM slots of exchange type xt to a host value. Returns 0, or -1
+ * on out of memory (a struct value is copied to a new object; no collection
+ * runs). */
+int ec_slots_to_host(ec_State *S, const ec_XType *xt, const ec_Value *in, ec_HostVal *out);
+
+/* Number of VM slots of an exchange type, and its EasyC name. */
+uint32_t ec_xtype_slots(const ec_State *S, const ec_XType *xt);
+void     ec_xtype_name(const ec_State *S, const ec_XType *xt, char *buf, size_t n);
 
 /* EasyC name of the type with signature letter `letter`. */
 const char *ec_letter_type_name(char letter);
+
+/* Parse the host's declarations (types, constants, native prototypes) into
+ * `out`, marked is_host. Returns 0, or -1 on errors (reported). */
+int ec_parse_host_decls(ec_State *S, ec_Arena *arena, ec_Interns *interns, ec_Ast *out);
+
+/* If a run is suspended (and we are not inside a native), report that
+ * `what` cannot be used now and return 1. */
+int ec_suspended_check(ec_State *S, const char *file, const char *what);
 
 /* Record the uncaught error that ended a run (ec_last_error). */
 void ec_set_last_error(ec_State *S, ec_Status st, const char *file, uint32_t line, uint32_t col,
                        const char *msg, size_t msglen, int code, const char *trace,
                        size_t tracelen);
-
-/* Run the module's global initializers if they have not run yet. */
-ec_Status ec_ensure_init(ec_State *S, ec_Module *m);
 
 /* Free what the embedding API owns (called by ec_free). */
 void ec_embed_free(ec_State *S);

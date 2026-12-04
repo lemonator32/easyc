@@ -15,12 +15,22 @@ typedef struct ec_Frame {
     size_t           base; /* index of slot 0 in the value stack */
 } ec_Frame;
 
-/* Run function `func` of module `m`. The `nargs` argument slots are copied
- * into the new frame. On success the first `nresults` result slots are
- * copied to `results` (may be NULL). Uncaught errors are reported to the
- * diagnostics list and the error sink. */
+/* Run function `func` of module `m`, after the module's global
+ * initializers if they have not run yet. The `nargs` argument slots are
+ * copied into the new frame. On success the first `nresults` result slots
+ * are copied to `results` (may be NULL).
+ *
+ * Runs nest: a native function may start another run. An uncaught error of
+ * a top-level run is reported to the diagnostics list and the error sink; a
+ * nested run only records it (ec_last_error, S->nested_errv) for the
+ * native to return. A top-level run in EC_LIMIT_YIELD mode returns
+ * EC_YIELD when its budget runs out, leaving its frames in place for
+ * ec_vm_resume. */
 ec_Status ec_vm_run(ec_State *S, ec_Module *m, uint32_t func, const ec_Value *args,
                     uint32_t nargs, ec_Value *results, uint32_t nresults);
+
+/* Continue a run that returned EC_YIELD, with a fresh budget. */
+ec_Status ec_vm_resume(ec_State *S, ec_Value *results, uint32_t nresults);
 
 void ec_vm_free(ec_State *S);
 

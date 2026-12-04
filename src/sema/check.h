@@ -15,18 +15,13 @@
 #include "front/intern.h"
 #include "sema/types.h"
 
-/* A function registered by the host (ec_register_native): its name and its
- * signature in the letter code of vm/stdlib.h. */
-typedef struct ec_HostSig {
-    const char *name;
-    const char *sig;
-} ec_HostSig;
-
 /* Is `name` a built-in function, type or constant? */
 int ec_check_is_builtin(const char *name);
 
-/* Returns 0 if the module type-checks, -1 if errors were reported. */
-int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *ast,
-             const ec_HostSig *host, size_t nhost);
+/* Returns 0 if the module type-checks, -1 if errors were reported.
+ * Declarations marked is_host (the host's declarations and native function
+ * prototypes, api/embed.c) are checked like the program's own, except that
+ * native functions have no body. Diagnostics name each declaration's file. */
+int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *ast);
 
 #endif /* EC_SEMA_CHECK_H */

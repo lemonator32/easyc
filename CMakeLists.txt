@@ -79,6 +79,7 @@ set(EC_LIB_SOURCES
     src/sema/types.c
     src/sema/check.c
     src/compile/compile.c
+    src/compile/xsig.c
     src/vm/object.c
     src/vm/format.c
     src/vm/gc.c
@@ -197,6 +198,15 @@ if(EC_BUILD_TESTS)
     ec_configure_executable(ec_api_tests)
     add_test(NAME api COMMAND ec_api_tests)
 
+    add_executable(ec_host_tests tests/api/test_host.c)
+    if(EC_BUILD_SHARED)
+        target_link_libraries(ec_host_tests PRIVATE easyc_shared ec_testsupport)
+    else()
+        target_link_libraries(ec_host_tests PRIVATE easyc_static ec_testsupport)
+    endif()
+    ec_configure_executable(ec_host_tests)
+    add_test(NAME host COMMAND ec_host_tests)
+
     # Golden language tests: one CTest test per tests/lang/**/*.ec file.
     add_executable(ec_lang_runner tests/runner/lang_runner.c)
     target_link_libraries(ec_lang_runner PRIVATE easyc_static easyc_host)
@@ -240,6 +250,9 @@ if(EC_BUILD_TESTS)
         set_tests_properties(cli/runtime-error PROPERTIES
             PASS_REGULAR_EXPRESSION "runtime_error\\.ec:4:12: error: division by zero.*at divide.*at main")
 
+        add_test(NAME cli/host-constants COMMAND easyc_cli ${PROJECT_SOURCE_DIR}/tests/cli/host_constants.ec)
+        set_tests_properties(cli/host-constants PROPERTIES PASS_REGULAR_EXPRESSION "^platforms: 1")
+
         add_test(NAME cli/instruction-limit
             COMMAND easyc_cli run --max-instructions=1000 ${PROJECT_SOURCE_DIR}/tests/cli/forever.ec)
         set_tests_properties(cli/instruction-limit PROPERTIES
@@ -250,6 +263,6 @@ if(EC_BUILD_TESTS)
         add_test(NAME examples/robot
             COMMAND robot_host ${PROJECT_SOURCE_DIR}/examples/robot/robot.ec)
         set_tests_properties(examples/robot PROPERTIES PASS_REGULAR_EXPRESSION
-            "script robot: Rover-3\n.*tick 3: cannot move: needs 2 energy, has 1\n.*robot at x=6 with energy 1\nscore: 253\nscore failed: seconds must be positive \\(code 2\\) at line 36\n$")
+            "script robot: Rover-3\n.*tick 2: moved \\+3 to 6 \\(energy 1\\)\n  \\[robot\\] battery low: 1 of 7 left\n.*tick 3: cannot move: needs 2 energy, has 1\n.*robot at x=6 with energy 1\nscore: 253\nscore failed: seconds must be positive \\(code 2\\) at line 50\n$")
     endif()
 endif()

@@ -6,6 +6,7 @@
 
 #include "core/alloc.h"
 #include "core/diag.h"
+#include "compile/xsig.h"
 #include "core/vec.h"
 #include "easyc.h"
 #include "vm/object.h"
@@ -14,16 +15,62 @@
 /* A function registered with ec_register_native. */
 typedef struct ec_HostFunc {
     char       *name;
-    char       *sig;  /* "R(PP..)", letters as in vm/stdlib.h */
+    char       *sig;      /* exchange signature (compile/xsig.h) */
+    ec_XType    ret;
+    ec_XType   *params;
+    uint32_t    nparams;
     ec_NativeFn fn;
     void       *ud;
 } ec_HostFunc;
 
+/* One scalar of a host struct: where it lives in the VM value and in the C
+ * struct. `k` is its exchange letter ('b' is a 1-byte C bool). */
+typedef struct ec_CField {
+    uint32_t slot;
+    uint32_t offset;
+    char     k;
+} ec_CField;
+
+/* A type registered with ec_register_type. */
+typedef struct ec_HostType {
+    char         *name;
+    ec_HostTypeKind   kind;
+    uint32_t      nslots;   /* EC_KIND_STRUCT: VM slots */
+    size_t        csize;    /* EC_KIND_STRUCT: C size */
+    ec_CField    *cfields;
+    uint32_t      ncfields;
+    ec_FinalizeFn finalize;
+    void         *ud;
+} ec_HostType;
+
+/* A block of host declarations: every script is checked as if they came
+ * first (api/embed.c). */
+enum { HD_DECLS, HD_TYPE, HD_NATIVE };
+typedef struct ec_HostDecl {
+    char   *src;
+    size_t  len;
+    char   *file;  /* name used in diagnostics */
+    int     kind;
+    int32_t index; /* HD_TYPE: host type, HD_NATIVE: host function */
+} ec_HostDecl;
+
 /* A value on the host value stack (tagged, unlike VM slots). */
 typedef struct ec_HostVal {
     ec_ValueType type;
-    ec_Value     v;
+    uint32_t     tid;  /* STRUCT, POINTER, HANDLE: host type */
+    int          cnst; /* POINTER: to const */
+    ec_Value     v;    /* scalars; string; struct copy (ec_Dyn); pointer, handle or
+                          ec_Func reference */
+    int64_t      off;  /* POINTER: slot offset */
 } ec_HostVal;
+
+struct ec_Ref {
+    struct ec_Ref *prev, *next;
+    ec_HostVal     v;
+};
+
+/* What to do with the result of a suspended run (ec_resume). */
+typedef enum ec_SuspKind { SUSP_NONE = 0, SUSP_CALL, SUSP_MAIN } ec_SuspKind;
 
 #define EC_NATIVE_MSG_MAX 512
 
@@ -76,9 +123,28 @@ struct ec_State {
     ec_FreeFileFn free_file;
     void         *file_ud;
     EC_VEC(ec_HostFunc) hostfns;
-    EC_VEC(ec_HostVal)  hstack;  /* value stack; its strings are GC roots */
+    EC_VEC(ec_HostType) hosttypes;
+    EC_VEC(ec_HostDecl) hostdecls;
+    EC_VEC(ec_HostVal)  hstack;  /* value stack; its references are GC roots */
     size_t       hbase;          /* index 0 of the current frame */
-    int          in_native;      /* a native function is running */
+    ec_Ref      *refs;           /* ec_ref_new; GC roots */
+    /* Open handles by host object, so that pushing the same object twice
+     * gives scripts the same pointer (weak: collected handles leave). */
+    ec_Handle  **htab;
+    size_t       htab_cap, htab_count;
+    int          in_native;      /* native functions running (they nest via callbacks) */
+    /* An uncaught error of a run started inside a native (ec_call from a
+     * native): rethrown in the calling script if the native returns it. */
+    int          nested_err;
+    ec_Value     nested_errv[3];
+    ec_Status    nested_status;  /* how the last nested run ended, if uncatchably */
+    /* Instruction budget left in the current top-level run. */
+    uint64_t     budget;
+    /* A top-level run suspended by EC_LIMIT_YIELD. */
+    ec_SuspKind  susp;
+    const char  *susp_sig;       /* SUSP_CALL: the function's exchange signature */
+    uint32_t     susp_ret_slots;
+    int         *susp_exit;      /* SUSP_MAIN */
     /* ec_throw() from the running native */
     int          native_thrown;
     int          native_code;

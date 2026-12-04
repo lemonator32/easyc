@@ -3,7 +3,7 @@
  *
  * This is the only installed header. Everything else under src/ is internal.
  *
- * Status: milestone 0 skeleton. The ABI is NOT frozen until v0.x;
+ * Status: milestone 4 (embedding). The ABI is NOT frozen until v1.0;
  * expect additions and changes. ec_Config is versioned by struct_size so that
  * new fields can be appended without breaking older hosts.
  */
@@ -167,8 +167,19 @@ EC_API ec_Status ec_set_args(ec_State *S, int argc, const char *const *argv);
 EC_API ec_Status ec_load_file(ec_State *S, const char *path, ec_Module **out);
 
 /* Run the module's `int main()` or `int main(string args[])`; its return
- * value is stored in *exit_code. */
+ * value is stored in *exit_code. (With EC_LIMIT_YIELD, a run that returns
+ * EC_YIELD stores the exit code when ec_resume() finishes it; exit_code must
+ * stay valid until then.) */
 EC_API ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code);
+
+/* Continue a run that returned EC_YIELD, with a fresh instruction budget.
+ * Returns what the run returns next: EC_OK when it finishes (ec_call's
+ * result is then pushed), EC_YIELD again, or an error. While a run is
+ * suspended, ec_call and ec_run_main return EC_ERR_ARG. */
+EC_API ec_Status ec_resume(ec_State *S);
+
+/* Abandon a suspended run (its pending defers do not run). */
+EC_API void ec_cancel(ec_State *S);
 
 /* ---- Exchanging values ---------------------------------------------------
  *
@@ -188,7 +199,11 @@ typedef enum ec_ValueType {
     EC_TYPE_BOOL,
     EC_TYPE_INT,
     EC_TYPE_DOUBLE,
-    EC_TYPE_STRING
+    EC_TYPE_STRING,
+    EC_TYPE_STRUCT,   /* a plain-data host struct (ec_register_type) */
+    EC_TYPE_POINTER,  /* a pointer to a host struct in script memory (may be NULL) */
+    EC_TYPE_HANDLE,   /* a handle to a host object (`File *`; may be NULL) */
+    EC_TYPE_FUNCTION  /* a script function pointer (may be NULL) */
 } ec_ValueType;
 
 /* Number of values in the current frame. */
@@ -213,31 +228,66 @@ EC_API double      ec_to_double(const ec_State *S, int index);
 /* NUL-terminated text; *len (if given) receives the length in bytes. */
 EC_API const char *ec_to_string(const ec_State *S, int index, size_t *len);
 
+/* Is the value at `index` a NULL pointer, handle or function pointer? */
+EC_API int ec_is_null(const ec_State *S, int index);
+
+/* Push a copy of the value at `index`. */
+EC_API ec_Status ec_push_value(ec_State *S, int index);
+
+/* Long-lived references. A value on the stack is only safe from the
+ * collector while it stays there; to keep one longer (a callback, a
+ * handle), take a reference and release it when done. References belong to
+ * the state, and ec_free() releases any that remain. */
+typedef struct ec_Ref ec_Ref;
+/* NULL if there is no value at `index` or memory runs out. */
+EC_API ec_Ref   *ec_ref_new(ec_State *S, int index);
+EC_API ec_Status ec_push_ref(ec_State *S, const ec_Ref *ref);
+EC_API void      ec_ref_release(ec_State *S, ec_Ref *ref);
+
 /* ---- Calling script functions --------------------------------------------- */
 
 /* Call the function `name` that module m declares with `export`. Its
  * arguments are the top nargs values (first argument deepest); they are
  * popped, and the result (if the function returns one) is pushed.
- * Parameters and the result must be bool, char, string or numbers.
+ * Parameters and the result must be types that can cross between C and
+ * EasyC (see ec_register_native).
  * Argument types are checked (integers must fit the parameter's type):
  * a mismatch returns EC_ERR_ARG with a diagnostic. An uncaught error
  * returns EC_ERR_RUNTIME (see ec_last_error()). */
 EC_API ec_Status ec_call(ec_State *S, ec_Module *m, const char *name, int nargs);
 
+/* Call the function value (EC_TYPE_FUNCTION) at fn_index, for example a
+ * callback a script passed to a native function, with the top nargs values
+ * as arguments, as ec_call does. The function value itself stays on the
+ * stack (unless it was one of the arguments). A value that is not a
+ * function, or a NULL function pointer, returns EC_ERR_ARG with a
+ * diagnostic (a native can check ec_is_null first and ec_throw instead).
+ *
+ * Both ec_call and ec_call_value may be used inside a native function. An
+ * uncaught error in the called function is then returned to the native
+ * (ec_last_error() describes it); if the native returns that status, the
+ * error continues to propagate in the calling script, where it can be caught
+ * with try/catch. A run started from inside a native cannot yield: reaching
+ * instruction_limit there stops it with EC_ERR_LIMIT. */
+EC_API ec_Status ec_call_value(ec_State *S, int fn_index, int nargs);
+
 /* ---- Native functions -------------------------------------------------------
  *
  * A native function receives its arguments at stack indices 0..n-1 and, if
  * it returns a value, pushes it before returning EC_OK. To raise an EasyC
- * error (catchable by try/catch in the script) return ec_throw(...). It
- * must not call ec_call() (script callbacks are not supported yet).
+ * error (catchable by try/catch in the script) return ec_throw(...). It may
+ * call script functions with ec_call() or ec_call_value().
  */
 typedef ec_Status (*ec_NativeFn)(ec_State *S, void *ud);
 
 /* Make `fn` callable from scripts loaded afterwards. The prototype is an
- * EasyC function declaration without a body, e.g. "int clamp_hp(int hp)";
- * its parameters and result must be bool, char, string or numbers (or a
- * void result). Returns EC_ERR_ARG with a diagnostic if the prototype is
- * invalid or the name is taken. */
+ * EasyC function declaration without a body, e.g. "int clamp_hp(int hp)".
+ * Parameters and the result may be bool, char, string, numbers, host
+ * structs (by value or pointer), host handles (`File *`) and function
+ * pointers whose own types are among these; the result may also be void.
+ * Types the host declared earlier (ec_register_type, ec_declare) can be
+ * used. Returns EC_ERR_ARG with a diagnostic if the prototype is invalid or
+ * the name is taken. */
 EC_API ec_Status ec_register_native(ec_State *S, const char *prototype, ec_NativeFn fn,
                                     void *ud);
 
@@ -248,6 +298,70 @@ EC_API ec_Status ec_throw(ec_State *S, int code, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)))
 #endif
     ;
+
+/* ---- Host types and declarations ---------------------------------------------
+ *
+ * Declarations the host makes are visible to every script loaded afterwards
+ * and to later native prototypes. Scripts cannot redefine them.
+ */
+
+typedef enum ec_HostTypeKind {
+    EC_KIND_STRUCT = 1, /* plain-data struct shared with C by layout */
+    EC_KIND_HANDLE,     /* opaque handle to a host object; scripts hold `Name *` */
+    EC_KIND_RESOURCE    /* a handle with a lifetime: closed explicitly (ec_close_handle) */
+} ec_HostTypeKind;
+
+/* Called for a resource that is collected, or still open when the state is
+ * freed. It must not call into the API. */
+typedef void (*ec_FinalizeFn)(void *ud, void *ptr);
+
+typedef struct ec_TypeDesc {
+    ec_HostTypeKind   kind;
+    const char   *name;
+    /* EC_KIND_STRUCT: the members as EasyC declarations, e.g.
+     * "float x; float y;". Members may be numbers, bool, char (a 32-bit code
+     * point), fixed-size arrays of those, and host structs registered
+     * earlier; the C layout is the platform's natural one, as for the
+     * matching C struct. */
+    const char   *fields;
+    size_t        size;     /* EC_KIND_STRUCT: sizeof the C struct, checked if nonzero */
+    ec_FinalizeFn finalize; /* EC_KIND_RESOURCE: optional */
+    void         *ud;       /* passed to finalize */
+} ec_TypeDesc;
+
+/* Register a host type. Returns EC_ERR_ARG with a diagnostic if the
+ * description is invalid or the name is taken. Host types, declarations and
+ * native functions cannot be added while a run is in progress or
+ * suspended. */
+EC_API ec_Status ec_register_type(ec_State *S, const ec_TypeDesc *desc);
+
+/* Declare constants, enums and typedefs for every script, in EasyC syntax:
+ *   ec_declare(S, "const int MAX_PLAYERS = 8; enum Mode { EASY, HARD };");
+ * Constants must have constant values. Returns EC_ERR_ARG with a diagnostic
+ * if the declarations are invalid; nothing is declared then. */
+EC_API ec_Status ec_declare(ec_State *S, const char *decls);
+
+/* Push a copy of the C struct `data` as a value of host struct type `type`. */
+EC_API ec_Status ec_push_struct(ec_State *S, const char *type, const void *data);
+/* Copy the host struct at `index` (a struct value, or a non-NULL pointer to
+ * one) into the C struct `out`. Returns EC_ERR_ARG if the value is not of
+ * type `type` or is a NULL pointer. */
+EC_API ec_Status ec_to_struct(const ec_State *S, int index, const char *type, void *out);
+/* Store the C struct `data` through the pointer at `index` (not a pointer
+ * to const). Returns EC_ERR_ARG if that is not possible. */
+EC_API ec_Status ec_store_struct(ec_State *S, int index, const char *type, const void *data);
+
+/* Push a handle of host type `type` to the host object `ptr` (NULL pushes a
+ * NULL pointer of that type). */
+EC_API ec_Status ec_push_handle(ec_State *S, const char *type, void *ptr);
+/* The host object of the handle at `index`, or NULL if the value is not an
+ * open handle of type `type` (NULL accepts any handle type). A native
+ * never receives a closed resource: passing one raises an error first. */
+EC_API void     *ec_to_handle(const ec_State *S, int index, const char *type);
+/* Close the resource at `index` and return its object for the host to
+ * release (NULL if it is not an open resource). Its finalizer will not
+ * run, and passing it to a native function from now on raises an error. */
+EC_API void     *ec_close_handle(ec_State *S, int index);
 
 /* ---- Errors ------------------------------------------------------------------ */
 

@@ -1401,6 +1401,10 @@ typedef EC_VEC(ec_Decl *) DeclVec;
 
 static ec_Decl *new_decl(Parser *P, ec_DeclKind k, ec_Pos start, int is_export) {
     ec_Decl *d = (ec_Decl *)alloc(P, sizeof *d);
+    if (d) {
+        d->file = P->file;
+        d->host_index = -1;
+    }
     if (!d) return NULL;
     d->kind = k;
     d->span.start = start;
@@ -1689,7 +1693,7 @@ static int parse_top_decl(Parser *P, DeclVec *out) {
 }
 
 int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const char *file,
-             const char *src, size_t len, ec_Ast *out) {
+             const char *src, size_t len, const ec_Ast *prelude, ec_Ast *out) {
     Parser P;
     DeclVec decls = {NULL, 0, 0};
 
@@ -1712,6 +1716,16 @@ int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const cha
         for (i = 0; i < sizeof builtin_types / sizeof builtin_types[0]; i++) {
             const char *n = ec_intern(P.in, builtin_types[i], strlen(builtin_types[i]));
             if (!n || ec_ptrmap_put(&P.typenames, n, (void *)n) != 0) arena->oom = 1;
+        }
+    }
+    if (prelude) {
+        /* Types declared by the host are type names here too. */
+        size_t i;
+        for (i = 0; i < prelude->ndecls; i++) {
+            const ec_Decl *d = prelude->decls[i];
+            if ((d->kind == D_STRUCT || d->kind == D_ENUM || d->kind == D_TYPEDEF) && d->name &&
+                ec_ptrmap_put(&P.typenames, d->name, (void *)d->name) != 0)
+                arena->oom = 1;
         }
     }
     prescan_typenames(&P, src, len);

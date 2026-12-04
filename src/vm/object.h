@@ -18,7 +18,8 @@ typedef struct ec_State ec_State;
 typedef enum ec_ObjKind {
     OBJ_STRING, /* immutable text */
     OBJ_DYN,    /* array of value slots: dynamic arrays, boxes, `new`, globals */
-    OBJ_BUF     /* growable byte buffer (StringBuilder) */
+    OBJ_BUF,    /* growable byte buffer (StringBuilder) */
+    OBJ_HANDLE  /* a host object (ec_push_handle): scripts hold it as `T *` */
 } ec_ObjKind;
 
 typedef struct ec_Obj {
@@ -57,6 +58,22 @@ typedef struct ec_Buf {
     uint32_t len, cap;
     char    *data;
 } ec_Buf;
+
+/* A handle of host type `tid` (api/state.h) to the host's object `ptr`.
+ * Closing a resource marks it closed; an open resource is finalized when it
+ * is collected. */
+typedef struct ec_Handle {
+    ec_Obj   obj;
+    uint32_t tid;
+    uint32_t closed;
+    void    *ptr;
+} ec_Handle;
+
+/* The open handle of type `tid` to `ptr`, created if there is none. NULL on
+ * out of memory. */
+ec_Handle *ec_handle_get(ec_State *S, uint32_t tid, void *ptr);
+/* Forget a handle that is being closed or freed. */
+void       ec_handle_forget(ec_State *S, ec_Handle *h);
 
 ec_String *ec_str_new(ec_State *S, const char *data, size_t len);
 /* Concatenate; returns NULL on OOM or if the result would be too long

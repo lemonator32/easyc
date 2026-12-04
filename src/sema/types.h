@@ -54,6 +54,7 @@ struct ec_Type {
     int         plain;    /* plain data: only numbers, bool, char, enums, and arrays and
                              structs of those (C-compatible layout, == defined) */
     int         has_dyn;  /* contains dynamic arrays (zero value must allocate) */
+    int         opaque;   /* host handle type: no values, only pointers (`File *`) */
     /* TY_ENUM */
     ec_Sym    **members;
     size_t      nmembers;
@@ -78,6 +79,8 @@ struct ec_Sym {
     ec_Const    cv;       /* compile-time value of constants and enum members */
     const struct ec_Decl *decl;
     int         state;    /* globals: 0 = unresolved, 1 = in progress, 2 = done */
+    int         from_host; /* declared by the host application */
+    int         host;     /* SYM_FUNC: 1 + index of a native function registered by the host */
     /* SYM_FUNC */
     ec_Type   **params;
     size_t      nparams;

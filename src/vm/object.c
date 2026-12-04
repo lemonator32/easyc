@@ -9,6 +9,7 @@ static size_t obj_size(const ec_Obj *o) {
     switch (o->kind) {
     case OBJ_STRING: return sizeof(ec_String) + ((const ec_String *)o)->len + 1;
     case OBJ_DYN: return sizeof(ec_Dyn);
+    case OBJ_HANDLE: return sizeof(ec_Handle);
     default: return sizeof(ec_Buf);
     }
 }
@@ -32,6 +33,74 @@ ec_String *ec_str_new(ec_State *S, const char *data, size_t len) {
     if (len) memcpy(EC_STR_DATA(s), data, len);
     EC_STR_DATA(s)[len] = '\0'; /* hosts may read the text as a C string */
     return (ec_String *)track(S, &s->obj, OBJ_STRING, sizeof *s + len + 1);
+}
+
+/* ---- handles ------------------------------------------------------------------ */
+
+static size_t hash_handle(const void *p) {
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+static void htab_insert(ec_Handle **tab, size_t cap, ec_Handle *h) {
+    size_t i = hash_handle(h->ptr) & (cap - 1);
+    while (tab[i]) i = (i + 1) & (cap - 1);
+    tab[i] = h;
+}
+
+ec_Handle *ec_handle_get(ec_State *S, uint32_t tid, void *ptr) {
+    ec_Handle *h;
+    size_t i;
+    if (S->htab_cap) {
+        for (i = hash_handle(ptr) & (S->htab_cap - 1); S->htab[i];
+             i = (i + 1) & (S->htab_cap - 1)) {
+            h = S->htab[i];
+            if (h->ptr == ptr && h->tid == tid) return h;
+        }
+    }
+    if ((S->htab_count + 1) * 2 > S->htab_cap) {
+        size_t ncap = S->htab_cap ? S->htab_cap * 2 : 64;
+        ec_Handle **nt = (ec_Handle **)ec_mem_alloc_array(&S->alloc, ncap, sizeof *nt);
+        if (!nt) return NULL;
+        memset((void *)nt, 0, ncap * sizeof *nt);
+        for (i = 0; i < S->htab_cap; i++)
+            if (S->htab[i]) htab_insert(nt, ncap, S->htab[i]);
+        ec_mem_free(&S->alloc, (void *)S->htab, S->htab_cap * sizeof *S->htab);
+        S->htab = nt;
+        S->htab_cap = ncap;
+    }
+    h = (ec_Handle *)ec_mem_alloc(&S->alloc, sizeof *h);
+    if (!h) return NULL;
+    h->tid = tid;
+    h->closed = 0;
+    h->ptr = ptr;
+    if (!track(S, &h->obj, OBJ_HANDLE, sizeof *h)) return NULL;
+    htab_insert(S->htab, S->htab_cap, h);
+    S->htab_count++;
+    return h;
+}
+
+void ec_handle_forget(ec_State *S, ec_Handle *h) {
+    size_t mask, i, j;
+    if (!S->htab_cap) return;
+    mask = S->htab_cap - 1;
+    for (i = hash_handle(h->ptr) & mask; S->htab[i] != h; i = (i + 1) & mask)
+        if (!S->htab[i]) return; /* not in the table */
+    /* Delete with backward shifting, keeping every probe chain intact. */
+    S->htab[i] = NULL;
+    S->htab_count--;
+    for (j = (i + 1) & mask; S->htab[j]; j = (j + 1) & mask) {
+        size_t k = hash_handle(S->htab[j]->ptr) & mask;
+        int move = i <= j ? (k <= i || k > j) : (k <= i && k > j);
+        if (move) {
+            S->htab[i] = S->htab[j];
+            S->htab[j] = NULL;
+            i = j;
+        }
+    }
 }
 
 ec_String *ec_str_concat(ec_State *S, const ec_String *a, const ec_String *b, int *too_long) {
@@ -164,6 +233,14 @@ void ec_obj_free(ec_State *S, ec_Obj *o) {
         ec_Buf *b = (ec_Buf *)o;
         extra = b->cap;
         ec_mem_free(&S->alloc, b->data, extra);
+    } else if (o->kind == OBJ_HANDLE) {
+        /* An unclosed resource: let the host clean it up. */
+        ec_Handle *h = (ec_Handle *)o;
+        if (!h->closed) ec_handle_forget(S, h);
+        if (!h->closed && h->tid < S->hosttypes.count) {
+            const ec_HostType *ht = &S->hosttypes.items[h->tid];
+            if (ht->finalize) ht->finalize(ht->ud, h->ptr);
+        }
     }
     ec_gc_account(S, -(long long)(obj_size(o) + extra));
     ec_mem_free(&S->alloc, o, obj_size(o));

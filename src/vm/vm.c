@@ -419,6 +419,8 @@ static int build_trace(ec_State *S, uint32_t pc) {
     for (i = S->nframes; i-- > 0;) {
         const ec_Frame *f = &S->frames[i];
         uint32_t fpc = (i + 1 == S->nframes) ? pc : (f->pc ? f->pc - 1 : 0);
+        /* A caller that has not started yet: its module's initializers run first. */
+        if (i + 1 != S->nframes && f->pc == 0) continue;
         if (i + 20 < S->nframes && i > 10) {
             if (i == S->nframes - 21) {
                 n = snprintf(line, sizeof line, "    ... %u more frames ...\n",
@@ -499,55 +501,89 @@ static const ec_Handler *find_handler(const ec_Func *fn, uint32_t pc) {
 
 /* ---- the interpreter ------------------------------------------------------------------- */
 
+static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
+                         uint32_t nresults);
+
 ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *args,
                     uint32_t nargs, ec_Value *results, uint32_t nresults) {
-    ErrInfo E;
-    ec_Frame *fr;
-    const ec_Func *fn;
-    const int32_t *code;
-    ec_Value *R;
-    ec_Value errv[3];
-    const char *ofile = "?";
-    uint32_t oline = 0, ocol = 0;
-    uint32_t pc = 0;
     size_t entry_depth = S->nframes;
     size_t base0 = entry_depth ? S->frames[entry_depth - 1].base +
                                      S->frames[entry_depth - 1].fn->frame_size
                                : 0;
-    uint64_t budget = S->instruction_limit;
-    int limited = budget != 0;
-    int gc_tried = 0;
-    int errcode = -1; /* code of the next runtime error (natives choose theirs) */
+    const ec_Func *fn = &M->funcs[func];
+    const ec_Func *init =
+        !M->initialized && (int32_t)func != M->init_index ? &M->funcs[M->init_index] : NULL;
+    ec_Frame *fr;
 
-    E.status = EC_OK;
-    E.msg[0] = '\0';
-    if (entry_depth == 0) S->has_error = 0;
-    fn = &M->funcs[func];
-    if (ensure_stack(S, base0 + fn->frame_size + nargs + 1) != 0) return EC_ERR_MEMORY;
+    if (entry_depth == 0) {
+        /* a top-level run */
+        S->has_error = 0;
+        S->budget = S->instruction_limit;
+    }
+    S->nested_err = 0;
+    S->nested_status = EC_OK;
+    if (ensure_stack(S, base0 + fn->frame_size + (init ? init->frame_size : 0) + nargs + 1) != 0)
+        return EC_ERR_MEMORY;
     fr = push_frame(S);
     if (!fr) return EC_ERR_MEMORY;
     fr->mod = M;
     fr->fn = fn;
     fr->pc = 0;
     fr->base = base0;
-    code = fn->code;
-    R = S->stack + fr->base;
-    if (nargs) memcpy(R, args, nargs * sizeof *R);
+    if (nargs) memcpy(S->stack + base0, args, nargs * sizeof *S->stack);
+    if (init) {
+        /* The module's globals are initialized first, in a frame above the
+         * function's: when it returns, the function starts (its pc is 0). */
+        fr = push_frame(S);
+        if (!fr) {
+            S->nframes = entry_depth;
+            return EC_ERR_MEMORY;
+        }
+        fr->mod = M;
+        fr->fn = init;
+        fr->pc = 0;
+        fr->base = base0 + fn->frame_size;
+    }
+    return execute(S, entry_depth, results, nresults);
+}
+
+ec_Status ec_vm_resume(ec_State *S, ec_Value *results, uint32_t nresults) {
+    if (!S->nframes) return EC_ERR_ARG;
+    S->has_error = 0;
+    S->budget = S->instruction_limit;
+    return execute(S, 0, results, nresults);
+}
+
+/* Run from the top frame's saved pc until the frame at entry_depth returns. */
+static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
+                         uint32_t nresults) {
+    ErrInfo E;
+    ec_Frame *fr = &S->frames[S->nframes - 1];
+    const int32_t *code = fr->fn->code;
+    ec_Value *R = S->stack + fr->base;
+    ec_Value errv[3];
+    const char *ofile = "?";
+    uint32_t oline = 0, ocol = 0;
+    uint32_t pc = fr->pc;
+    const int nested = entry_depth > 0; /* started by a native function */
+    int gc_tried = 0;
+    int errcode = -1; /* code of the next runtime error (natives choose theirs) */
+
+    E.status = EC_OK;
+    E.msg[0] = '\0';
 
 #define A(i) code[pc + 1 + (i)]
 #define REG(i) R[A(i)]
 #define FAIL() goto fail
+/* The budget is shared by nested runs and stays at 0 once exhausted. */
 #define TICK()                                                                              \
     do {                                                                                    \
         if (S->interrupted) {                                                               \
-            S->interrupted = 0;                                                             \
+            if (!nested) S->interrupted = 0;                                                \
             set_err(&E, EC_ERR_LIMIT, "execution interrupted");                             \
             FAIL();                                                                         \
         }                                                                                   \
-        if (limited && --budget == 0) {                                                     \
-            set_err(&E, EC_ERR_LIMIT, "instruction limit exceeded");                        \
-            FAIL();                                                                         \
-        }                                                                                   \
+        if (S->instruction_limit && (S->budget == 0 || --S->budget == 0)) goto limit;       \
     } while (0)
 #define GC_CHECK()                                                                          \
     do {                                                                                    \
@@ -823,9 +859,12 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *ar
         case OP_RET: {
             int32_t n = A(1);
             if (n) memmove(&R[0], &R[A(0)], (size_t)n * sizeof *R);
+            if (fr->fn == &fr->mod->funcs[fr->mod->init_index])
+                ((ec_Module *)fr->mod)->initialized = 1;
             S->nframes--;
             if (S->nframes == entry_depth) {
                 if (results && nresults) memcpy(results, R, nresults * sizeof *R);
+                if (!nested) S->has_error = 0; /* errors that natives handled */
                 return EC_OK;
             }
             fr = &S->frames[S->nframes - 1];
@@ -887,6 +926,7 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *ar
             const ec_String *s = (const ec_String *)REG(1).ref;
             int64_t p = REG(2).i;
             uint32_t cp;
+            TICK(); /* before any register changes: a yield re-runs this instruction */
             size_t n;
             if (p >= (int64_t)ec_str_len(s)) {
                 pc = (uint32_t)A(3);
@@ -896,7 +936,6 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *ar
                                (size_t)(ec_str_len(s) - p), &cp);
             REG(0).u = cp;
             REG(2).i = p + (int64_t)n;
-            TICK();
             break;
         }
         case OP_NEWDYN: {
@@ -1153,65 +1192,104 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *ar
         }
         case OP_HCALL: {
             const ec_HostFunc *hf = &S->hostfns.items[A(0)];
-            const char *sig = hf->sig;
-            size_t np = strlen(sig) - 3, i, hbase0 = S->hbase, base;
+            size_t np = hf->nparams, i, hbase0 = S->hbase, base;
+            size_t saved_pushes = S->native_pushes;
+            int saved_thrown = S->native_thrown, saved_code = S->native_code;
+            uint32_t off = (uint32_t)A(1);
             ec_Status st;
-            char why[160];
+            char why[160], tn[160];
             int err = 0, bad = 0;
-            /* Natives allocate (strings they push), so this is an allocation
-             * point; a collection cannot run while the native is running. */
+            /* Natives allocate (strings they push, struct copies), so this is
+             * an allocation point; a collection can also run inside a
+             * native, in a script function it calls. */
             GC_CHECK();
             EC_VEC_RESERVE(&S->alloc, &S->hstack, S->hstack.count + np + 1, &err);
-            if (err) {
-                set_err(&E, EC_ERR_MEMORY, "out of memory (memory limit exceeded)");
-                FAIL();
-            }
+            if (err) goto oom;
             base = S->hstack.count;
-            for (i = 0; i < np; i++)
-                ec_slot_to_host(sig[2 + i], R[A(1) + (int32_t)i], &S->hstack.items[base + i]);
-            S->hstack.count = base + np;
+            for (i = 0; i < np; i++) {
+                const ec_XType *xt = &hf->params[i];
+                if (xt->k == 'H' && R[off].ref && ((const ec_Handle *)R[off].ref)->closed) {
+                    S->hstack.count = base;
+                    set_err(&E, EC_ERR_RUNTIME,
+                            "'%s' was used after it was closed (argument %u of '%s')",
+                            S->hosttypes.items[xt->tid].name, (unsigned)(i + 1), hf->name);
+                    FAIL();
+                }
+                if (ec_slots_to_host(S, xt, &R[off], &S->hstack.items[base + i]) != 0) {
+                    S->hstack.count = base;
+                    goto oom;
+                }
+                S->hstack.count = base + i + 1;
+                off += ec_xtype_slots(S, xt);
+            }
             fr->pc = pc;
             S->hbase = base;
-            S->in_native = 1;
+            S->in_native++;
             S->native_thrown = 0;
             S->native_pushes = 0;
             st = hf->fn(S, hf->ud);
-            S->in_native = 0;
+            S->in_native--;
+            /* A script function the native called may have moved the stacks. */
+            fr = &S->frames[S->nframes - 1];
             R = S->stack + fr->base;
-            if (st == EC_OK && sig[0] != 'v') {
+            if (st == EC_OK && hf->ret.k != 'v') {
                 if (S->native_pushes == 0 || S->hstack.count <= base) {
                     set_err(&E, EC_ERR_RUNTIME, "native function '%s' did not push a result",
                             hf->name);
                     bad = 1;
                 } else {
-                    int rc = ec_host_to_slot(&S->hstack.items[S->hstack.count - 1], sig[0],
-                                             A(2) >= 0 ? &REG(2) : &errv[0], why, sizeof why);
+                    int rc = ec_host_to_slots(S, &S->hstack.items[S->hstack.count - 1], &hf->ret,
+                                              &REG(2), why, sizeof why);
+                    ec_xtype_name(S, &hf->ret, tn, sizeof tn);
                     if (rc == -2)
                         set_err(&E, EC_ERR_RUNTIME, "native function '%s' returned %s, which "
                                                     "does not fit in its result type '%s'",
-                                hf->name, why, ec_letter_type_name(sig[0]));
+                                hf->name, why, tn);
                     else if (rc != 0)
                         set_err(&E, EC_ERR_RUNTIME, "native function '%s' returned %s, but it "
                                                     "is declared to return '%s'",
-                                hf->name, why, ec_letter_type_name(sig[0]));
+                                hf->name, why, tn);
                     bad = rc != 0;
                 }
             }
             S->hstack.count = base;
             S->hbase = hbase0;
+            S->native_pushes = saved_pushes;
             if (st == EC_OK) {
+                S->native_thrown = saved_thrown;
+                S->native_code = saved_code;
+                S->nested_err = 0;
                 if (bad) FAIL();
                 break;
             }
             if (st == EC_ERR_MEMORY) {
                 set_err(&E, EC_ERR_MEMORY, "out of memory (memory limit exceeded)");
+            } else if (st == EC_ERR_LIMIT && S->nested_status == EC_ERR_LIMIT) {
+                /* a script function the native called ran out of budget */
+                set_err(&E, EC_ERR_LIMIT, "%s",
+                        S->has_error && S->last_error.status == EC_ERR_LIMIT
+                            ? S->last_error.message
+                            : "instruction limit exceeded");
             } else if (st == EC_ERR_RUNTIME && S->native_thrown) {
                 set_err(&E, EC_ERR_RUNTIME, "%s", S->native_msg);
                 errcode = S->native_code;
+            } else if (st == EC_ERR_RUNTIME && S->nested_err) {
+                /* An error of a script function the native called: it
+                 * continues here, with its own message, code and trace. */
+                errv[0] = S->nested_errv[0];
+                errv[1] = S->nested_errv[1];
+                errv[2] = S->nested_errv[2];
+                S->nested_err = 0;
+                S->native_thrown = saved_thrown;
+                S->native_code = saved_code;
+                goto unwind;
             } else {
                 set_err(&E, EC_ERR_RUNTIME, "native function '%s' failed (%s)", hf->name,
                         ec_status_name(st));
             }
+            S->native_thrown = saved_thrown;
+            S->native_code = saved_code;
+            S->nested_err = 0;
             FAIL();
         }
         case OP_THROW: {
@@ -1238,6 +1316,19 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *ar
         }
         pc += 1u + ec_op_nargs[op];
     }
+
+limit:
+    if (S->limit_mode == EC_LIMIT_YIELD && !nested) {
+        /* Suspend; ec_vm_resume re-runs this instruction. */
+        fr->pc = pc;
+        return EC_YIELD;
+    }
+    set_err(&E, EC_ERR_LIMIT, "%s",
+            S->limit_mode == EC_LIMIT_YIELD
+                ? "instruction limit exceeded (a script called from a native function cannot "
+                  "yield)"
+                : "instruction limit exceeded");
+    goto fail;
 
 oom:
     if (!gc_tried) {
@@ -1270,15 +1361,26 @@ fail:
 uncatchable:
     S->scratch.count = 0;
     if (build_trace(S, pc) != 0) S->scratch.count = 0;
-    report(S, E.status, -1, ofile, oline, ocol, E.msg, strlen(E.msg), S->scratch.items,
-           S->scratch.count);
+    if (nested) {
+        /* The native that started this run decides what happens next. */
+        ec_set_last_error(S, E.status, ofile, oline, ocol, E.msg, strlen(E.msg), -1,
+                          S->scratch.items, S->scratch.count);
+        S->nested_status = E.status;
+    } else {
+        report(S, E.status, -1, ofile, oline, ocol, E.msg, strlen(E.msg), S->scratch.items,
+               S->scratch.count);
+        if (E.status == EC_ERR_LIMIT) S->interrupted = 0;
+    }
     S->nframes = entry_depth;
     return E.status;
 
 unwind : {
     uint32_t spc = pc;
+    int raising = 1;
     for (;;) {
-        const ec_Handler *h = find_handler(fr->fn, spc);
+        /* A caller whose pc is 0 has not started (initializers run above it). */
+        const ec_Handler *h = raising || fr->pc ? find_handler(fr->fn, spc) : NULL;
+        raising = 0;
         if (h) {
             R = S->stack + fr->base;
             R[h->slot] = errv[0];
@@ -1299,8 +1401,18 @@ unwind : {
         char tfile[260];
         if (trace_origin(ec_str_data(t), ec_str_len(t), tfile, sizeof tfile, &oline, &ocol))
             ofile = tfile;
-        report(S, EC_ERR_RUNTIME, (int)errv[1].i, ofile, oline, ocol, ec_str_data(m),
-               ec_str_len(m), ec_str_data(t), ec_str_len(t));
+        if (nested) {
+            /* Returned to the native; rethrown if the native returns it. */
+            ec_set_last_error(S, EC_ERR_RUNTIME, ofile, oline, ocol, ec_str_data(m),
+                              ec_str_len(m), (int)errv[1].i, ec_str_data(t), ec_str_len(t));
+            S->nested_err = 1;
+            S->nested_errv[0] = errv[0];
+            S->nested_errv[1] = errv[1];
+            S->nested_errv[2] = errv[2];
+        } else {
+            report(S, EC_ERR_RUNTIME, (int)errv[1].i, ofile, oline, ocol, ec_str_data(m),
+                   ec_str_len(m), ec_str_data(t), ec_str_len(t));
+        }
     }
     S->nframes = entry_depth;
     return EC_ERR_RUNTIME;

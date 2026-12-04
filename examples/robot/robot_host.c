@@ -2,8 +2,10 @@
  * robot_host.c - a small application that embeds EasyC.
  *
  * The robot lives in C. The script decides how it behaves: the host
- * registers native functions that read and move the robot, loads the
- * script, and calls the script's exported functions.
+ * declares a struct and constants the script can use, registers native
+ * functions that read and move the robot, loads the script, calls the
+ * script's exported functions, and calls back a function the script gave
+ * it.
  *
  *   robot_host robot.ec
  */
@@ -13,29 +15,41 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct Robot {
+/* Shared with the script by layout: `struct Status { int x; int energy; }`. */
+typedef struct Status {
     int x;
     int energy;
+} Status;
+
+typedef struct Robot {
+    Status  st;
+    int     low;    /* call `alert` when energy drops below this */
+    ec_Ref *alert;  /* a script function, kept alive by the reference */
 } Robot;
 
 /* ---- native functions: arguments at stack indices 0..n-1 ---- */
 
-static ec_Status robot_x(ec_State *S, void *ud) {
-    return ec_push_int(S, ((Robot *)ud)->x);
-}
-
-static ec_Status robot_energy(ec_State *S, void *ud) {
-    return ec_push_int(S, ((Robot *)ud)->energy);
+static ec_Status robot_status(ec_State *S, void *ud) {
+    return ec_push_struct(S, "Status", &((Robot *)ud)->st);
 }
 
 static ec_Status robot_move(ec_State *S, void *ud) {
     Robot *r = (Robot *)ud;
     int dx = (int)ec_to_int(S, 0);
     int cost = dx < 0 ? -dx : dx;
-    if (cost > r->energy) return ec_throw(S, 1, "needs %d energy, has %d", cost, r->energy);
-    r->x += dx;
-    r->energy -= cost;
+    if (cost > r->st.energy) return ec_throw(S, 1, "needs %d energy, has %d", cost, r->st.energy);
+    r->st.x += dx;
+    r->st.energy -= cost;
     return EC_OK;
+}
+
+/* void when_low(int below, AlertFn f): remember the callback. */
+static ec_Status when_low(ec_State *S, void *ud) {
+    Robot *r = (Robot *)ud;
+    if (r->alert) ec_ref_release(S, r->alert);
+    r->low = (int)ec_to_int(S, 0);
+    r->alert = ec_ref_new(S, 1);
+    return r->alert ? EC_OK : EC_ERR_MEMORY;
 }
 
 static ec_Status say(ec_State *S, void *ud) {
@@ -102,8 +116,22 @@ static void report(ec_State *S, const char *what, ec_Status st) {
     }
 }
 
+/* Call the script's alert function (if it set one) when energy runs low. */
+static void check_battery(ec_State *S, Robot *r) {
+    ec_Status st;
+    if (!r->alert || r->st.energy >= r->low) return;
+    ec_push_ref(S, r->alert);
+    ec_push_int(S, r->st.energy);
+    if ((st = ec_call_value(S, -2, 1)) != EC_OK) report(S, "alert", st);
+    ec_pop(S, 1); /* the function */
+    ec_ref_release(S, r->alert); /* alert once */
+    r->alert = NULL;
+}
+
 int main(int argc, char **argv) {
-    Robot robot = {0, 7};
+    static const ec_TypeDesc status_type = {EC_KIND_STRUCT, "Status", "int x; int energy;",
+                                            sizeof(Status), NULL, NULL};
+    Robot robot = {{0, 7}, 0, NULL};
     ec_Config cfg;
     ec_State *S;
     ec_Module *m;
@@ -124,10 +152,18 @@ int main(int argc, char **argv) {
     S = ec_new(&cfg);
     if (!S) return 1;
 
-    ec_register_native(S, "int robot_x()", robot_x, &robot);
-    ec_register_native(S, "int robot_energy()", robot_energy, &robot);
-    ec_register_native(S, "void robot_move(int dx)", robot_move, &robot);
-    ec_register_native(S, "void say(string text)", say, NULL);
+    /* Types and constants first: native prototypes and scripts can use them. */
+    if (ec_register_type(S, &status_type) != EC_OK ||
+        ec_declare(S, "const int MAX_ENERGY = 7;\n"
+                      "typedef void (*AlertFn)(int energy);\n") != EC_OK ||
+        ec_register_native(S, "Status robot_status()", robot_status, &robot) != EC_OK ||
+        ec_register_native(S, "void robot_move(int dx)", robot_move, &robot) != EC_OK ||
+        ec_register_native(S, "void say(string text)", say, NULL) != EC_OK ||
+        ec_register_native(S, "void when_low(int below, AlertFn f)", when_low, &robot) != EC_OK) {
+        print_diagnostics(S);
+        ec_free(S);
+        return 1;
+    }
 
     if (ec_load_file(S, argv[1], &m) != EC_OK) {
         print_diagnostics(S);
@@ -143,13 +179,17 @@ int main(int argc, char **argv) {
         ec_pop(S, 1);
     }
 
+    /* void setup() */
+    if ((st = ec_call(S, m, "setup", 0)) != EC_OK) report(S, "setup", st);
+
     /* void on_tick(int tick, int target) */
     for (tick = 1; tick <= 6; tick++) {
         ec_push_int(S, tick);
         ec_push_int(S, 8);
         if ((st = ec_call(S, m, "on_tick", 2)) != EC_OK) report(S, "on_tick", st);
+        check_battery(S, &robot);
     }
-    printf("robot at x=%d with energy %d\n", robot.x, robot.energy);
+    printf("robot at x=%d with energy %d\n", robot.st.x, robot.st.energy);
 
     /* int score(int hits, double seconds), once fine and once with bad input */
     ec_push_int(S, 3);

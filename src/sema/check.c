@@ -66,8 +66,6 @@ typedef struct Checker {
     ec_Type     *sb_ty;       /* struct StringBuilder */
     ec_PtrMap    globals;     /* interned name -> ec_Sym */
     ec_PtrMap    builtins;    /* built-in functions, types and constants (hidden by globals) */
-    const ec_HostSig *host;   /* functions registered by the host */
-    size_t       nhost;
 
     EC_VEC(LocalEntry) locals;
     EC_VEC(size_t)     scopes;  /* locals.count at each scope start */
@@ -113,6 +111,11 @@ static void note_at(Checker *C, ec_Span sp, const char *fmt, ...) {
     va_start(ap, fmt);
     verr(C, EC_SEV_NOTE, sp, fmt, ap);
     va_end(ap);
+}
+
+/* The file a declaration came from (host declarations have their own). */
+static const char *decl_file(const Checker *C, const ec_Decl *d) {
+    return d && d->file ? d->file : C->ast->file;
 }
 
 typedef struct TN {
@@ -302,12 +305,6 @@ static void declare_builtins(Checker *C) {
         ec_Sym *s = put_builtin(C, SYM_BUILTIN, ec_natives[i].name);
         if (!s) return;
         s->builtin = BI_NATIVE;
-        s->native = (int)i;
-    }
-    for (i = 0; i < C->nhost; i++) {
-        ec_Sym *s = put_builtin(C, SYM_BUILTIN, C->host[i].name);
-        if (!s) return;
-        s->builtin = BI_HOST;
         s->native = (int)i;
     }
     {
@@ -868,6 +865,12 @@ static ec_Type *resolve_te(Checker *C, ec_TypeExpr *te) {
                                 : builtin_for_tok(C, te->base);
     if (!base) base = err_ty(C);
     t = base;
+    if (base->opaque && !te->ptr_depth) {
+        error_at(C, te->span, "'%s' is a handle type of the host application; it can only be "
+                              "used through a pointer ('%s *')",
+                 base->name, base->name);
+        return te->resolved = err_ty(C);
+    }
     if (te->ptr_depth && !is_err(base)) {
         if (base->kind == TY_VOID) {
             error_at(C, te->span, "'void *' is not supported (EasyC has no untyped pointers); "
@@ -987,7 +990,17 @@ static ec_Type *resolve_typedef(Checker *C, ec_Sym *s) {
     return s->type;
 }
 
+static void resolve_struct_in(Checker *C, ec_Type *t);
+
 static void resolve_struct(Checker *C, ec_Type *t) {
+    const char *file = C->file;
+    if (t->state == 2) return;
+    C->file = decl_file(C, t->decl);
+    resolve_struct_in(C, t);
+    C->file = file;
+}
+
+static void resolve_struct_in(Checker *C, ec_Type *t) {
     const ec_Decl *d = t->decl;
     size_t i, j;
     uint64_t offset = 0;
@@ -1594,6 +1607,12 @@ static ec_Type *check_unary(Checker *C, ec_Expr *e) {
                      n.s);
             return set_type(e, err_ty(C));
         }
+        if (t->elem->opaque) {
+            error_at(C, e->span, "cannot dereference a '%s *': it is a handle to an object of "
+                                 "the host application (pass it to the host's functions)",
+                     t->elem->name);
+            return set_type(e, err_ty(C));
+        }
         return set_type(e, t->elem);
     }
     t = check_expr(C, &e->u.unary.x);
@@ -1774,6 +1793,13 @@ static ec_Type *check_ident(Checker *C, ec_Expr *e) {
         e->cv = s->cv;
         return set_type(e, s->type);
     case SYM_FUNC:
+        if (s->host) {
+            error_at(C, e->span, "'%s' is a native function of the host application and cannot "
+                                 "be used as a function pointer; wrap it in a function of your "
+                                 "own",
+                     s->name);
+            return set_type(e, err_ty(C));
+        }
         if (!s->fntype) {
             ec_Type *ft = make_type(C, TY_FUNC);
             if (!ft) return set_type(e, err_ty(C));
@@ -1940,7 +1966,7 @@ static ec_Type *sig_type(Checker *C, char c) {
 }
 
 static ec_Type *check_native_call(Checker *C, ec_Expr *e, int idx, const char *name) {
-    const char *sig = e->u.call.builtin == BI_HOST ? C->host[idx].sig : ec_natives[idx].sig;
+    const char *sig = ec_natives[idx].sig;
     ec_Type *ret = sig_type(C, sig[0]);
     size_t np = strlen(sig) - 3, i; /* "R(" ... ")" */
     e->u.call.native = idx;
@@ -2038,7 +2064,7 @@ static ec_Type *check_builtin_call(Checker *C, ec_Expr *e, ec_Builtin b, const c
             return set_type(e, err_ty(C));
         }
         return check_format_call(C, e, 1, "sb_appendf", ty(C, TY_VOID));
-    case BI_NATIVE: case BI_HOST:
+    case BI_NATIVE:
         return set_type(e, err_ty(C)); /* handled by check_native_call */
     case BI_COPY: {
         ec_Type *dt, *st;
@@ -2180,7 +2206,7 @@ static ec_Type *check_call(Checker *C, ec_Expr *e) {
     }
     callee->u.ident.sym = s;
     if (s->kind == SYM_BUILTIN) {
-        if (s->builtin == BI_NATIVE || s->builtin == BI_HOST) {
+        if (s->builtin == BI_NATIVE) {
             e->u.call.builtin = s->builtin;
             return check_native_call(C, e, s->native, s->name);
         }
@@ -3381,7 +3407,6 @@ static int reserved_builtin(const ec_Sym *b) {
     if (b->kind != SYM_BUILTIN) return 0;
     switch (b->builtin) {
     case BI_NATIVE: case BI_ABS: case BI_MIN: case BI_MAX: case BI_CLAMP: return 0;
-    case BI_HOST: return 1;
     default: return 1;
     }
 }
@@ -3390,13 +3415,16 @@ static void declare_global(Checker *C, const char *name, ec_Span sp, ec_Sym *s) 
     ec_Sym *prev = (ec_Sym *)ec_ptrmap_get(&C->globals, name);
     ec_Sym *b = (ec_Sym *)ec_ptrmap_get(&C->builtins, name);
     if (b && reserved_builtin(b)) {
-        if (b->kind == SYM_BUILTIN && b->builtin == BI_HOST)
-            error_at(C, sp, "'%s' is a function provided by the host application and cannot be "
-                            "redefined",
-                     name);
+        error_at(C, sp, "'%s' is a built-in %s and cannot be redefined", name,
+                 b->kind == SYM_TYPE ? "type" : "function");
+        return;
+    }
+    if (prev && prev->from_host) {
+        if (s->from_host)
+            error_at(C, sp, "'%s' is already declared by the host application", name);
         else
-            error_at(C, sp, "'%s' is a built-in %s and cannot be redefined", name,
-                     b->kind == SYM_TYPE ? "type" : "function");
+            error_at(C, sp, "'%s' is provided by the host application and cannot be redefined",
+                     name);
         return;
     }
     if (prev) {
@@ -3412,6 +3440,7 @@ static void declare_pass(Checker *C) {
     for (i = 0; i < C->ast->ndecls; i++) {
         ec_Decl *d = C->ast->decls[i];
         ec_Sym *s;
+        C->file = decl_file(C, d);
         switch (d->kind) {
         case D_IMPORT:
             error_at(C, d->span, "'import' is not supported yet (modules are planned for a later "
@@ -3419,6 +3448,7 @@ static void declare_pass(Checker *C) {
             continue;
         case D_FUNC:
             s = new_sym(C, SYM_FUNC, d->name, d->name_span);
+            if (s && d->is_host) s->host = d->host_index + 1;
             break;
         case D_VAR:
             s = new_sym(C, SYM_VAR, d->name, d->name_span);
@@ -3434,6 +3464,12 @@ static void declare_pass(Checker *C) {
             t->slots = 1;
             t->plain = 1;
             s->type = t;
+            s->from_host = d->is_host;
+            if (d->kind == D_STRUCT && d->u.struct_.opaque) {
+                t->opaque = 1;
+                t->plain = 0;
+                t->state = 2;
+            }
             if (d->kind == D_ENUM) {
                 t->nmembers = d->u.enum_.nitems;
                 if (t->nmembers == 0)
@@ -3445,6 +3481,7 @@ static void declare_pass(Checker *C) {
                     ec_Sym *m = new_sym(C, SYM_ENUM_MEMBER, it->name, it->name_span);
                     if (!m) return;
                     m->type = t;
+                    m->from_host = d->is_host;
                     it->sym = m;
                     t->members[j] = m;
                     declare_global(C, it->name, it->name_span, m);
@@ -3460,6 +3497,7 @@ static void declare_pass(Checker *C) {
         }
         if (!s) return;
         s->decl = d;
+        s->from_host = d->is_host;
         d->sym = s;
         declare_global(C, d->name, d->name_span, s);
     }
@@ -3471,6 +3509,7 @@ static void signature_pass(Checker *C) {
         ec_Decl *d = C->ast->decls[i];
         ec_Sym *s = d->sym;
         if (!s) continue;
+        C->file = decl_file(C, d);
         switch (d->kind) {
         case D_STRUCT: resolve_struct(C, s->type); break;
         case D_ENUM: resolve_enum(C, s->type); break;
@@ -3526,7 +3565,7 @@ static void signature_pass(Checker *C) {
 static void check_function(Checker *C, ec_Decl *d) {
     ec_Sym *fs = d->sym;
     size_t i;
-    if (!fs) return;
+    if (!fs || d->is_host) return; /* native functions have no body to check */
     C->cur_func = fs;
     C->cur_ret = fs->type ? fs->type : err_ty(C);
     C->locals.count = 0;
@@ -3562,14 +3601,11 @@ static void check_function(Checker *C, ec_Decl *d) {
     C->cur_ret = NULL;
 }
 
-int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *ast,
-             const ec_HostSig *host, size_t nhost) {
+int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *ast) {
     Checker C;
     size_t i;
 
     memset(&C, 0, sizeof C);
-    C.host = host;
-    C.nhost = nhost;
     C.arena = arena;
     C.A = arena->A;
     C.in = interns;
@@ -3586,12 +3622,15 @@ int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *a
 
     for (i = 0; i < ast->ndecls; i++) {
         ec_Decl *d = ast->decls[i];
+        C.file = decl_file(&C, d);
         if (d->kind == D_VAR && d->sym) resolve_global(&C, d->sym, d->name_span);
     }
     for (i = 0; i < ast->ndecls; i++) {
         ec_Decl *d = ast->decls[i];
+        C.file = decl_file(&C, d);
         if (d->kind == D_FUNC) check_function(&C, d);
     }
+    C.file = ast->file;
 
     if (C.vec_err) arena->oom = 1;
     if (C.errors > MAX_ERRORS) {

@@ -3,14 +3,15 @@
 EasyC is built to be embedded in C and C++ applications. The interpreter is a
 library with one public header, `include/easyc.h`; the `easyc` command-line
 tool is itself just a client of that header. This guide covers what the API
-supports today (milestone 3). A complete example application lives in
+supports today (milestone 4). A complete example application lives in
 [`examples/robot`](../examples/robot).
 
 ## States
 
 Everything happens inside an `ec_State`. States are independent: they share
-no globals, heap or registered functions, so an application can run several
-side by side (one per thread at most; a state is not thread-safe).
+no globals, heap, host types or registered functions, so an application can
+run several side by side (one per thread at most; a state is not
+thread-safe).
 
 ```c
 ec_Config cfg;
@@ -22,8 +23,27 @@ cfg.err = my_errors;               /* where uncaught errors and traces go */
 
 ec_State *S = ec_new(&cfg);
 /* ... */
-ec_free(S);                        /* frees every module and object */
+ec_free(S);                        /* frees every module, object and reference */
 ```
+
+### Custom allocators
+
+Every byte the library allocates goes through `cfg.alloc`, a Lua-style
+`realloc` callback (`NULL` uses the C runtime). The library always passes the
+block's old size, so an allocator needs no headers of its own, and
+`memory_limit` is enforced on top of it:
+
+```c
+static void *my_alloc(void *ud, void *ptr, size_t old_size, size_t new_size) {
+    if (new_size == 0) { pool_free(ud, ptr, old_size); return NULL; }
+    return pool_realloc(ud, ptr, old_size, new_size);   /* NULL on failure */
+}
+
+cfg.alloc = my_alloc;
+cfg.alloc_ud = &my_pool;
+```
+
+`ec_memory_used()` and `ec_memory_peak()` report what the state holds.
 
 ## Loading scripts
 
@@ -47,14 +67,42 @@ if (ec_load_file(S, "scripts/robot.ec", &m) != EC_OK) {
 ```
 
 Loading type-checks the whole script, including every call to a native
-function, so a script that passes the wrong arguments to the host never runs.
-`ec_diagnostic_format` renders a diagnostic as `file:line:col: error: ...`
-with an optional source snippet.
+function and every use of a host type, so a script that misuses the host's
+interface never runs. `ec_diagnostic_format` renders a diagnostic as
+`file:line:col: error: ...` with an optional source snippet.
 
-## Native functions
+## What the host provides
+
+A host extends the language for its scripts with four kinds of
+declarations. Make them all *before* loading the scripts that use them;
+they cannot change while a script is running or suspended. Each one is
+checked when it is made (errors are reported as diagnostics with the status
+`EC_ERR_ARG`, and nothing is added), and scripts cannot redefine any of
+them.
+
+| Call | Declares |
+| --- | --- |
+| `ec_declare` | constants, enums and typedefs, in EasyC syntax |
+| `ec_register_type` | plain-data structs, handle types and resource types |
+| `ec_register_native` | native functions, by prototype |
+
+### Constants, enums and typedefs
+
+```c
+ec_declare(S, "const int MAX_PLAYERS = 8;\n"
+              "enum Mode { EASY, HARD };\n"
+              "typedef void (*TickFn)(int dt);\n");
+```
+
+Constants must have constant values. Structs and functions are not allowed
+here; use `ec_register_type` and `ec_register_native`. The `easyc` CLI uses
+this to give every script `HOST_WINDOWS`, `HOST_MACOS`, `HOST_LINUX` and
+`HOST_WASM` (bools; exactly one is true).
+
+### Native functions
 
 A native function is a C function the script can call. Register it with an
-EasyC prototype *before* loading the scripts that use it:
+EasyC prototype:
 
 ```c
 static ec_Status robot_move(ec_State *S, void *ud) {
@@ -69,21 +117,114 @@ static ec_Status robot_move(ec_State *S, void *ud) {
 ec_register_native(S, "void robot_move(int dx)", robot_move, &robot);
 ```
 
-- The prototype is parsed by EasyC's own parser. Parameters and the result
-  may be `bool`, `char`, `string` or any numeric type (the result may also be
-  `void`). Pointers, arrays and structs cannot cross yet.
+- The prototype is parsed and checked by EasyC's own front end, and may use
+  every type the host declared earlier.
+- Parameters and the result may be `bool`, `char`, `string`, any numeric
+  type, a host struct (by value or through a pointer), a host handle
+  (`File *`), or a function pointer type (declared with `typedef`) whose own
+  parameters and result are among these. The result may also be `void`.
 - Arguments are at stack indices `0..n-1`. A native that returns a value
-  pushes it (`ec_push_int`, `ec_push_string`, ...) before returning `EC_OK`.
-  The runtime checks the pushed value against the declared result type: a
-  native declared `byte` that pushes 300 raises an error in the script.
+  pushes it before returning `EC_OK`. The runtime checks the pushed value
+  against the declared result type: a native declared `byte` that pushes 300
+  raises an error in the script.
 - `return ec_throw(S, code, fmt, ...)` raises an EasyC `error` with that
   message and code. Scripts can catch it with `try`/`catch`; if they don't,
   the run ends with `EC_ERR_RUNTIME`.
 - `ud` is passed through unchanged; use it for the host object.
-- Natives cannot call back into scripts yet (`ec_call` inside a native
-  returns `EC_ERR_ARG`). Script callbacks are planned for milestone 4.
-- Names of built-in and library functions are reserved, and a script cannot
-  define a function with the same name as a native.
+- A native may call back into scripts (see [Callbacks](#callbacks)).
+- Names of built-in and library functions are reserved, and a native
+  function cannot be used as a function pointer value (wrap it in a script
+  function).
+
+### Plain-data structs
+
+A plain-data struct is shared with C by layout: the script uses it like any
+struct, and the host reads and writes the matching C struct.
+
+```c
+typedef struct Vec2 { float x, y; } Vec2;
+
+static const ec_TypeDesc vec2 = {
+    .kind = EC_KIND_STRUCT, .name = "Vec2",
+    .fields = "float x; float y;",
+    .size = sizeof(Vec2),       /* checked against the declared members */
+};
+ec_register_type(S, &vec2);
+ec_register_native(S, "Vec2 vadd(Vec2 a, Vec2 b)", nat_vadd, NULL);
+ec_register_native(S, "void vscale(Vec2 *v, float k)", nat_vscale, NULL);
+```
+
+- Members may be numbers, `bool`, `char` (a 32-bit code point), fixed-size
+  arrays of those, and host structs registered earlier. The C layout is the
+  platform's natural one, as for the same members in C; `size` catches a
+  mismatch.
+- `ec_push_struct(S, "Vec2", &v)` pushes a copy; `ec_to_struct(S, i, "Vec2",
+  &v)` copies a struct value, or the struct a pointer argument points to,
+  into `v`.
+- A `Vec2 *` argument points into script memory. `ec_store_struct(S, i,
+  "Vec2", &v)` writes through it; it refuses a pointer to `const Vec2`. A
+  NULL pointer, or one into an array that has since shrunk, makes these
+  calls return `EC_ERR_ARG`; throw an error in that case.
+- Struct values never alias host memory: the script works on its copy.
+
+### Handles and resources
+
+Scripts never hold raw native pointers. A host object is given to scripts
+as a *handle*, an opaque type that scripts can only hold through a pointer
+(`Robot *`), compare, store and pass back to the host. They cannot create
+one, dereference it or look inside.
+
+```c
+static const ec_TypeDesc robot_type = {.kind = EC_KIND_HANDLE, .name = "Robot"};
+ec_register_type(S, &robot_type);
+ec_register_native(S, "Robot *get_robot()", get_robot, &robot);
+ec_register_native(S, "void robot_move(Robot *r, int dx)", robot_move, NULL);
+
+static ec_Status get_robot(ec_State *S, void *ud) {
+    return ec_push_handle(S, "Robot", ud);       /* NULL pushes a NULL pointer */
+}
+static ec_Status robot_move(ec_State *S, void *ud) {
+    Robot *r = ec_to_handle(S, 0, "Robot");      /* NULL if not a live Robot */
+    if (!r) return ec_throw(S, 1, "no robot");
+    ...
+}
+```
+
+Pushing the same host object twice gives the script the same pointer, so
+`get_robot() == get_robot()` holds.
+
+A *resource* is a handle with a lifetime, such as an open file. The host
+closes it when the script asks, and the runtime then refuses every further
+use: passing a closed resource to any native raises an error before the
+native runs.
+
+```c
+static const ec_TypeDesc file_type = {
+    .kind = EC_KIND_RESOURCE, .name = "File",
+    .finalize = file_finalize,   /* optional: an unclosed File was collected */
+    .ud = &files,
+};
+
+static ec_Status file_close(ec_State *S, void *ud) {
+    FILE *f = ec_close_handle(S, 0);   /* marks it closed, returns the object */
+    if (!f) return ec_throw(S, 1, "not an open file");
+    fclose(f);
+    return EC_OK;
+}
+```
+
+```c
+void read_save_file() {
+    File *file = file_open("save.dat");
+    if (file == NULL) { return; }
+    defer file_close(file);
+    // ...
+}
+```
+
+The finalizer runs for a resource that is collected, or still open when the
+state is freed. It must not call into the API, and scripts should not rely
+on it: use `defer`.
 
 ## Calling script functions
 
@@ -107,9 +248,49 @@ if (ec_call(S, m, "score", 2) == EC_OK) {
 
 `ec_call` pops the arguments whether or not the call succeeds, and pushes a
 result only if the function returns one. Arguments are checked: a string
-where an `int` is expected, or 256 for a `byte`, returns `EC_ERR_ARG` with a
-diagnostic, and the script does not run. The module's global variables are
-initialized before the first call and keep their values between calls.
+where an `int` is expected, 256 for a `byte`, or a `Robot *` where a `File *`
+is expected returns `EC_ERR_ARG` with a diagnostic, and the script does not
+run. The module's global variables are initialized before the first call
+and keep their values between calls.
+
+## Callbacks
+
+A script can pass a function to the host through a function pointer
+parameter:
+
+```c
+ec_declare(S, "typedef int (*Compare)(int a, int b);");
+ec_register_native(S, "int apply(Compare f, int a, int b)", apply, NULL);
+
+static ec_Status apply(ec_State *S, void *ud) {
+    ec_Status st;
+    if (ec_is_null(S, 0)) return ec_throw(S, 1, "no function");
+    ec_push_value(S, 1);               /* arguments for the callback */
+    ec_push_value(S, 2);
+    st = ec_call_value(S, 0, 2);       /* call the function at index 0 */
+    if (st != EC_OK) return st;        /* let a script error propagate */
+    return EC_OK;                      /* its result is on top: ours too */
+}
+```
+
+`ec_call_value` works like `ec_call` for a function value: the arguments are
+popped and the result pushed; the function value itself stays. A native
+may also call any exported function with `ec_call`.
+
+If the called script function fails, `ec_call_value` returns the status to
+the native, and `ec_last_error()` describes the error. A native that
+returns that status passes the error on: the calling script sees the
+original error (message, code and trace) and can catch it. A native that
+handles the failure itself just carries on.
+
+Calls nest freely (script → native → script → native …). Two rules keep
+them safe:
+
+- The instruction budget is shared: a callback that exhausts it stops, and
+  so does every run above it.
+- A script running inside a native cannot yield (C frames cannot be
+  suspended); reaching the limit there is `EC_ERR_LIMIT`. See
+  [Limits](#limits).
 
 ## Values
 
@@ -119,23 +300,44 @@ initialized before the first call and keep their values between calls.
 | integers, `char` | `EC_TYPE_INT` | `ec_push_int` | `ec_to_int` |
 | `float`, `double` | `EC_TYPE_DOUBLE` | `ec_push_double` (or an int) | `ec_to_double` |
 | `string` | `EC_TYPE_STRING` | `ec_push_string`, `ec_push_cstring` | `ec_to_string` |
+| host struct | `EC_TYPE_STRUCT` | `ec_push_struct` | `ec_to_struct` |
+| pointer to host struct | `EC_TYPE_POINTER` | (from scripts) | `ec_to_struct`, `ec_store_struct` |
+| handle (`File *`) | `EC_TYPE_HANDLE` | `ec_push_handle` | `ec_to_handle`, `ec_close_handle` |
+| function pointer | `EC_TYPE_FUNCTION` | (from scripts) | `ec_call_value` |
 
 - Index `0` is the bottom of the current frame (inside a native, its first
-  argument); `-1` is the top. `ec_get_top` gives the frame's size and
-  `ec_type_of` a value's type.
+  argument); `-1` is the top. `ec_get_top` gives the frame's size,
+  `ec_type_of` a value's type, `ec_is_null` whether a pointer, handle or
+  function is NULL, and `ec_push_value` copies a value to the top.
 - `ec_to_string` returns NUL-terminated UTF-8 and its length (the text may
   contain NUL bytes). The pointer stays valid while the value is on the
   stack; copy the text if you need it longer.
 - A `char` travels as its Unicode code point. A `ulong` above `INT64_MAX`
   travels as its bit pattern.
 
-## Garbage collection and native code
+## Garbage collection and references
 
 The collector is non-moving mark-and-sweep. Values on the value stack are
-roots, so a string a native pushes, or reads from its arguments, is safe while
-it stays there. Native code must not keep a pointer from `ec_to_string` after
-the value leaves the stack. (Longer-lived references to script values, such
-as handles that a host stores, are planned for milestone 4.)
+roots, so a string a native pushes, or reads from its arguments, is safe
+while it stays there.
+
+To keep a value longer (a callback to call later, a string, a handle), take
+a reference. A reference keeps its value alive until it is released:
+
+```c
+ec_Ref *on_tick = ec_ref_new(S, 0);     /* the value at index 0 */
+/* ... later, outside any run ... */
+ec_push_ref(S, on_tick);
+ec_push_int(S, dt);
+ec_call_value(S, -2, 1);
+ec_pop(S, 1);
+/* ... when done ... */
+ec_ref_release(S, on_tick);
+```
+
+Native code must not keep any other pointer to a script value (such as a
+string's text) after the value leaves the stack. `ec_free` releases every
+remaining reference.
 
 ## Errors
 
@@ -149,6 +351,7 @@ Every API function returns an `ec_Status`:
 | `EC_ERR_MEMORY` | `memory_limit` was exceeded (cannot be caught by scripts) |
 | `EC_ERR_LIMIT` | `instruction_limit` was exceeded or `ec_interrupt()` was called |
 | `EC_ERR_ARG` | the API was misused (bad arguments, unknown function, ...); see `ec_diagnostics()` |
+| `EC_YIELD` | the run was suspended (`EC_LIMIT_YIELD`); see `ec_resume()` |
 
 After a run fails, `ec_last_error()` describes the error exactly as a script
 would see it in `catch`: its message, its code (`-1` for errors raised by the
@@ -165,9 +368,79 @@ stays available until the next run.
 
 ## Limits
 
-`memory_limit` caps the bytes the state allocates (including the state
-itself); the collector runs before the limit is reported. `instruction_limit`
-bounds each run, and `ec_interrupt()` (safe to call from a signal handler or
-another thread) stops the running script at the next safe point. Neither
-error can be caught by the script. Limits help contain misbehaving scripts,
-but they are not a complete sandbox.
+`memory_limit` caps the bytes the state allocates, including the state
+itself, compiled modules, host declarations, references and the value
+stack; the collector runs before the limit is reported. `instruction_limit`
+is the budget of each run (calls and loop iterations count), and
+`ec_interrupt()` (safe to call from a signal handler or another thread)
+stops the running script at the next safe point. Neither error can be
+caught by the script.
+
+With `cfg.limit_mode = EC_LIMIT_YIELD`, a run that uses up its budget is
+suspended instead of stopped: `ec_call` or `ec_run_main` returns
+`EC_YIELD`, and `ec_resume()` continues it with a fresh budget. That keeps
+a host responsive (a game frame, a browser event loop) while a long script
+runs:
+
+```c
+ec_Status st = ec_run_main(S, m, &exit_code);
+while (st == EC_YIELD) {
+    do_other_work();
+    st = ec_resume(S);     /* EC_OK when main returns: exit_code is set then */
+}
+```
+
+While a run is suspended, the host may use the value stack, references and
+the collector, but `ec_call` and `ec_run_main` return `EC_ERR_ARG`, and
+types, declarations and natives cannot be added. `ec_cancel()` drops a
+suspended run (its pending `defer`s do not run). When a call finishes after
+being resumed, its result is pushed as `ec_call` would have.
+
+## Isolation and capabilities
+
+Limits are one part of isolating a script, not a sandbox by themselves.
+This is how EasyC is designed to be contained, and what it does not do.
+
+**No ambient authority.** A script can only affect the world through the
+host. The language and its standard library have no file, network, process,
+clock or environment access; `print` writes to `cfg.out`, which the host
+controls (or discards); `ec_load_file` reads only through `cfg.read_file`.
+Everything else a script can do is a native function the host chose to
+register.
+
+**Natives are capabilities.** Register only what a script needs, per state.
+Prefer narrow functions (`save_slot(int n, string data)`) to general ones
+(`write_file(string path, string data)`), and check arguments in the
+native: the type checker guarantees types, not policy.
+
+**Handles are unforgeable.** A script cannot create, dereference or alter a
+handle; it can only pass back handles the host gave it. A handle is
+therefore a capability to one object. Resources cannot be used after they
+are closed, and the host's object is never exposed as a raw pointer.
+
+**Memory safety inside the VM.** Script code cannot read or write outside
+its own objects: pointers, slices and arrays are checked, integers do not
+silently overflow, and every value is initialized. Plain-data structs are
+copied in and out by layout, so a script never holds host memory.
+
+**Bounded resources.** `memory_limit` bounds everything the state
+allocates. `instruction_limit` bounds every run, including callbacks;
+`ec_interrupt` stops a run from another thread. Call depth is bounded too
+(deep recursion is a catchable error).
+
+**Independent states.** States share nothing. Give scripts from different
+sources different states, each with only the natives it needs.
+
+What this does **not** protect against:
+
+- Bugs or overly broad authority in native functions, which run with the
+  host's full privileges. The native layer is the trust boundary; review it
+  like any code that handles untrusted input.
+- Memory the host allocates for scripts in its natives (it does not count
+  against `memory_limit`), and time spent inside natives (it does not count
+  against the instruction budget).
+- Denial of service through the host's own resources, such as handles a
+  script never closes (finalizers run only when the collector frees them).
+- Side channels (timing, cache) and bugs in the interpreter itself. For
+  hostile code, add operating-system isolation: run the interpreter in a
+  separate process with reduced privileges, or in a WebAssembly runtime.

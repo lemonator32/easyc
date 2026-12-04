@@ -515,10 +515,10 @@ EC_TEST(api_native_bad_prototypes) {
     ec_State *S = ec_new(NULL);
     if (!S) return;
     EC_CHECK_EQ_I(ec_register_native(S, "int f(int *p)", nat_add, NULL), EC_ERR_ARG);
-    EC_CHECK(has_diag(S, "parameter 'p' of native function 'f' must be bool, char, string or a number"));
+    EC_CHECK(has_diag(S, "parameter 'p' of native function 'f' has type 'int *', which cannot be passed between C and EasyC"));
     EC_CHECK_EQ_I(ec_register_native(S, "int g(int xs[])", nat_add, NULL), EC_ERR_ARG);
     EC_CHECK_EQ_I(ec_register_native(S, "int *h()", nat_add, NULL), EC_ERR_ARG);
-    EC_CHECK(has_diag(S, "native function 'h' must return void"));
+    EC_CHECK(has_diag(S, "native function 'h' returns 'int *', which cannot be passed"));
     EC_CHECK_EQ_I(ec_register_native(S, "Player p()", nat_add, NULL), EC_ERR_ARG);
     EC_CHECK(has_diag(S, "unknown type name 'Player'"));
     EC_CHECK_EQ_I(ec_register_native(S, "int print(int x)", nat_add, NULL), EC_ERR_ARG);
@@ -527,7 +527,7 @@ EC_TEST(api_native_bad_prototypes) {
     EC_CHECK_EQ_I(ec_register_native(S, "int main()", nat_add, NULL), EC_ERR_ARG);
     EC_CHECK_EQ_I(ec_register_native(S, "int add(int a, int b)", nat_add, NULL), EC_OK);
     EC_CHECK_EQ_I(ec_register_native(S, "int add(int a)", nat_add, NULL), EC_ERR_ARG);
-    EC_CHECK(has_diag(S, "native function 'add' is already registered"));
+    EC_CHECK(has_diag(S, "'add' is already declared by the host application"));
     EC_CHECK_EQ_I(ec_register_native(S, "this is not C", nat_add, NULL), EC_ERR_ARG);
     EC_CHECK_EQ_I(ec_register_native(S, "int x;", nat_add, NULL), EC_ERR_ARG);
     EC_CHECK_EQ_I(ec_register_native(S, NULL, nat_add, NULL), EC_ERR_ARG);
@@ -546,7 +546,7 @@ EC_TEST(api_native_calls_are_type_checked) {
     EC_CHECK(has_diag(S, "cannot convert"));
     ec_clear_diagnostics(S);
     EC_CHECK_EQ_I(ec_load(S, "b.ec", redefine, strlen(redefine), &m), EC_ERR_LOAD);
-    EC_CHECK(has_diag(S, "'add' is a function provided by the host application"));
+    EC_CHECK(has_diag(S, "'add' is provided by the host application and cannot be redefined"));
     ec_free(S);
 }
 
@@ -637,23 +637,25 @@ EC_TEST(api_native_bad_results) {
 }
 
 static ec_Status nat_reenter(ec_State *S, void *ud) {
-    return ec_call(S, *(ec_Module **)ud, "f", 0);
+    ec_Status st = ec_call(S, *(ec_Module **)ud, "f", 0);
+    if (st != EC_OK) return st;
+    return ec_push_int(S, ec_to_int(S, -1) + 1);
 }
 
-/* Script callbacks from inside a native are not supported yet: ec_call
- * refuses, and the native's failure becomes a runtime error. */
-EC_TEST(api_native_cannot_reenter) {
-    const char *src = "export int f() { return 1; }\nint main() { reenter(); return 0; }\n";
+/* A native can call back into the script that called it. */
+EC_TEST(api_native_reenter) {
+    const char *src = "int g = 40;\n"
+                      "export int f() { g++; return g; }\n"
+                      "int main() { return reenter() + g; }\n";
     ec_State *S = ec_new(NULL);
     ec_Module *m = NULL;
-    const ec_ErrorInfo *e;
+    int code = 0;
     if (!S) return;
-    EC_CHECK_EQ_I(ec_register_native(S, "void reenter()", nat_reenter, &m), EC_OK);
+    EC_CHECK_EQ_I(ec_register_native(S, "int reenter()", nat_reenter, &m), EC_OK);
     EC_CHECK_EQ_I(ec_load(S, "re.ec", src, strlen(src), &m), EC_OK);
-    EC_CHECK_EQ_I(ec_run_main(S, m, NULL), EC_ERR_RUNTIME);
-    EC_CHECK(has_diag(S, "ec_call cannot be used inside a native function"));
-    e = ec_last_error(S);
-    EC_CHECK(e != NULL && strcmp(e->message, "native function 'reenter' failed (EC_ERR_ARG)") == 0);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 42 + 41);
+    EC_CHECK(ec_last_error(S) == NULL);
     ec_free(S);
 }
 
@@ -933,7 +935,7 @@ static const ectest_case cases[] = {
     {"api_native_calls_are_type_checked", api_native_calls_are_type_checked},
     {"api_native_throw", api_native_throw},
     {"api_native_bad_results", api_native_bad_results},
-    {"api_native_cannot_reenter", api_native_cannot_reenter},
+    {"api_native_reenter", api_native_reenter},
     {"api_call_exported", api_call_exported},
     {"api_call_runtime_error", api_call_runtime_error},
     {"api_load_file", api_load_file},

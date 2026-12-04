@@ -100,7 +100,10 @@ void ec_interrupt(ec_State *S) {
 }
 
 void ec_collect_garbage(ec_State *S) {
-    if (S && !S->nframes) ec_gc_collect(S);
+    /* Not while a script runs or is suspended: its frames are only scanned
+     * conservatively, which is safe only between instructions. (A
+     * suspended run is between instructions, so collecting is safe then.) */
+    if (S && (!S->nframes || (S->susp != SUSP_NONE && !S->in_native))) ec_gc_collect(S);
 }
 
 size_t ec_gc_count(const ec_State *S) {
@@ -158,10 +161,10 @@ ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec
     ec_Arena arena;
     ec_Interns interns;
     ec_Ast ast;
+    ec_Ast prelude;
     ec_Module *m = NULL;
     ec_Status st = EC_OK;
     size_t errors_before;
-    ec_HostSig *host = NULL;
 
     if (out) *out = NULL;
     if (!S || (!src && len)) return EC_ERR_ARG;
@@ -173,19 +176,22 @@ ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec
     ec_arena_init(&arena, &S->alloc);
     ec_interns_init(&interns, &arena);
 
-    /* Functions the host registered are visible to the checker. */
-    if (S->hostfns.count) {
-        size_t i;
-        host = (ec_HostSig *)ec_arena_alloc(&arena, S->hostfns.count * sizeof *host);
-        for (i = 0; host && i < S->hostfns.count; i++) {
-            host[i].name = S->hostfns.items[i].name;
-            host[i].sig = S->hostfns.items[i].sig;
+    /* The host's declarations (types, constants, native functions) come
+     * first, as if the script began with them. */
+    if (ec_parse_host_decls(S, &arena, &interns, &prelude) == 0 && !arena.oom &&
+        ec_parse(&arena, &interns, &S->diags, name, src, len, &prelude, &ast) == 0 &&
+        !arena.oom) {
+        if (prelude.ndecls) {
+            ec_Decl **all = (ec_Decl **)ec_arena_alloc(
+                &arena, (prelude.ndecls + ast.ndecls) * sizeof *all);
+            if (all) {
+                memcpy(all, prelude.decls, prelude.ndecls * sizeof *all);
+                if (ast.ndecls) memcpy(all + prelude.ndecls, ast.decls, ast.ndecls * sizeof *all);
+                ast.decls = all;
+                ast.ndecls += prelude.ndecls;
+            }
         }
-    }
-    if (!arena.oom &&
-        ec_parse(&arena, &interns, &S->diags, name, src, len, &ast) == 0 && !arena.oom) {
-        if (ec_check(&arena, &interns, &S->diags, &ast, host, host ? S->hostfns.count : 0) == 0 &&
-            !arena.oom) {
+        if (!arena.oom && ec_check(&arena, &interns, &S->diags, &ast) == 0 && !arena.oom) {
             if (ec_compile(S, &ast, &m) != 0) m = NULL;
         }
     }
@@ -211,14 +217,6 @@ ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec
     return EC_OK;
 }
 
-ec_Status ec_ensure_init(ec_State *S, ec_Module *m) {
-    ec_Status st;
-    if (m->initialized) return EC_OK;
-    st = ec_vm_run(S, m, (uint32_t)m->init_index, NULL, 0, NULL, 0);
-    if (st == EC_OK) m->initialized = 1;
-    return st;
-}
-
 ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code) {
     ec_Value result;
     ec_Status st;
@@ -229,8 +227,7 @@ ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code) {
                     "ec_run_main cannot be used inside a native function");
         return EC_ERR_ARG;
     }
-    st = ec_ensure_init(S, m);
-    if (st != EC_OK) return st;
+    if (ec_suspended_check(S, m->file, "ec_run_main")) return EC_ERR_ARG;
     if (m->main_index < 0) {
         ec_diag_add(&S->diags, EC_SEV_ERROR, m->file, 0, 0, 0, 0,
                     "program has no 'int main()' function");
@@ -250,5 +247,9 @@ ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code) {
         st = ec_vm_run(S, m, (uint32_t)m->main_index, NULL, 0, &result, 1);
     }
     if (st == EC_OK && exit_code) *exit_code = (int)result.i;
+    if (st == EC_YIELD) {
+        S->susp = SUSP_MAIN;
+        S->susp_exit = exit_code;
+    }
     return st;
 }

@@ -98,7 +98,6 @@ typedef enum ec_Builtin {
     BI_FORMAT, BI_COPY, BI_ABS, BI_MIN, BI_MAX, BI_CLAMP,
     BI_SB_APPENDF,
     BI_NATIVE, /* a library function implemented in C (vm/stdlib.c) */
-    BI_HOST,   /* a function registered by the host application */
     BI__COUNT
 } ec_Builtin;
 
@@ -234,7 +233,13 @@ typedef enum ec_DeclKind { D_FUNC, D_VAR, D_STRUCT, D_ENUM, D_TYPEDEF, D_IMPORT 
 typedef struct ec_Decl {
     ec_DeclKind kind;
     ec_Span     span;
+    const char *file;       /* source the declaration was parsed from */
     int         is_export;
+    /* Declarations provided by the host application (api/embed.c):
+     * host_index is the ec_register_type index of a host type, the
+     * ec_register_native index of a native function, or -1. */
+    int         is_host;
+    int32_t     host_index;
     const char *name;
     ec_Span     name_span;
     union {
@@ -245,7 +250,11 @@ typedef struct ec_Decl {
             ec_Stmt     *body;
         } func;
         ec_VarDecl var;
-        struct { ec_FieldDecl *fields; size_t nfields; } struct_;
+        struct {
+            ec_FieldDecl *fields;
+            size_t        nfields;
+            int           opaque; /* host handle type: no fields, used only as `T *` */
+        } struct_;
         struct { ec_EnumItem *items; size_t nitems; } enum_;
         struct { ec_TypeExpr *te; } typedef_;
         struct { const char *path; size_t len; } import;

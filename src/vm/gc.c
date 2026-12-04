@@ -118,6 +118,17 @@ static void mark_stack(ec_State *S) {
     }
 }
 
+/* Values the host holds: on the value stack and in references. */
+static void mark_hostval(ec_State *S, const ec_HostVal *hv) {
+    switch (hv->type) {
+    case EC_TYPE_STRING: case EC_TYPE_STRUCT: case EC_TYPE_POINTER: case EC_TYPE_HANDLE:
+        if (hv->v.ref) mark(S, (ec_Obj *)hv->v.ref);
+        break;
+    default: /* scalars; functions live in their module */
+        break;
+    }
+}
+
 void ec_gc_collect(ec_State *S) {
     ec_Obj **link, *o;
     const ec_Module *m;
@@ -140,8 +151,15 @@ void ec_gc_collect(ec_State *S) {
     for (o = S->objects; o; o = o->next)
         if (o->pinned) mark(S, o);
     mark_stack(S);
-    for (i = 0; i < S->hstack.count; i++)
-        if (S->hstack.items[i].type == EC_TYPE_STRING) mark(S, (ec_Obj *)S->hstack.items[i].v.ref);
+    for (i = 0; i < S->hstack.count; i++) mark_hostval(S, &S->hstack.items[i]);
+    {
+        const ec_Ref *r;
+        for (r = S->refs; r; r = r->next) mark_hostval(S, &r->v);
+    }
+    if (S->nested_err) {
+        mark(S, (ec_Obj *)S->nested_errv[0].ref);
+        mark(S, (ec_Obj *)S->nested_errv[2].ref);
+    }
     while (S->gray.count) trace(S, S->gray.items[--S->gray.count]);
 
     /* sweep */
