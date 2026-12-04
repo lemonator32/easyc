@@ -1305,8 +1305,7 @@ ec_Status ec_load_file(ec_State *S, const char *path, ec_Module **out) {
     if (!S || !path) return EC_ERR_ARG;
     if (!S->read_file) {
         ec_diag_add(&S->diags, EC_SEV_ERROR, path, 0, 0, 0, 0,
-                    "cannot load files: no read_file callback is configured (set "
-                    "ec_Config.read_file)");
+                    "cannot load files: file access is disabled (no ec_Config.read_file)");
         return EC_ERR_LOAD;
     }
     if (S->read_file(S->file_ud, path, &data, &len) != 0 || (!data && len)) {

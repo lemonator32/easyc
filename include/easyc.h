@@ -97,6 +97,9 @@ typedef struct ec_Config {
      * in order (copied by ec_new). */
     const char *const *search_paths;
     size_t             nsearch_paths;
+    /* Debug aid: collect garbage at every allocation point (very slow; it
+     * exposes host code that keeps script values without a reference). */
+    int                gc_stress;
     /* New fields are appended here. */
 } ec_Config;
 
@@ -182,6 +185,13 @@ EC_API ec_Status ec_set_args(ec_State *S, int argc, const char *const *argv);
  * ec_load() does. Fails with EC_ERR_LOAD (and a diagnostic) if the file
  * cannot be read or no read_file callback is configured. */
 EC_API ec_Status ec_load_file(ec_State *S, const char *path, ec_Module **out);
+
+/* Development aid: write a listing of the bytecode of function `func` of
+ * module m (every function, including "<globals>", if func is NULL) to out.
+ * The format is for people and may change. EC_ERR_ARG (with a diagnostic)
+ * if there is no such function. */
+EC_API ec_Status ec_disassemble(ec_State *S, const ec_Module *m, const char *func,
+                                ec_WriteFn out, void *ud);
 
 /* Run the module's `int main()` or `int main(string args[])`; its return
  * value is stored in *exit_code. (With EC_LIMIT_YIELD, a run that returns
@@ -443,6 +453,11 @@ EC_API ec_Status ec_session_type(ec_Session *sess, const char *expr, size_t len,
  * declarations become visible to later inputs, exported or not, and its
  * global initializers run. Its main does not run. */
 EC_API ec_Status ec_session_load(ec_Session *sess, const char *path);
+
+/* Disassemble (ec_disassemble) the function `name` that later inputs would
+ * call. EC_ERR_ARG with a diagnostic if there is none. */
+EC_API ec_Status ec_session_disassemble(ec_Session *sess, const char *name, ec_WriteFn out,
+                                        void *ud);
 
 /* Forget every declaration made so far (later inputs start empty). */
 EC_API void ec_session_reset(ec_Session *sess);

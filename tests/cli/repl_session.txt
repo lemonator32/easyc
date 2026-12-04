@@ -9,6 +9,7 @@ int sq(int v) {
 sq(x)
 :type sq(1) > 3
 print("printed %d", sq(3))
+:disasm sq
 undefined_name
 :nonsense
 :quit

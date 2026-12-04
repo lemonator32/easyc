@@ -149,6 +149,17 @@ it until `ec_free`. Session runs obey the state's limits; a run that yields
 returns `EC_YIELD` and must be finished with `ec_resume()` or `ec_cancel()`
 before the next input.
 
+## Disassembly
+
+`ec_disassemble(S, module, func, out, ud)` writes a listing of a loaded
+module's bytecode to `out`: every function, or only `func`. Each line has an
+instruction's offset, source line and column, opcode and operands, with a
+note naming the string, format, function or jump target an operand refers
+to. `ec_session_disassemble(sess, name, out, ud)` lists the newest
+definition of a function declared in a session. Both report a missing
+function as a diagnostic and return `EC_ERR_ARG`. The format is meant for
+people, and it can change between versions.
+
 ## What the host provides
 
 A host extends the language for its scripts with four kinds of
@@ -416,6 +427,10 @@ ec_ref_release(S, on_tick);
 Native code must not keep any other pointer to a script value (such as a
 string's text) after the value leaves the stack. `ec_free` releases every
 remaining reference.
+
+Setting `cfg.gc_stress` makes the state collect before every allocation.
+That is slow, but a value a native forgot to keep on the stack or in a
+reference is freed at once instead of much later, so use it to test natives.
 
 ## Errors
 

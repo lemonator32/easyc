@@ -360,8 +360,7 @@ ec_Status ec_session_load(ec_Session *sess, const char *path) {
     if (!usable(sess, "ec_session_load")) return EC_ERR_ARG;
     if (!S->read_file) {
         ec_diag_add(&S->diags, EC_SEV_ERROR, path, 0, 0, 0, 0,
-                    "cannot load files: no read_file callback is configured (set "
-                    "ec_Config.read_file)");
+                    "cannot load files: file access is disabled (no ec_Config.read_file)");
         return EC_ERR_LOAD;
     }
     if (S->read_file(S->file_ud, path, &data, &len) != 0 || (!data && len)) {
@@ -377,4 +376,26 @@ ec_Status ec_session_load(ec_Session *sess, const char *path) {
         if (jst != EC_OK) return jst;
     }
     return st;
+}
+
+ec_Status ec_session_disassemble(ec_Session *sess, const char *name, ec_WriteFn out, void *ud) {
+    ec_State *S;
+    size_t i;
+    if (!sess || !name) return EC_ERR_ARG;
+    S = sess->S;
+    /* The newest declaration wins, as for inputs. */
+    for (i = sess->chain.count; i-- > 0;) {
+        const ec_Module *m;
+        for (m = S->modules; m; m = m->next) {
+            uint32_t k;
+            if (strcmp(m->file, sess->chain.items[i]) != 0) continue;
+            for (k = 0; k < m->nfuncs; k++)
+                if ((int32_t)k != m->init_index && strcmp(m->funcs[k].name, name) == 0)
+                    return ec_disassemble(S, m, name, out, ud);
+            break; /* the newest module of that name is the one imported */
+        }
+    }
+    ec_diag_add(&S->diags, EC_SEV_ERROR, NULL, 0, 0, 0, 0, "no function '%s' in the session",
+                name);
+    return EC_ERR_ARG;
 }

@@ -832,7 +832,7 @@ EC_TEST(api_load_file) {
     S = ec_new(NULL); /* no read_file callback */
     if (!S) return;
     EC_CHECK_EQ_I(ec_load_file(S, "game/main.ec", &m), EC_ERR_LOAD);
-    EC_CHECK(has_diag(S, "no read_file callback"));
+    EC_CHECK(has_diag(S, "file access is disabled"));
     EC_CHECK_EQ_I(ec_load_file(S, NULL, &m), EC_ERR_ARG);
     ec_free(S);
 }
@@ -876,7 +876,7 @@ EC_TEST(api_imports_virtual_files) {
     S = ec_new(NULL);
     if (!S) return;
     EC_CHECK_EQ_I(ec_load(S, "x.ec", "import \"y\";\n", 11, &m), EC_ERR_LOAD);
-    EC_CHECK(has_diag(S, "cannot import 'y': no read_file callback is configured"));
+    EC_CHECK(has_diag(S, "cannot import 'y': file access is disabled"));
     ec_free(S);
 }
 
@@ -1253,6 +1253,93 @@ EC_TEST(api_native_strings_and_gc) {
     ec_free(S);
 }
 
+/* ec_disassemble lists one function or all of them; the session finds the
+ * newest definition. */
+typedef struct BigSink {
+    char   buf[4096];
+    size_t len;
+} BigSink;
+
+static void bigsink_write(void *ud, const char *data, size_t len) {
+    BigSink *s = (BigSink *)ud;
+    if (len > sizeof s->buf - 1 - s->len) len = sizeof s->buf - 1 - s->len;
+    memcpy(s->buf + s->len, data, len);
+    s->len += len;
+    s->buf[s->len] = '\0';
+}
+
+EC_TEST(api_disassemble) {
+    const char *src = "int twice(int x) { return x + x; }\n"
+                      "export string hi() { return \"hi\\n\"; }\n"
+                      "int main() { return twice(2); }\n";
+    ec_State *S = ec_new(NULL);
+    ec_Session *sess;
+    ec_Module *m = NULL;
+    BigSink out;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "dis.ec", src, strlen(src), &m), EC_OK);
+
+    memset(&out, 0, sizeof out);
+    EC_CHECK_EQ_I(ec_disassemble(S, m, "main", bigsink_write, &out), EC_OK);
+    EC_CHECK(strncmp(out.buf, "function main ", 14) == 0);
+    EC_CHECK(strstr(out.buf, "CALL") && strstr(out.buf, "; twice"));
+    EC_CHECK(!strstr(out.buf, "function twice"));
+
+    memset(&out, 0, sizeof out);
+    EC_CHECK_EQ_I(ec_disassemble(S, m, NULL, bigsink_write, &out), EC_OK);
+    EC_CHECK(strstr(out.buf, "function twice ") != NULL);
+    EC_CHECK(strstr(out.buf, "function hi [export]") != NULL);
+    EC_CHECK(strstr(out.buf, "; \"hi\\n\"") != NULL);
+
+    EC_CHECK_EQ_I(ec_disassemble(S, m, "nope", bigsink_write, &out), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "no function 'nope' in 'dis.ec'"));
+    EC_CHECK_EQ_I(ec_disassemble(S, NULL, NULL, bigsink_write, &out), EC_ERR_ARG);
+    ec_clear_diagnostics(S);
+
+    sess = ec_session_new(S);
+    if (!sess) {
+        ec_free(S);
+        return;
+    }
+    EVAL_IS(sess, "int f(int x) { return x; }", "");
+    EVAL_IS(sess, "int f(int x) { return x * 3; }", "");
+    memset(&out, 0, sizeof out);
+    EC_CHECK_EQ_I(ec_session_disassemble(sess, "f", bigsink_write, &out), EC_OK);
+    EC_CHECK(strstr(out.buf, "MUL") != NULL);
+    EC_CHECK_EQ_I(ec_session_disassemble(sess, "g", bigsink_write, &out), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "no function 'g' in the session"));
+    ec_session_free(sess);
+    ec_free(S);
+}
+
+/* With gc_stress every allocation collects first; programs still work. */
+EC_TEST(api_gc_stress_config) {
+    const char *src = "int main() {\n"
+                      "    string s = \"\";\n"
+                      "    for (int i = 0; i < 50; i++) s = format(\"%s%d\", s, i % 10);\n"
+                      "    print(\"%d %s\", s.len, s[0:5]);\n"
+                      "    return 0;\n"
+                      "}\n";
+    Sink out;
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *m = NULL;
+    int code = -1;
+    ec_config_init(&cfg);
+    memset(&out, 0, sizeof out);
+    cfg.out = sink_write;
+    cfg.err = sink_write;
+    cfg.io_ud = &out;
+    cfg.gc_stress = 1;
+    S = ec_new(&cfg);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "stress.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 0);
+    EC_CHECK_STR(out.buf, "50 01234\n");
+    ec_free(S);
+}
+
 static const ectest_case cases[] = {
     {"api_version", api_version},
     {"api_status_names", api_status_names},
@@ -1292,6 +1379,8 @@ static const ectest_case cases[] = {
     {"api_session_yield_cancel", api_session_yield_cancel},
     {"api_value_stack", api_value_stack},
     {"api_native_strings_and_gc", api_native_strings_and_gc},
+    {"api_disassemble", api_disassemble},
+    {"api_gc_stress_config", api_gc_stress_config},
 };
 
 int main(int argc, char **argv) {

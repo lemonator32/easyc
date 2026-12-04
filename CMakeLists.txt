@@ -80,6 +80,7 @@ set(EC_LIB_SOURCES
     src/sema/check.c
     src/compile/compile.c
     src/compile/xsig.c
+    src/compile/disasm.c
     src/vm/object.c
     src/vm/format.c
     src/vm/show.c
@@ -271,7 +272,7 @@ if(EC_BUILD_TESTS)
         add_test(NAME cli/import-error
             COMMAND easyc_cli check --no-color ${PROJECT_SOURCE_DIR}/tests/cli/import_error.ec)
         set_tests_properties(cli/import-error PROPERTIES
-            PASS_REGULAR_EXPRESSION "bad_lib\\.ec:2:12: error: undeclared identifier 'missing_name'\n.*return missing_name;")
+            PASS_REGULAR_EXPRESSION "bad_lib\\.ec:2:12: error: undeclared identifier 'missing_name'\n.*return missing_name")
 
         # The REPL reads standard input; without a terminal it prints no prompts.
         add_test(NAME cli/repl
@@ -279,7 +280,37 @@ if(EC_BUILD_TESTS)
                     -DINPUT=${PROJECT_SOURCE_DIR}/tests/cli/repl_session.txt
                     -P ${PROJECT_SOURCE_DIR}/tests/cli/run_with_input.cmake)
         set_tests_properties(cli/repl PROPERTIES
-            PASS_REGULAR_EXPRESSION "42 : int\nPoint{ \\.x = 1, \\.y = 2 } : Point\n1600 : int\nbool\nprinted 9\n.*undeclared identifier 'undefined_name'.*unknown command ':nonsense'[^\n]*\nexit: 0")
+            PASS_REGULAR_EXPRESSION "42 : int\nPoint{ \\.x = 1, \\.y = 2 } : Point\n1600 : int\nbool\nprinted 9\nfunction sq [^\n]*\n[^\n]* MUL .*undeclared identifier 'undefined_name'.*unknown command ':nonsense'[^\n]*\nexit: 0")
+
+        add_test(NAME cli/defines
+            COMMAND easyc_cli run "-DNAME=say \"hi\"" -DVERBOSE -D LIMIT=-7 -DSCALE=2.5
+                    -DBIG=5000000000 -DQUIET=false ${PROJECT_SOURCE_DIR}/tests/cli/defines.ec)
+        set_tests_properties(cli/defines PROPERTIES PASS_REGULAR_EXPRESSION
+            "^name=\\[say \"hi\"\\] verbose=yes quiet=no limit=-7 scale=2.50 big=5000000000")
+        add_test(NAME cli/define-bad-name COMMAND easyc_cli run -D2x=1 ${PROJECT_SOURCE_DIR}/tests/cli/hello.ec)
+        set_tests_properties(cli/define-bad-name PROPERTIES
+            PASS_REGULAR_EXPRESSION "'2x' is not a valid name")
+        add_test(NAME cli/define-missing COMMAND easyc_cli check ${PROJECT_SOURCE_DIR}/tests/cli/defines.ec)
+        set_tests_properties(cli/define-missing PROPERTIES
+            PASS_REGULAR_EXPRESSION "undeclared identifier 'NAME'")
+
+        add_test(NAME cli/no-io-discards-output COMMAND easyc_cli run --no-io ${PROJECT_SOURCE_DIR}/tests/cli/hello.ec)
+        set_tests_properties(cli/no-io-discards-output PROPERTIES FAIL_REGULAR_EXPRESSION "Hello")
+        add_test(NAME cli/no-io-blocks-imports
+            COMMAND easyc_cli check --no-io -I ${PROJECT_SOURCE_DIR}/tests/cli/_inc ${PROJECT_SOURCE_DIR}/tests/cli/imports.ec)
+        set_tests_properties(cli/no-io-blocks-imports PROPERTIES
+            PASS_REGULAR_EXPRESSION "cannot import 'greeting': file access is disabled")
+
+        add_test(NAME cli/gc-stress
+            COMMAND easyc_cli run --gc-stress -I ${PROJECT_SOURCE_DIR}/tests/cli/_inc ${PROJECT_SOURCE_DIR}/tests/cli/imports.ec)
+        set_tests_properties(cli/gc-stress PROPERTIES PASS_REGULAR_EXPRESSION "^Hello, CLI")
+        add_test(NAME cli/disasm COMMAND easyc_cli disasm ${PROJECT_SOURCE_DIR}/tests/cli/hello.ec)
+        set_tests_properties(cli/disasm PROPERTIES PASS_REGULAR_EXPRESSION
+            "^function main [^\n]*hello\\.ec\n[^\n]* PRINT [^\n]*\"Hello, EasyC!\"\n")
+        add_test(NAME cli/disasm-no-function
+            COMMAND easyc_cli disasm --no-color ${PROJECT_SOURCE_DIR}/tests/cli/hello.ec nope)
+        set_tests_properties(cli/disasm-no-function PROPERTIES
+            PASS_REGULAR_EXPRESSION "error: no function 'nope' in '[^']*hello\\.ec'")
 
         add_test(NAME cli/instruction-limit
             COMMAND easyc_cli run --max-instructions=1000 ${PROJECT_SOURCE_DIR}/tests/cli/forever.ec)

@@ -100,6 +100,7 @@ struct ec_State {
     size_t       heap_bytes;  /* bytes held by heap objects */
     size_t       gc_next;     /* collect when heap_bytes reaches this */
     int          gc_force;    /* collect at the next allocation point (after OOM) */
+    int          gc_stress;   /* ec_Config.gc_stress: collect at every allocation point */
     unsigned long gc_count;   /* collections so far */
     EC_VEC(ec_Obj *) gray;
     /* Loaded modules, owned by the state, newest first. */
@@ -166,7 +167,7 @@ struct ec_State {
 #if defined(EC_GC_STRESS) && EC_GC_STRESS
 #define EC_GC_DUE(S) ((void)(S), 1)
 #else
-#define EC_GC_DUE(S) ((S)->heap_bytes >= (S)->gc_next || (S)->gc_force)
+#define EC_GC_DUE(S) ((S)->heap_bytes >= (S)->gc_next || (S)->gc_force || (S)->gc_stress)
 #endif
 
 #endif /* EC_API_STATE_H */

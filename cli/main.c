@@ -23,14 +23,19 @@ enum {
 };
 
 #define MAX_SEARCH_PATHS 64
+#define MAX_DEFINES      64
 
 typedef struct Options {
     const char *file;
     const char *search[MAX_SEARCH_PATHS]; /* -I */
     size_t      nsearch;
+    const char *defines[MAX_DEFINES]; /* -D NAME[=VALUE] */
+    size_t      ndefines;
     size_t      mem_limit;
     uint64_t    max_instructions;
     int         color; /* -1 = auto */
+    int         no_io;
+    int         gc_stress;
 } Options;
 
 static void usage(FILE *f) {
@@ -38,10 +43,15 @@ static void usage(FILE *f) {
           "       easyc run [options] <file.ec> [args...]\n"
           "       easyc check [options] <file.ec>   parse and type-check only\n"
           "       easyc repl [options]              interactive session (:help inside)\n"
+          "       easyc disasm [options] <file.ec> [function]   show compiled bytecode\n"
           "       easyc --version | --help\n"
           "\n"
           "options:\n"
           "  -I DIR                  also look for imported files in DIR (repeatable)\n"
+          "  -D NAME[=VALUE]         declare constant NAME (true if no value; int, long,\n"
+          "                          double, bool or string by VALUE's form; repeatable)\n"
+          "  --no-io                 no file access (imports fail) and print output discarded\n"
+          "  --gc-stress             collect garbage at every allocation (slow; debugging)\n"
           "  --mem-limit=SIZE        cap interpreter memory (e.g. 64M; suffixes K, M, G)\n"
           "  --max-instructions=N    cap executed instructions\n"
           "  --color, --no-color     force or disable colored diagnostics\n",
@@ -71,6 +81,8 @@ static int parse_u64(const char *s, uint64_t *out, uint64_t *mul_out) {
     return 0;
 }
 
+static char *define_decl(const char *def);
+
 static int parse_size(const char *s, size_t *out) {
     uint64_t v, mul;
     if (parse_u64(s, &v, &mul) != 0) return -1;
@@ -88,6 +100,9 @@ static int parse_options(int argc, char **argv, Options *o) {
     o->max_instructions = 0;
     o->color = -1;
     o->nsearch = 0;
+    o->ndefines = 0;
+    o->no_io = 0;
+    o->gc_stress = 0;
 
     for (i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -102,6 +117,26 @@ static int parse_options(int argc, char **argv, Options *o) {
                 return -1;
             }
             o->search[o->nsearch++] = dir;
+        } else if (strncmp(a, "-D", 2) == 0) {
+            const char *def = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!def || !def[0]) {
+                fputs("easyc: -D needs NAME or NAME=VALUE\n", stderr);
+                return -1;
+            }
+            if (o->ndefines == MAX_DEFINES) {
+                fputs("easyc: too many -D definitions\n", stderr);
+                return -1;
+            }
+            {
+                char *decl = define_decl(def); /* reports a bad name or value now */
+                if (!decl) return -1;
+                free(decl);
+            }
+            o->defines[o->ndefines++] = def;
+        } else if (strcmp(a, "--no-io") == 0) {
+            o->no_io = 1;
+        } else if (strcmp(a, "--gc-stress") == 0) {
+            o->gc_stress = 1;
         } else if (strncmp(a, "--mem-limit=", 12) == 0) {
             if (parse_size(a + 12, &o->mem_limit) != 0) {
                 fprintf(stderr, "easyc: invalid --mem-limit value '%s'\n", a + 12);
@@ -191,6 +226,124 @@ static void print_diagnostics(ec_State *S, const char *file, const char *main_sr
 
 /* A state configured from the options, with the HOST_* constants declared.
  * NULL (after a message) on failure. */
+/* ---- -D NAME[=VALUE] ------------------------------------------------------------------- */
+
+static int is_ident(const char *s, size_t n) {
+    size_t i;
+    if (n == 0) return 0;
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+        int alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        if (!alpha && !(i > 0 && c >= '0' && c <= '9')) return 0;
+    }
+    return 1;
+}
+
+/* The declaration for one -D, malloc'ed; NULL after printing an error. */
+static char *define_decl(const char *def) {
+    const char *eq = strchr(def, '=');
+    size_t nlen = eq ? (size_t)(eq - def) : strlen(def);
+    const char *v = eq ? eq + 1 : NULL;
+    const char *digits;
+    size_t cap, o, i;
+    char *out;
+
+    if (!is_ident(def, nlen)) {
+        fprintf(stderr, "easyc: -D %s: '%.*s' is not a valid name\n", def, (int)nlen, def);
+        return NULL;
+    }
+    cap = 64 + nlen + (v ? 4 * strlen(v) : 0);
+    out = (char *)malloc(cap);
+    if (!out) {
+        fputs("easyc: out of memory\n", stderr);
+        return NULL;
+    }
+    if (!v || strcmp(v, "true") == 0 || strcmp(v, "false") == 0) {
+        snprintf(out, cap, "const bool %.*s = %s;", (int)nlen, def, v ? v : "true");
+        return out;
+    }
+
+    /* A number if it looks like one, else a string. */
+    digits = v + (*v == '-' || *v == '+');
+    if ((*digits >= '0' && *digits <= '9') || (*digits == '.' && digits[1] >= '0' && digits[1] <= '9')) {
+        char *end;
+        long long iv;
+        double dv;
+        errno = 0;
+        iv = strtoll(v, &end, digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X') ? 16 : 10);
+        if (*end == '\0') {
+            if (errno == ERANGE) {
+                fprintf(stderr, "easyc: -D %s: integer out of range\n", def);
+                free(out);
+                return NULL;
+            }
+            snprintf(out, cap, "const %s %.*s = %lld;",
+                     (iv < -2147483647LL - 1 || iv > 2147483647LL) ? "long" : "int", (int)nlen,
+                     def, iv);
+            return out;
+        }
+        errno = 0;
+        dv = strtod(v, &end);
+        if (*end == '\0') {
+            if (errno == ERANGE && (dv > 1.0 || dv < -1.0)) {
+                fprintf(stderr, "easyc: -D %s: number out of range\n", def);
+                free(out);
+                return NULL;
+            }
+            snprintf(out, cap, "const double %.*s = %.17g;", (int)nlen, def, dv);
+            /* %.17g may print "1" for 1.0: keep it a double literal. */
+            if (!strpbrk(out + 14 + nlen, ".eEn")) {
+                size_t k = strlen(out) - 1; /* the ';' */
+                memcpy(out + k, ".0;", 4);
+            }
+            return out;
+        }
+    }
+
+    o = (size_t)snprintf(out, cap, "const string %.*s = \"", (int)nlen, def);
+    for (i = 0; v[i]; i++) {
+        unsigned char c = (unsigned char)v[i];
+        if (c == '"' || c == '\\') {
+            out[o++] = '\\';
+            out[o++] = (char)c;
+        } else if (c == '\n') {
+            out[o++] = '\\';
+            out[o++] = 'n';
+        } else if (c == '\t') {
+            out[o++] = '\\';
+            out[o++] = 't';
+        } else if (c < 0x20 || c == 0x7F) {
+            o += (size_t)snprintf(out + o, cap - o, "\\x%02x", c);
+        } else {
+            out[o++] = (char)c;
+        }
+    }
+    memcpy(out + o, "\";", 3);
+    return out;
+}
+
+/* Declare every -D. Returns 0, or -1 after printing errors. */
+static int apply_defines(ec_State *S, const Options *opts) {
+    size_t i;
+    for (i = 0; i < opts->ndefines; i++) {
+        char *decl = define_decl(opts->defines[i]);
+        ec_Status st;
+        if (!decl) return -1;
+        st = ec_declare(S, decl);
+        free(decl);
+        if (st != EC_OK) {
+            size_t n = 0, k;
+            const ec_Diagnostic *d = ec_diagnostics(S, &n);
+            fprintf(stderr, "easyc: -D %s: ", opts->defines[i]);
+            for (k = 0; k < n && d[k].severity != EC_SEV_ERROR; k++) {}
+            fprintf(stderr, "%s\n", k < n ? d[k].message : ec_status_name(st));
+            ec_clear_diagnostics(S);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static ec_State *new_state(const Options *opts) {
     ec_Config cfg;
     ec_State *S;
@@ -203,6 +356,12 @@ static ec_State *new_state(const Options *opts) {
     cfg.free_file = free_source;
     cfg.search_paths = opts->search;
     cfg.nsearch_paths = opts->nsearch;
+    cfg.gc_stress = opts->gc_stress;
+    if (opts->no_io) {
+        cfg.out = NULL;       /* print output is discarded */
+        cfg.read_file = NULL; /* imports cannot be read */
+        cfg.free_file = NULL;
+    }
 
     S = ec_new(&cfg);
     if (!S) {
@@ -230,10 +389,16 @@ static ec_State *new_state(const Options *opts) {
         ec_free(S);
         return NULL;
     }
+    if (apply_defines(S, opts) != 0) {
+        ec_free(S);
+        return NULL;
+    }
     return S;
 }
 
-static int cmd_load(int argc, char **argv, int run) {
+enum { MODE_CHECK, MODE_RUN, MODE_DISASM };
+
+static int cmd_load(int argc, char **argv, int mode) {
     Options o;
     ec_State *S;
     ec_Module *m = NULL;
@@ -249,8 +414,12 @@ static int cmd_load(int argc, char **argv, int run) {
         usage(stderr);
         return EXIT_USAGE;
     }
-    if (!run && rest < argc) {
+    if (mode == MODE_CHECK && rest < argc) {
         fputs("easyc: check takes exactly one file\n", stderr);
+        return EXIT_USAGE;
+    }
+    if (mode == MODE_DISASM && rest + 1 < argc) {
+        fputs("easyc: disasm takes a file and at most one function name\n", stderr);
         return EXIT_USAGE;
     }
 
@@ -273,8 +442,13 @@ static int cmd_load(int argc, char **argv, int run) {
     if (st != EC_OK) {
         rc = (st == EC_ERR_LOAD) ? EXIT_DATAERR : EXIT_SOFTWARE;
         if (st != EC_ERR_LOAD) fprintf(stderr, "easyc: load failed: %s\n", ec_status_name(st));
-    } else if (!run) {
+    } else if (mode == MODE_CHECK) {
         rc = 0;
+    } else if (mode == MODE_DISASM) {
+        /* The listing goes to stdout even with --no-io. */
+        st = ec_disassemble(S, m, rest < argc ? argv[rest] : NULL, ec_host_write_stdout, NULL);
+        print_diagnostics(S, o.file, src, len, color);
+        rc = st == EC_OK ? 0 : EXIT_DATAERR;
     } else {
         int code = 0;
         /* argv[rest..argc) are the program's arguments. */
@@ -367,6 +541,7 @@ static void repl_help(void) {
           "  :reset           forget everything declared so far\n"
           "  :limits          show memory use and limits\n"
           "  :time INPUT      evaluate INPUT and show how long it took\n"
+          "  :disasm FUNC     show the bytecode of function FUNC\n"
           "\n"
           "Ctrl-C stops a running evaluation or discards unfinished input.\n",
           stdout);
@@ -449,6 +624,13 @@ static int repl_command(ec_State *S, ec_Session *sess, const Options *o, char *l
         printf("\ninstructions per evaluation: ");
         if (o->max_instructions) printf("%llu\n", (unsigned long long)o->max_instructions);
         else puts("unlimited");
+    } else if (strcmp(cmd, "disasm") == 0) {
+        if (!*arg) {
+            fputs("usage: :disasm FUNC\n", stderr);
+            return 1;
+        }
+        ec_session_disassemble(sess, arg, ec_host_write_stdout, NULL);
+        print_diagnostics(S, NULL, NULL, 0, color);
     } else if (strcmp(cmd, "time") == 0) {
         ec_EvalResult r;
         ec_Status st;
@@ -551,12 +733,9 @@ int main(int argc, char **argv) {
         printf("easyc %s\n", ec_version());
         return 0;
     }
-    if (strcmp(cmd, "run") == 0) return cmd_load(argc - 2, argv + 2, 1);
-    if (strcmp(cmd, "check") == 0) return cmd_load(argc - 2, argv + 2, 0);
+    if (strcmp(cmd, "run") == 0) return cmd_load(argc - 2, argv + 2, MODE_RUN);
+    if (strcmp(cmd, "check") == 0) return cmd_load(argc - 2, argv + 2, MODE_CHECK);
+    if (strcmp(cmd, "disasm") == 0) return cmd_load(argc - 2, argv + 2, MODE_DISASM);
     if (strcmp(cmd, "repl") == 0) return cmd_repl(argc - 2, argv + 2);
-    if (strcmp(cmd, "disasm") == 0) {
-        fprintf(stderr, "easyc: '%s' is not implemented yet\n", cmd);
-        return EXIT_SOFTWARE;
-    }
-    return cmd_load(argc - 1, argv + 1, 1); /* easyc <file.ec> [args...] */
+    return cmd_load(argc - 1, argv + 1, MODE_RUN); /* easyc <file.ec> [args...] */
 }

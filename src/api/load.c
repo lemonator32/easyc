@@ -255,8 +255,7 @@ static long resolve_import(Loader *L, size_t fi, const ec_ImportRef *r) {
     }
     if (!S->read_file) {
         import_error(L, &L->files.items[fi], r,
-                     "cannot import '%s': no read_file callback is configured (set "
-                     "ec_Config.read_file)%s",
+                     "cannot import '%s': file access is disabled (no ec_Config.read_file)%s",
                      r->path, "");
         return -1;
     }
