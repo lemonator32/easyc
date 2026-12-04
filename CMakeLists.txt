@@ -197,6 +197,33 @@ if(EMSCRIPTEN)
         list(APPEND EC_NPM_FILES ${EC_NPM_DIR}/${name})
     endforeach()
     add_custom_target(easyc_npm ALL DEPENDS ${EC_NPM_FILES} easyc_wasm)
+
+    # A static web page (build/<preset>/playground): an editor, output and a
+    # REPL, running EasyC in a Web Worker. Serve the directory over HTTP.
+    set(EC_PLAYGROUND_DIR ${PROJECT_BINARY_DIR}/playground)
+    file(GLOB EC_PLAYGROUND_SOURCES CONFIGURE_DEPENDS
+        RELATIVE ${PROJECT_SOURCE_DIR}/wasm/playground
+        ${PROJECT_SOURCE_DIR}/wasm/playground/*.html
+        ${PROJECT_SOURCE_DIR}/wasm/playground/*.css
+        ${PROJECT_SOURCE_DIR}/wasm/playground/*.mjs
+        ${PROJECT_SOURCE_DIR}/wasm/playground/examples/*.ec)
+    set(EC_PLAYGROUND_FILES)
+    foreach(f IN LISTS EC_PLAYGROUND_SOURCES)
+        add_custom_command(OUTPUT ${EC_PLAYGROUND_DIR}/${f}
+            COMMAND ${CMAKE_COMMAND} -E copy ${PROJECT_SOURCE_DIR}/wasm/playground/${f}
+                    ${EC_PLAYGROUND_DIR}/${f}
+            DEPENDS ${PROJECT_SOURCE_DIR}/wasm/playground/${f}
+            VERBATIM)
+        list(APPEND EC_PLAYGROUND_FILES ${EC_PLAYGROUND_DIR}/${f})
+    endforeach()
+    add_custom_command(OUTPUT ${EC_PLAYGROUND_DIR}/easyc.mjs ${EC_PLAYGROUND_DIR}/easyc-core.mjs
+                              ${EC_PLAYGROUND_DIR}/easyc-core.wasm
+        COMMAND ${CMAKE_COMMAND} -E copy ${EC_NPM_DIR}/easyc.mjs ${EC_NPM_DIR}/easyc-core.mjs
+                ${EC_NPM_DIR}/easyc-core.wasm ${EC_PLAYGROUND_DIR}
+        DEPENDS easyc_wasm ${EC_NPM_DIR}/easyc.mjs $<TARGET_FILE:easyc_wasm>
+        VERBATIM)
+    add_custom_target(easyc_playground ALL DEPENDS ${EC_PLAYGROUND_FILES}
+        ${EC_PLAYGROUND_DIR}/easyc.mjs ${EC_PLAYGROUND_DIR}/easyc-core.wasm)
 endif()
 
 # ---- install -----------------------------------------------------------------------
@@ -512,6 +539,10 @@ if(EC_BUILD_TESTS)
             COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR}
                     ${PROJECT_SOURCE_DIR}/wasm/test/easyc.test.mjs ${EC_NPM_DIR})
         set_tests_properties(wasm/js PROPERTIES TIMEOUT 120)
+        add_test(NAME wasm/playground
+            COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR}
+                    ${PROJECT_SOURCE_DIR}/wasm/test/playground.test.mjs ${EC_NPM_DIR})
+        set_tests_properties(wasm/playground PROPERTIES TIMEOUT 120)
     endif()
 
     if(EC_BUILD_EXAMPLES)
