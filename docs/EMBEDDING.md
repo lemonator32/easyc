@@ -3,8 +3,10 @@
 EasyC is built to be embedded in C and C++ applications. The interpreter is a
 library with one public header, `include/easyc.h`; the `easyc` command-line
 tool is itself just a client of that header. This guide covers what the API
-supports today (milestone 4). A complete example application lives in
-[`examples/robot`](../examples/robot).
+supports today. Complete example applications are in
+[`examples/`](../examples/README.md): a scripted robot, a scheduler that runs
+untrusted scripts side by side, and a warehouse with hot-reloaded rules and
+an in-app console.
 
 ## Linking
 

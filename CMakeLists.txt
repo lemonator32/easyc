@@ -359,6 +359,14 @@ if(EC_BUILD_EXAMPLES)
     add_executable(robot_host examples/robot/robot_host.c)
     target_link_libraries(robot_host PRIVATE easyc_static)
     ec_configure_executable(robot_host)
+
+    add_executable(scheduler_host examples/scheduler/scheduler_host.c)
+    target_link_libraries(scheduler_host PRIVATE easyc_static)
+    ec_configure_executable(scheduler_host)
+
+    add_executable(warehouse_host examples/warehouse/warehouse_host.c)
+    target_link_libraries(warehouse_host PRIVATE easyc_static)
+    ec_configure_executable(warehouse_host)
 endif()
 
 if(EC_BUILD_TESTS)
@@ -607,5 +615,21 @@ if(EC_BUILD_TESTS)
             COMMAND robot_host ${PROJECT_SOURCE_DIR}/examples/robot/robot.ec)
         set_tests_properties(examples/robot PROPERTIES PASS_REGULAR_EXPRESSION
             "script robot: Rover-3\n.*tick 2: moved \\+3 to 6 \\(energy 1\\)\n  \\[robot\\] battery low: 1 of 7 left\n.*tick 3: cannot move: needs 2 energy, has 1\n.*robot at x=6 with energy 1\nscore: 253\nscore failed: seconds must be positive \\(code 2\\) at line 50\n$")
+        set(EC_AGENTS ${PROJECT_SOURCE_DIR}/examples/scheduler/agents)
+        add_test(NAME examples/scheduler
+            COMMAND scheduler_host ${EC_AGENTS}/producer.ec ${EC_AGENTS}/consumer.ec
+                    ${EC_AGENTS}/spinner.ec ${EC_AGENTS}/hog.ec ${EC_AGENTS}/buggy.ec)
+        set_tests_properties(examples/scheduler PROPERTIES PASS_REGULAR_EXPRESSION
+            "producer \\| sent 1\n.*consumer \\| got 1\n.*hog      \\* stopped: memory limit \\(1024 KiB\\) exceeded\nbuggy    \\* failed: index 3 is out of range for a slice of length 3 \\(line 4\\)\n    at average \\([^)]*buggy\\.ec:4:48\\)\n    at main .*consumer \\| got 25\n.*producer \\* finished with exit code 0.*consumer \\| received 5 numbers, total 55\nconsumer \\* finished with exit code 55.*spinner  \\* stopped: used its CPU allowance \\(300 x 1000 instructions\\)\nall agents done after 300 rounds\n")
+        string(REPLACE ";" "|" EC_EMULATOR_ARG2 "${CMAKE_CROSSCOMPILING_EMULATOR}")
+        set(EC_WAREHOUSE ${PROJECT_SOURCE_DIR}/examples/warehouse)
+        add_test(NAME examples/warehouse
+            COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:warehouse_host>
+                    "-DARGS=${EC_WAREHOUSE}/rules_v1.ec|${EC_WAREHOUSE}/rules_v2.ec"
+                    "-DEMULATOR=${EC_EMULATOR_ARG2}"
+                    -DINPUT=${EC_WAREHOUSE}/console.txt
+                    -P ${PROJECT_SOURCE_DIR}/tests/cli/run_with_input.cmake)
+        set_tests_properties(examples/warehouse PROPERTIES PASS_REGULAR_EXPRESSION
+            "quote 3 bolt: 0\\.75\nquote 20 nut: 2\\.00\nquote 9 bolt refused: only 4 bolt in stock \\(code 2\\)\n\\+-- stock \\(rules v1\\)\n\\| bolt        4\n.*== reloaded rules.*quote 20 nut: 1\\.70\nquote 1 sprocket refused: item_stock of a NULL item \\(code 1\\)\n.*\\| bolt        4  LOW\n.*warning: report 'never closed' was never closed\n.*> item_stock\\(bolt\\)\n34 : int\n> quote\\(bolt, 12\\)\n255 : int\n> find_item\\(\"sprocket\"\\) == NULL\ntrue : bool\n> quote\\(bolt, 0\\)\n[^\n]*rules_v2\\.ec:8:19: error: quantity must be positive\n.*> total\n60 : int\n.*cannot convert integer constant to 'Item \\*'.*reports never closed: 1\nexit: 0")
     endif()
 endif()
