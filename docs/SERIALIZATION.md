@@ -1,6 +1,6 @@
 # Design: serialization of plain data
 
-*Status: proposed, December 2026.*
+*Status: implemented, December 2026.*
 
 This note answers open question 8 of the implementation plan: "There is no
 `void *` or `byte *` aliasing. Decide whether a checked conversion of a
@@ -50,8 +50,8 @@ by mistake. Binary data gets a type of its own.
 
 `Bytes` is a built-in type: an immutable, length-carrying sequence of bytes.
 
-- `b.len` is its length, `b[i]` is a `byte`, `b[i:j]` is a `Bytes` that
-  shares `b`'s buffer, and `for (byte x : b)` iterates over it.
+- `b.len` is its length, `b[i]` is a `byte`, `b[i:j]` is a `Bytes` (a copy
+  of that part, as string slices are), and `for (byte x : b)` iterates over it.
 - `==` and `!=` compare contents. The zero value is empty.
 - There is no `+` and no `print` or `format` conversion. Bytes are built with
   `BytesBuilder` (below) and shown with `bytes_to_hex`.
@@ -155,8 +155,7 @@ bool load(Bytes data, Record out[..]) {
 }
 ```
 
-`data[i:i + n]` shares `data`'s buffer, so decoding copies nothing but the
-records.
+Each `data[i:i + n]` copies one record's bytes, as a string slice does.
 
 ### At the C API
 
@@ -171,9 +170,10 @@ const void *ec_to_bytes(const ec_State *S, int index, size_t *len);
 
 Native prototypes and exported functions may use `Bytes` parameters and
 results, for example `ec_register_native(S, "void save_slot(int n, Bytes data)", ...)`.
-`ec_to_bytes` returns `NULL` for a value that is not `Bytes`, and
-`ec_to_string` returns `NULL` for a `Bytes` value. The pointer is valid while
-the value stays on the stack, as for strings.
+As with the other `ec_to_` functions, a value of another type reads as
+empty: `ec_to_bytes` of a string, and `ec_to_string` of a `Bytes` value,
+give a length of 0. The pointer is valid while the value stays on the stack,
+as for strings.
 
 In the JavaScript API, `Bytes` maps to `Uint8Array` in both directions, and
 `string` stays a JavaScript string. A distinct type is what makes that
@@ -227,7 +227,27 @@ binary data from text.
    `to_bytes` output into the matching C struct, and `Bytes` across the API.
 7. Documentation: as listed above, the plan, and this note.
 
-## Decisions for review
+## Implementation notes
+
+- `TY_BYTES` is a type of its own in the checker; the compiler gives it the
+  string's value kind and layout, so length, indexing, slicing, equality and
+  the collector need nothing new. Index and slice errors name `Bytes`
+  (a flag on `SIDX` and `SUBSTR`).
+- `to_bytes` and `from_bytes` compile to `TOBYTES` and `FROMBYTES`, which
+  take a byte image of the type from a per-module table (`ec_CImage` in
+  `src/vm/module.h`), built by `cimage_flatten` in `src/compile/compile.c`.
+  The C layout comes from `ec_ty_c_layout`, which `sizeof` now shares. The
+  host-struct flattening in `src/api/embed.c` was left as it is: it also
+  reports registration errors, and merging the two was not needed.
+- `BytesBuilder` reuses `StringBuilder`'s buffer code, and `string_to_bytes`
+  and `bytes_to_string` return the same object without copying.
+- `EC_TYPE_BYTES` is appended to `ec_ValueType`, so existing values keep
+  their numbers. The signature letter for `Bytes` is `B`.
+
+## Decisions
+
+Approved as proposed:
+
 
 1. Binary data gets its own immutable type, `Bytes`, sharing the string
    representation; no packed `byte[]` and no byte view.

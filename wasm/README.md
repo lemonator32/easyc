@@ -39,7 +39,7 @@ ec.close();
 - `module.call(name, ...args)` calls a function the script declares with `export`.
 - `module.runMain(args)` runs `int main()` or `int main(string args[])` and returns its exit code.
 
-Values cross as booleans, numbers and strings. Integers are returned as numbers, or as `bigint` outside `Number`'s safe range, and a `bigint` may be passed for any integer parameter. Arguments are checked against the parameter types.
+Values cross as booleans, numbers, strings and, for `Bytes`, `Uint8Array`s. Integers are returned as numbers, or as `bigint` outside `Number`'s safe range, and a `bigint` may be passed for any integer parameter. Arguments are checked against the parameter types.
 
 Errors are thrown as `EasyCError`, with these fields:
 - `status`: `'load'`, `'runtime'`, `'memory'`, `'limit'` or `'arg'`

@@ -71,6 +71,7 @@ The syntax and semantics below are proposals that make these questions concrete.
 | `float` `double` | IEEE-754 32-bit and 64-bit |
 | `char` | A Unicode code point (32-bit) |
 | `string` | Immutable UTF-8 text (3.7) |
+| `Bytes` | Immutable binary data (3.7.1) |
 | `void` | No value; only valid as a return type |
 
 ### 3.2 Declarators
@@ -156,6 +157,13 @@ int t = sum(a);        // 10
 - `s.len` is the length in bytes. `s[i]` yields a `byte`. `s[a:b]` yields a `string`. `for (char c : s)` iterates over code points.
 - The zero value is `""`. Mutable text is built with the built-in `StringBuilder` type.
 - `print` accepts a printf-style format and arguments that are type-checked at load time when the format is a literal: `print("Hello, %s!", name);`. String interpolation (`"Hello, {name}!"`) is deferred until the core language works.
+
+#### 3.7.1 Bytes
+
+- `Bytes` is an immutable, length-carrying byte sequence that is not text. `b.len`, `b[i]` (a `byte`), `b[a:b]` (a `Bytes`), `for (byte x : b)`, `==` and `!=` work as for strings; `+`, ordering, `switch` and formatting do not. The zero value is empty. `Bytes` and `string` do not convert implicitly; `string_to_bytes`, `bytes_to_string` (which checks for valid UTF-8) and `bytes_to_hex` convert explicitly. Bytes are built with the built-in `BytesBuilder` type.
+- `to_bytes(v)` returns the bytes of a plain-data value (3.8): its C layout with every number in little-endian order and every padding byte 0. A `bool` is one byte, a `char` a 4-byte code point, and an enum a 4-byte signed value. The encoding is the same on every platform.
+- `from_bytes(data, &v)` decodes such bytes into a plain-data variable. Data whose length is not `sizeof` of its type throws an `error`. A `bool` byte other than 0 or 1, an enum value that is no member, or an invalid code point makes it return `false` and store nothing; otherwise it stores the value and returns `true`.
+- There is no view of a value's memory as bytes: values are not stored in their C layout, and a view could create values the type system rules out.
 
 ### 3.8 Structs and enums
 
@@ -301,7 +309,7 @@ Operators and precedence follow C, with these differences:
 
 ### 6.2 Built-in functions
 
-These are ordinary functions known to the type checker, not macros: `print`, `to_string`, `parse_int`, `parse_double`, `assert(cond, msg)`, `array_push`, `array_pop`, `array_insert`, `array_remove`, `array_clear`, `arena_create`, `arena_reset`, `arena_destroy`, `copy(dst, src)` (copies `src.len` elements into a slice at least as long, with `memmove` semantics), and `sizeof(T)` for plain-data types. The standard library will add math, string, and I/O functions (I/O only when the host allows it).
+These are ordinary functions known to the type checker, not macros: `print`, `to_string`, `parse_int`, `parse_double`, `assert(cond, msg)`, `array_push`, `array_pop`, `array_insert`, `array_remove`, `array_clear`, `arena_create`, `arena_reset`, `arena_destroy`, `to_bytes`, `from_bytes`, `copy(dst, src)` (copies `src.len` elements into a slice at least as long, with `memmove` semantics), and `sizeof(T)` for plain-data types. The standard library will add math, string, and I/O functions (I/O only when the host allows it).
 
 ## 7. Statements
 
@@ -417,7 +425,7 @@ A host extends the language for its scripts with three kinds of declarations, ma
 
 Each declaration is checked when it is made. Scripts cannot redefine host declarations, and host declarations cannot change while a run is in progress or suspended.
 
-Values cross between C and EasyC on a **value stack**. The types that can cross are `bool`, integers, `char`, floating-point numbers, `string`, host structs (by value or pointer), handles, and function pointers whose own parameter and result types can cross. A host calls only the functions a script marks with `export`: by name with `ec_call`, or through a function handle that it looks up once with `ec_find_function` and calls with `ec_call_function`. A script passes a callback to the host as a function-pointer value, which the host calls with `ec_call_value`. Arguments are checked against the function's parameter types before it runs, and natives may call back into scripts.
+Values cross between C and EasyC on a **value stack**. The types that can cross are `bool`, integers, `char`, floating-point numbers, `string`, `Bytes` (as its own value type, never as text), host structs (by value or pointer), handles, and function pointers whose own parameter and result types can cross. A host calls only the functions a script marks with `export`: by name with `ec_call`, or through a function handle that it looks up once with `ec_find_function` and calls with `ec_call_function`. A script passes a callback to the host as a function-pointer value, which the host calls with `ec_call_value`. Arguments are checked against the function's parameter types before it runs, and natives may call back into scripts.
 
 ### 10.3 Garbage collection and native references
 

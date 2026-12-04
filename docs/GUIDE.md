@@ -288,6 +288,59 @@ To build text out of many pieces, use `format`, which returns what `print`
 would write, or a `StringBuilder`. The [library reference](STDLIB.md#strings)
 lists the string functions.
 
+### Binary data
+
+`Bytes` holds binary data: an immutable sequence of bytes that, unlike a
+`string`, is not text. `to_bytes(value)` turns any plain-data value (numbers,
+`bool`, `char`, enums, and structs and arrays of those) into its bytes, and
+`from_bytes(data, &value)` turns them back. A `BytesBuilder` joins pieces:
+
+```c
+struct Record {
+    int id;
+    double score;
+    bool active;
+};
+
+Bytes save(const Record records[]) {
+    BytesBuilder bb;
+    for (Record r : records) bb_append(&bb, to_bytes(r));
+    return bb_to_bytes(&bb);
+}
+
+bool load(Bytes data, Record out[..]) {
+    int n = sizeof(Record);
+    if (data.len % n != 0) return false;
+    for (int i = 0; i < data.len; i += n) {
+        Record r;
+        if (!from_bytes(data[i:i + n], &r)) return false;
+        array_push(out, r);
+    }
+    return true;
+}
+
+int main() {
+    Record records[2] = { {1, 9.5, true}, {2, 7.0, false} };
+    Bytes data = save(records);
+    print("%d bytes: %s", data.len, bytes_to_hex(data[0:16]));
+    Record loaded[..];
+    if (load(data, loaded)) print("loaded %d, second score %.1f", loaded.len, loaded[1].score);
+    return 0;
+}
+```
+
+```text
+48 bytes: 01000000000000000000000000002340
+loaded 2, second score 7.0
+```
+
+The bytes are the value's C layout in little-endian order, the same on every
+platform, so a host application can copy them straight into its own C struct.
+`from_bytes` returns `false` for bytes that are not a valid value, such as a
+`bool` byte other than 0 or 1, and then leaves the value unchanged. Data of
+the wrong length is an error. `string_to_bytes`, `bytes_to_string` and
+`bytes_to_hex` convert between bytes and text.
+
 ## Errors
 
 A failure at run time (an index out of range, a `NULL` pointer, an overflow,

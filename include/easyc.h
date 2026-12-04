@@ -347,7 +347,7 @@ typedef ec_Status (*ec_NativeFn)(ec_State *S, void *ud);
 
 /* Make `fn` callable from scripts loaded afterwards. The prototype is an
  * EasyC function declaration without a body, e.g. "int clamp_hp(int hp)".
- * Parameters and the result may be bool, char, string, numbers, host
+ * Parameters and the result may be bool, char, string, Bytes, numbers, host
  * structs (by value or pointer), host handles (`File *`) and function
  * pointers whose own types are among these; the result may also be void.
  * Types the host declared earlier (ec_register_type, ec_declare) can be

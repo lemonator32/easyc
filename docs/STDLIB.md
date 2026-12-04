@@ -19,6 +19,7 @@ own; see [`EMBEDDING.md`](EMBEDDING.md).
 - [Strings](#strings): `string_find`, `string_contains`, `string_starts_with`, `string_ends_with`, `string_compare`, `string_trim`, `string_to_upper`, `string_to_lower`, `string_replace`, `string_repeat`, `string_split`, `string_join`
 - [Parsing](#parsing): `parse_int`, `parse_double`
 - [StringBuilder](#stringbuilder): `sb_append`, `sb_append_char`, `sb_appendf`, `sb_len`, `sb_to_string`, `sb_clear`
+- [Bytes](#bytes): `to_bytes`, `from_bytes`, `bb_append`, `bb_append_byte`, `bb_len`, `bb_to_bytes`, `bb_clear`, `string_to_bytes`, `bytes_to_string`, `bytes_to_hex`
 - [Arenas](#arenas): `arena_create`, `arena_reset`, `arena_destroy`
 - [Predefined constants](#predefined-constants): `M_PI`, `M_E`, and the `easyc` tool's `HOST_` constants
 
@@ -268,6 +269,57 @@ string csv(const int values[]) {
 Pass a `StringBuilder` by pointer. Once text has been appended, a copy of the
 `StringBuilder` value shares its text with the original; use `sb_to_string`
 to keep a snapshot.
+
+## Bytes
+
+`Bytes` is a built-in type for binary data: an immutable sequence of bytes.
+`b.len` is its length, `b[i]` a `byte`, `b[i:j]` a copy of part of it, and
+`for (byte x : b)` iterates over it. `==` and `!=` compare contents, and the
+zero value is empty. A `Bytes` value is not text: it cannot be printed or
+joined with `+`; use `bytes_to_hex` and `BytesBuilder`.
+
+### `Bytes to_bytes(value)` *(built-in)*
+
+The bytes of a plain-data value (numbers, `bool`, `char`, enums, and structs
+and fixed arrays of those): exactly `sizeof` of its type. They are its C
+layout (declaration order, natural alignment) with every number in
+little-endian byte order and every padding byte 0. A `bool` is one byte, a
+`char` its code point in 4 bytes, an enum its value in 4 bytes, and `float`
+and `double` their IEEE-754 bits.
+
+```c
+to_bytes(1)              // <01 00 00 00>
+to_bytes((uint16)258)    // <02 01>
+```
+
+### `bool from_bytes(Bytes data, T *out)` *(built-in)*
+
+Decodes bytes written by `to_bytes` into `*out` and returns `true`. If a value
+is invalid (a `bool` byte other than 0 or 1, an enum value that is no
+member, or a `char` that is not a valid code point), it returns `false` and
+leaves `*out` unchanged. Padding bytes are ignored. It is an error if
+`data.len` is not `sizeof` of `*out`'s type.
+
+### BytesBuilder
+
+`BytesBuilder` collects bytes the way `StringBuilder` collects text: a
+declared one is empty, and the functions take a pointer to it.
+
+| Function | Effect |
+| --- | --- |
+| `void bb_append(BytesBuilder *bb, Bytes data)` | appends `data` |
+| `void bb_append_byte(BytesBuilder *bb, byte b)` | appends one byte |
+| `int bb_len(const BytesBuilder *bb)` | the number of bytes so far |
+| `Bytes bb_to_bytes(const BytesBuilder *bb)` | the bytes so far |
+| `void bb_clear(BytesBuilder *bb)` | removes all the bytes, so the builder can be reused |
+
+### Text and bytes
+
+| Function | Effect |
+| --- | --- |
+| `Bytes string_to_bytes(string s)` | the bytes of `s` (its UTF-8 encoding) |
+| `bool bytes_to_string(Bytes b, string *out)` | stores the text in `*out` and returns `true`, or returns `false` if `b` is not valid UTF-8 |
+| `string bytes_to_hex(Bytes b)` | lowercase hexadecimal, two digits per byte |
 
 ## Arenas
 

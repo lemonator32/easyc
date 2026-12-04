@@ -285,8 +285,8 @@ ec_register_native(S, "void robot_move(int dx)", robot_move, &robot);
 
 - The prototype is parsed and checked by EasyC's own front end, and may use
   every type the host declared earlier.
-- Parameters and the result may be `bool`, `char`, `string`, any numeric
-  type, a host struct (by value or through a pointer), a host handle
+- Parameters and the result may be `bool`, `char`, `string`, `Bytes`, any
+  numeric type, a host struct (by value or through a pointer), a host handle
   (`File *`), or a function pointer type (declared with `typedef`) whose own
   parameters and result are among these. The result may also be `void`.
 - Arguments are at stack indices `0..n-1`. A native that returns a value
@@ -509,6 +509,7 @@ them safe:
 | integers, `char` | `EC_TYPE_INT` | `ec_push_int` | `ec_to_int` |
 | `float`, `double` | `EC_TYPE_DOUBLE` | `ec_push_double` (or an int) | `ec_to_double` |
 | `string` | `EC_TYPE_STRING` | `ec_push_string`, `ec_push_cstring` | `ec_to_string` |
+| `Bytes` | `EC_TYPE_BYTES` | `ec_push_bytes` | `ec_to_bytes` |
 | host struct | `EC_TYPE_STRUCT` | `ec_push_struct` | `ec_to_struct` |
 | pointer to host struct | `EC_TYPE_POINTER` | (from scripts) | `ec_to_struct`, `ec_store_struct` |
 | handle (`File *`) | `EC_TYPE_HANDLE` | `ec_push_handle` | `ec_to_handle`, `ec_close_handle` |
@@ -521,6 +522,23 @@ them safe:
 - `ec_to_string` returns NUL-terminated UTF-8 and its length (the text may
   contain NUL bytes). The pointer stays valid while the value is on the
   stack; copy the text if you need it longer.
+- `ec_to_bytes` returns the bytes of a `Bytes` value and their number, valid
+  while the value is on the stack. `Bytes` and strings are different types:
+  a string passed for a `Bytes` parameter is refused, and `ec_to_string` of
+  a `Bytes` value reads as empty. A script's `to_bytes(v)` is `v`'s C layout
+  in little-endian order, so on a little-endian host it can be copied into
+  the matching C struct with `memcpy`:
+
+  ```c
+  static ec_Status save_slot(ec_State *S, void *ud) {   /* void save_slot(int n, Bytes data) */
+      size_t n;
+      const void *p = ec_to_bytes(S, 1, &n);
+      SaveData d;
+      if (n != sizeof d) return ec_throw(S, 1, "bad save data");
+      memcpy(&d, p, sizeof d);
+      ...
+  }
+  ```
 - A `char` travels as its Unicode code point. A `ulong` above `INT64_MAX`
   travels as its bit pattern.
 
