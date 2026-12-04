@@ -45,8 +45,8 @@ Its semantics differ substantially from C: memory is garbage-collected, pointers
 
 - Are the proposed spellings that depart from C (`T name[..]` for dynamic arrays, `new`, `import`, `export`, the `a[i:j]` slice expression) the right ones, or should they be closer to C?
 - Should the first release include `any` and sum types for host-value exchange, or are typed native handles enough (section 11)?
-- How should arenas interact with the collector (4.4), and what should the host-facing rooting API look like (10.3)?
-- Which audience and host application demonstrate a compelling reason to choose EasyC over Lua, Wren, Janet, or another embedding option? This is unvalidated until the embedding example in section 10.5 exists.
+- How should arenas interact with the collector (4.4)?
+- Which audience and host application demonstrate a compelling reason to choose EasyC over Lua, Wren, Janet, or another embedding option? Example hosts and benchmarks exist (10.5), but this is still unvalidated.
 
 The syntax and semantics below are proposals that make these questions concrete. Examples illustrate a direction; they do not by themselves settle the final language.
 
@@ -366,58 +366,74 @@ There are no namespaces. Each file is a module, and a file's top level is one fl
 - **Each file loads once**, keyed by its canonical identifier. Every import of it shares the same exports and global state. Its global initializers run at first load, after the initializers of the files it imports.
 - **Circular imports** are allowed. Declarations are collected before any initializer runs. In a cycle, the file reached first through the imports is initialized last. If an initializer reads or writes a global of a file in the cycle that has not been initialized yet, directly or through a function of that file, it throws an `error`. Calling such a function is allowed as long as it does not use its file's globals.
 - The entry function is `int main()` or `int main(string args[])`, invoked only for the entry file. Imported files' `main` functions are never run, and the host may call any exported function.
-- Host-provided constants (`ec_define_const`, 10.2) appear as global `const` values in every file.
+- Host-provided constants (`ec_declare`, 10.2) appear as global `const` values in every file.
 
-## 10. Embedding (proposed)
+## 10. Embedding
 
-The runtime is usable independently of the CLI, and the CLI uses the same runtime through the same stable C API. The API is designed with the language, not after it.
+The runtime is a library with one public header, `include/easyc.h`, and the `easyc` CLI is a client of that same header. This section states what the embedding API guarantees. The comments in `include/easyc.h` specify each function exactly, and [`docs/EMBEDDING.md`](EMBEDDING.md) explains how to use them.
 
-### 10.1 Workflow
+### 10.1 States and workflow
+
+All work happens in an `ec_State`. States are independent: they share no globals, heap, host declarations, or registered functions. A state is not thread-safe, so each one is used by one thread at a time. An `ec_Config` sets the allocator, the memory and instruction limits, where `print` output and error traces go, and how source files are read. The core library never touches the file system itself: `ec_load_file` and `import` read files only through the host's `read_file` callback.
 
 ```c
 #include <easyc.h>
+#include <stdio.h>
+#include <string.h>
+
+static ec_Status log_message(ec_State *S, void *ud) {
+    (void)ud;
+    fprintf(stderr, "script: %s\n", ec_to_string(S, 0, NULL));
+    return EC_OK;
+}
 
 int main(void) {
+    static const char src[] = "int main() { log_message(\"hello\"); return 0; }";
     ec_State *S = ec_new(NULL);
-    ec_register_native(S, "void print_message(string msg)", native_print_message, NULL);
-
     ec_Module *m;
-    if (ec_load_file(S, "script.ec", &m) != EC_OK || ec_run_main(S, m, NULL) != EC_OK) {
-        const ec_Diagnostic *d = ec_diagnostics(S, NULL);
-        fprintf(stderr, "%s\n", d->message);
+    int exit_code = 0;
+    ec_register_native(S, "void log_message(string msg)", log_message, NULL);
+    if (ec_load(S, "script.ec", src, strlen(src), &m) != EC_OK ||
+        ec_run_main(S, m, &exit_code) != EC_OK) {
+        size_t n = 0;
+        const ec_Diagnostic *d = ec_diagnostics(S, &n);
+        if (n > 0) fprintf(stderr, "%s\n", d[0].message);
+        exit_code = 1;
     }
     ec_free(S);
-    return 0;
+    return exit_code;
 }
 ```
 
-The exact API will change; the workflow should stay this simple.
+Every API function returns an `ec_Status` (or a value that signals failure, such as `NULL`). The library never terminates the process, never uses `setjmp`/`longjmp`, and does not stop on a misused call: it reports one as `EC_ERR_ARG` with a diagnostic.
 
 ### 10.2 Host capabilities
 
-| Capability | Priority |
-| --- | --- |
-| Create and destroy independent VM instances | Essential |
-| Load and run source strings and files | Essential |
-| Register native functions, using a C-style prototype checked against the script's types | Essential |
-| Call exported script functions from C, and exchange values | Essential |
-| Runtime error and diagnostic reporting | Essential |
-| Register plain-data structs (shared by layout) and opaque handle or resource types | Important |
-| Host-provided constants | Useful |
-| Custom allocators | Important |
-| Memory and instruction limits | Important |
+A host extends the language for its scripts with three kinds of declarations, made before it loads the scripts that use them:
+
+- **`ec_declare`** adds constants, enums, and `typedef`s, written in EasyC syntax. They appear as global declarations in every file.
+- **`ec_register_type`** adds a plain-data struct, which is shared with C by layout and copied in and out, or an opaque **handle** or **resource** type (`File *`). Scripts cannot create, dereference, or alter a handle; they can only pass back handles the host gave them. A resource is closed explicitly. Using one after it is closed throws an `error`, and an optional finalizer runs if an open resource is collected or the state is freed.
+- **`ec_register_native`** adds a native function, given as an EasyC prototype such as `"int clamp_hp(int hp)"`. Scripts call it like any function, and the type checker checks those calls against the prototype.
+
+Each declaration is checked when it is made. Scripts cannot redefine host declarations, and host declarations cannot change while a run is in progress or suspended.
+
+Values cross between C and EasyC on a **value stack**. The types that can cross are `bool`, integers, `char`, floating-point numbers, `string`, host structs (by value or pointer), handles, and function pointers whose own parameter and result types can cross. A host calls only the functions a script marks with `export`: by name with `ec_call`, or through a function handle that it looks up once with `ec_find_function` and calls with `ec_call_function`. A script passes a callback to the host as a function-pointer value, which the host calls with `ec_call_value`. Arguments are checked against the function's parameter types before it runs, and natives may call back into scripts.
 
 ### 10.3 Garbage collection and native references
 
-The collector is **non-moving mark-and-sweep** initially, so addresses of managed objects do not change while native code holds them. Even so, the collector must know about script values held by native code. A documented rooting mechanism is required: values on the API's value stack are roots, and values a host keeps longer must be held in an explicit reference handle that the host releases. Native code must not retain a managed pointer outside these mechanisms.
+The collector is **non-moving mark-and-sweep**. Values on the value stack are roots. To keep a script value longer, a host takes a reference (`ec_ref_new`) and releases it when done (`ec_ref_release`). `ec_free` releases any references that remain. Native code must not keep any other pointer to a script value, such as a string's text, after the value leaves the stack. Function handles need no reference, because script functions live as long as their state. Hosts can set `gc_stress` in the configuration to collect at every allocation, which exposes native code that breaks this rule.
 
-### 10.4 Limits and sandboxing
+### 10.4 Errors, limits, and isolation
 
-Hosts can set memory and instruction limits and an interrupt flag. Bounds checking, checked arithmetic, and a restricted API are not a complete security sandbox. If untrusted scripts become a target, host capabilities, execution limits, and isolation need deliberate, separate design.
+When a run ends with an uncaught `error`, `ec_last_error` describes it exactly as a script would see it in `catch`: its message, its code (`-1` for errors raised by the runtime), and its trace, plus where it was raised. The same error is written to the configured error sink. Load errors are reported as diagnostics with file, line, and column.
 
-### 10.5 Validation target
+Hosts can set a memory limit, which covers everything the state allocates, and an instruction limit for each run. `ec_interrupt` stops a run from another thread or a signal handler. Exceeding a limit is **not catchable** by scripts (section 8). In yield mode, a run that uses up its instruction budget is suspended rather than stopped, and `ec_resume` continues it with a fresh budget.
 
-The first validation target is a small C or C++ host application that registers a native function, runs a script, calls a script function, and reports an error. A graphical or game demonstration with its logic scripted in EasyC would communicate the purpose best. Until one exists, the embedding workflow and its advantages over Lua, Wren, and Janet remain unvalidated.
+A script has no ambient authority: the language and its standard library have no file, network, process, clock, or environment access, so a script affects the world only through the natives its host registers. Checked operations, unforgeable handles, limits, and independent states contain a script, but they are not a complete security sandbox. Native functions run with the host's privileges and are the trust boundary. Memory and time spent inside natives are not counted against the limits. Hostile code needs operating-system isolation as well.
+
+### 10.5 Validation
+
+Three example host applications exercise the API (`examples/`): a scripted robot, a scheduler that runs untrusted scripts side by side, and a warehouse with hot-reloaded rules and an in-app console. `bench/README.md` compares interpreter performance, the host code for the same task, and the cost of calls between C and scripts with Lua, Wren, and Janet. Whether EasyC gives a C developer a compelling reason to choose it over those languages is still unvalidated. A graphical or game demonstration with its logic scripted in EasyC would test that best.
 
 ## 11. Deferred features
 

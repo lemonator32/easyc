@@ -175,7 +175,7 @@ easyc disasm <file.ec> [func]         # dev aid
 
 ## 9. Milestones
 
-*Status (December 2026):* milestones 0–5 are complete. Arenas (milestone 2) are still deferred. Of the questions in §10, 2, 3, 5, 7, 10 and 11 are settled, 1 is partly done, and 4, 6, 8 and 9 remain open.
+*Status (December 2026):* milestones 0–5 are complete. Arenas (milestone 2) are still deferred. Of the questions in §10, 1, 2, 3, 5, 7, 10 and 11 are settled, and 4, 6, 8 and 9 remain open.
 
 0. **Scaffolding:** CMake presets, CI matrix, public `easyc.h` skeleton, allocator with limits, diagnostics, and test runner.
 1. **Usable language** (highest priority): traditional C-style syntax, functions and variables, primitive types, structs and enums, expressions and control flow, static type checking, strings and arrays, and helpful compiler errors. Keep the first release small enough for education and tinkering, and run it from the CLI.
@@ -188,7 +188,7 @@ easyc disasm <file.ec> [func]         # dev aid
 
 Decisions taken in spec v0.3 (traditional syntax, mixed memory management, no pointer arithmetic, deferred macros and advanced types, `main` arguments, uncatchable limit errors) are no longer open. What remains:
 
-1. **Embedding API spec section.** Spec §10 describes the workflow and capabilities. The concrete API in §4.3 above is a proposal that still needs to become a precise spec section and be tested against the example host. *Partly done:* `docs/EMBEDDING.md` and the comments in `include/easyc.h` describe the API precisely, and the example applications exercise it. Spec §10 is still titled "Embedding (proposed)" and only sketches the API; it should become a short normative section that refers to `EMBEDDING.md`.
+1. **Embedding API spec section.** Spec §10 describes the workflow and capabilities. The concrete API in §4.3 above is a proposal that still needs to become a precise spec section and be tested against the example host. *Settled:* spec §10 states what the API guarantees (states, host declarations, value exchange, references, errors, limits, isolation) and refers to `include/easyc.h` and `docs/EMBEDDING.md` for the exact functions. Its example compiles against the library.
 2. **Output sink:** what `print` writes to (assumed: a host callback), and whether I/O functions exist in sandboxed mode. *Settled:* `print` writes to the host's `cfg.out` callback and uncaught error traces to `cfg.err` (either may be NULL to discard). The core library never touches the file system: `ec_load_file` and `import` read files only through the host's `cfg.read_file`. The standard library has no other I/O, so sandboxed mode needs no separate rule.
 3. **REPL semantics** (redefinition and shadowing) aren't covered by the "declarations only at top level" rule. *Settled:* the layering approach of §6, documented for hosts in `docs/EMBEDDING.md` (REPL sessions). A later declaration hides an earlier one for later inputs, while code compiled earlier keeps the declaration it saw; declarations inside a statement input are local to it.
 4. **Syntax spellings that depart from C** (spec §1.3): `T name[..]` for dynamic arrays, `new` / `new(arena)`, `import` / `export`, `a[i:j]` slicing, `for (T x : e)`, and the restricted declarator subset (no arrays of arrays or pointers to arrays). Review each for C-developer familiarity; do not change syntax solely for superficial resemblance.
