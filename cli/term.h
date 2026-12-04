@@ -19,4 +19,7 @@ void ec_term_catch_interrupt(ec_State *S);
 void ec_term_set_running(int on);
 int  ec_term_take_sigint(void);
 
+/* A monotonic clock in milliseconds, for timing (REPL :time). */
+double ec_term_now_ms(void);
+
 #endif /* EC_CLI_TERM_H */

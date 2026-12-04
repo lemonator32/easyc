@@ -170,9 +170,12 @@ ec_Dyn *ec_dyn_new_len(ec_State *S, uint32_t esz, const ec_Layout *lay, uint64_t
         }
         memset(d->data, 0, bytes);
     }
-    if (!track(S, &d->obj, OBJ_DYN, sizeof *d)) {
-        ec_mem_free(&S->alloc, d->data, bytes);
-        return NULL;
+    {
+        ec_Value *data = d->data; /* track() frees d when it fails */
+        if (!track(S, &d->obj, OBJ_DYN, sizeof *d)) {
+            ec_mem_free(&S->alloc, data, bytes);
+            return NULL;
+        }
     }
     ec_gc_account(S, (long long)bytes);
     return d;

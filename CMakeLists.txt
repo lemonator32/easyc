@@ -389,8 +389,11 @@ if(EC_BUILD_TESTS)
             PASS_REGULAR_EXPRESSION "bad_lib\\.ec:2:12: error: undeclared identifier 'missing_name'\n.*return missing_name")
 
         # The REPL reads standard input; without a terminal it prints no prompts.
+        # The emulator (node, wasmtime) is a list; pass it '|'-separated.
+        string(REPLACE ";" "|" EC_EMULATOR_ARG "${CMAKE_CROSSCOMPILING_EMULATOR}")
         add_test(NAME cli/repl
             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:easyc_cli> -DARGS=repl\;--no-color
+                    "-DEMULATOR=${EC_EMULATOR_ARG}"
                     -DINPUT=${PROJECT_SOURCE_DIR}/tests/cli/repl_session.txt
                     -P ${PROJECT_SOURCE_DIR}/tests/cli/run_with_input.cmake)
         set_tests_properties(cli/repl PROPERTIES

@@ -12,7 +12,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 /* Exit codes (BSD sysexits). */
 enum {
@@ -634,19 +633,19 @@ static int repl_command(ec_State *S, ec_Session *sess, const Options *o, char *l
     } else if (strcmp(cmd, "time") == 0) {
         ec_EvalResult r;
         ec_Status st;
-        clock_t t0;
+        double t0;
         if (!*arg) {
             fputs("usage: :time INPUT\n", stderr);
             return 1;
         }
-        t0 = clock();
+        t0 = ec_term_now_ms();
         st = repl_eval(sess, arg, strlen(arg), &r);
         if (st == EC_INCOMPLETE) {
             fputs("error: :time needs a complete input on one line\n", stderr);
             return 1;
         }
         repl_report(S, st, &r, arg, strlen(arg), color);
-        printf("time: %.3f ms\n", (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC);
+        printf("time: %.3f ms\n", ec_term_now_ms() - t0);
     } else {
         fprintf(stderr, "unknown command ':%s' (try :help)\n", cmd);
     }

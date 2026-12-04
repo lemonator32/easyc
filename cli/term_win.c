@@ -59,3 +59,9 @@ int ec_term_take_sigint(void) {
     int_seen = 0;
     return seen != 0;
 }
+
+double ec_term_now_ms(void) {
+    LARGE_INTEGER freq, now;
+    if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&now)) return 0;
+    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+}

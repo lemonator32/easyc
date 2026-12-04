@@ -5,8 +5,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <signal.h>
+#include <time.h>
 #include <unistd.h>
+
+/* WASI has no signals: Ctrl-C is left to the runtime (wasmtime ends the
+ * process), and the interrupt hooks do nothing. */
+#if !defined(__wasi__)
+#  include <signal.h>
+#endif
 
 int ec_term_stderr_color(void) {
     const char *no_color = getenv("NO_COLOR");
@@ -19,6 +25,14 @@ int ec_term_stderr_color(void) {
 int ec_term_stdin_tty(void) {
     return isatty(fileno(stdin));
 }
+
+double ec_term_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+#if !defined(__wasi__)
 
 static ec_State *volatile int_state;
 static volatile sig_atomic_t int_running, int_seen;
@@ -48,3 +62,19 @@ int ec_term_take_sigint(void) {
     int_seen = 0;
     return seen;
 }
+
+#else /* __wasi__ */
+
+void ec_term_catch_interrupt(ec_State *S) {
+    (void)S;
+}
+
+void ec_term_set_running(int on) {
+    (void)on;
+}
+
+int ec_term_take_sigint(void) {
+    return 0;
+}
+
+#endif
