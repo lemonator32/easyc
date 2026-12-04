@@ -24,7 +24,7 @@ typedef struct Status {
 typedef struct Robot {
     Status  st;
     int     low;    /* call `alert` when energy drops below this */
-    ec_Ref *alert;  /* a script function, kept alive by the reference */
+    const ec_Function *alert; /* a script function (handles need no release) */
 } Robot;
 
 /* ---- native functions: arguments at stack indices 0..n-1 ---- */
@@ -46,10 +46,9 @@ static ec_Status robot_move(ec_State *S, void *ud) {
 /* void when_low(int below, AlertFn f): remember the callback. */
 static ec_Status when_low(ec_State *S, void *ud) {
     Robot *r = (Robot *)ud;
-    if (r->alert) ec_ref_release(S, r->alert);
     r->low = (int)ec_to_int(S, 0);
-    r->alert = ec_ref_new(S, 1);
-    return r->alert ? EC_OK : EC_ERR_MEMORY;
+    r->alert = ec_to_function(S, 1); /* NULL if the script passed NULL */
+    return EC_OK;
 }
 
 static ec_Status say(ec_State *S, void *ud) {
@@ -120,12 +119,9 @@ static void report(ec_State *S, const char *what, ec_Status st) {
 static void check_battery(ec_State *S, Robot *r) {
     ec_Status st;
     if (!r->alert || r->st.energy >= r->low) return;
-    ec_push_ref(S, r->alert);
     ec_push_int(S, r->st.energy);
-    if ((st = ec_call_value(S, -2, 1)) != EC_OK) report(S, "alert", st);
-    ec_pop(S, 1); /* the function */
-    ec_ref_release(S, r->alert); /* alert once */
-    r->alert = NULL;
+    if ((st = ec_call_function(S, r->alert, 1)) != EC_OK) report(S, "alert", st);
+    r->alert = NULL; /* alert once */
 }
 
 int main(int argc, char **argv) {

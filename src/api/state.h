@@ -147,8 +147,7 @@ struct ec_State {
     uint64_t     budget;
     /* A top-level run suspended by EC_LIMIT_YIELD. */
     ec_SuspKind  susp;
-    const char  *susp_sig;       /* SUSP_CALL: the function's exchange signature */
-    uint32_t     susp_ret_slots;
+    const struct ec_Function *susp_fn; /* SUSP_CALL: the function called */
     int         *susp_exit;      /* SUSP_MAIN */
     /* ec_throw() from the running native */
     int          native_thrown;

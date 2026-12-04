@@ -301,6 +301,35 @@ EC_API ec_Status ec_call(ec_State *S, ec_Module *m, const char *name, int nargs)
  * instruction_limit there stops it with EC_ERR_LIMIT. */
 EC_API ec_Status ec_call_value(ec_State *S, int fn_index, int nargs);
 
+/* Function handles: a script function looked up once and then called
+ * without finding it by name again. Handles belong to the state: they stay
+ * valid until ec_free(), need no release, and are never moved or collected
+ * (functions live as long as their module, and modules as long as the
+ * state). Looking up the same function again returns the same handle. A
+ * handle must only be used with the state it came from. */
+typedef struct ec_Function ec_Function;
+
+/* The exported function `name` of module m. NULL, with a diagnostic, if
+ * there is none, it is not exported, or its parameters or result cannot
+ * cross between C and EasyC. */
+EC_API const ec_Function *ec_find_function(ec_State *S, ec_Module *m, const char *name);
+
+/* Call fn with the top nargs values, exactly as ec_call() does: the same
+ * argument checks, results, errors, yielding and use inside natives. A NULL
+ * fn (a failed ec_find_function) returns EC_ERR_ARG with a diagnostic, after
+ * popping the arguments. */
+EC_API ec_Status ec_call_function(ec_State *S, const ec_Function *fn, int nargs);
+
+/* The function pointer value at `index` (a callback a script passed in) as
+ * a handle; NULL for a NULL function pointer or a value that is not a
+ * function. The handle needs no ec_Ref to stay valid. */
+EC_API const ec_Function *ec_to_function(const ec_State *S, int index);
+
+/* Push fn as a function pointer value, for example to pass it to a script.
+ * A NULL fn pushes a NULL function pointer, which converts to any function
+ * pointer type. */
+EC_API ec_Status ec_push_function(ec_State *S, const ec_Function *fn);
+
 /* ---- Native functions -------------------------------------------------------
  *
  * A native function receives its arguments at stack indices 0..n-1 and, if

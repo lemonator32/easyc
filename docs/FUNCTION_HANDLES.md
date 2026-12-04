@@ -1,6 +1,6 @@
 # Design: function handles for calling scripts from C
 
-*Status: approved, December 2026. Part A is implemented; Part B is not yet.*
+*Status: implemented, December 2026.*
 
 This note proposes a faster way for host applications to call script
 functions: look a function up once, then call it through a handle. It
@@ -124,12 +124,18 @@ if (ec_call_function(S, on_tick, 1) != EC_OK) { /* report ec_last_error(S) */ }
 
 ### Implementation
 
-Each `ec_Function` records its function and its parsed signature: the
-parameter and result types and their slot counts. It is built once per
-function, the first time a handle is asked for or the function is called
-from C, and allocated in the module's arena, so it lives exactly as long as
-the function. `ec_call` and `ec_call_value` use the same record, so they
-stop parsing signatures too.
+Each `ec_Function` (`src/api/embed.h`) records its function and its parsed
+signature: the parameter and result types and their slot counts. It is
+allocated in the module's arena, so it lives exactly as long as the
+function. `ec_call` and `ec_call_value` use the same record, so they stop
+parsing signatures too.
+
+*Change during implementation:* the records are built when a module is
+loaded, for every function that has an exchange signature, instead of on
+first use. Building them lazily would make `ec_to_function`, which takes a
+`const ec_State *`, allocate, and its NULL would then also mean "out of
+memory". A record is 64 bytes plus 24 per parameter (on 64-bit systems),
+small next to the function's bytecode.
 
 ## Alternatives considered
 
@@ -160,3 +166,8 @@ stop parsing signatures too.
 
 The expected effect is calls between today's 94 ns and the others' 31–37 ns.
 That is to be measured, not assumed.
+
+*Result:* the embedding comparison host, switched to handles, measures
+47 ns per call from C into the script (from 93.5 ns), against 31–36 ns for
+Lua, Wren and Janet. `ec_call` itself also no longer parses signatures:
+by name, a call now takes about 62 ns with 3 or 203 functions in the module.

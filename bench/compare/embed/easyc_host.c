@@ -33,6 +33,7 @@ int main(int argc, char **argv) {
     ec_Config cfg;
     ec_State *S;
     ec_Module *m;
+    const ec_Function *score, *inc, *sum_native;
     size_t len;
     char *src;
     int64_t x = 0, total;
@@ -49,24 +50,28 @@ int main(int argc, char **argv) {
         ec_register_native(S, "int host_add(int a, int b)", host_add, NULL) != EC_OK ||
         ec_load(S, argv[1], src, len, &m) != EC_OK)
         return fail(S);
+    score = ec_find_function(S, m, "score");
+    inc = ec_find_function(S, m, "inc");
+    sum_native = ec_find_function(S, m, "sum_native");
+    if (!score || !inc || !sum_native) return fail(S);
     setup = now_ns() - t0;
     free(src);
 
     /* score("Ada", 30) succeeds; score("Bob", 0) throws. */
     ec_push_cstring(S, "Ada");
     ec_push_int(S, 30);
-    if (ec_call(S, m, "score", 2) != EC_OK) return fail(S);
+    if (ec_call_function(S, score, 2) != EC_OK) return fail(S);
     printf("score: %lld\n", (long long)ec_to_int(S, -1));
     ec_pop(S, 1);
     ec_push_cstring(S, "Bob");
     ec_push_int(S, 0);
-    if (ec_call(S, m, "score", 2) != EC_ERR_RUNTIME) return fail(S);
+    if (ec_call_function(S, score, 2) != EC_ERR_RUNTIME) return fail(S);
     printf("error: %s\n", ec_last_error(S)->message);
 
     t0 = now_ns();
     for (i = 0; i < CALLS; i++) {
         ec_push_int(S, x);
-        if (ec_call(S, m, "inc", 1) != EC_OK) return fail(S);
+        if (ec_call_function(S, inc, 1) != EC_OK) return fail(S);
         x = ec_to_int(S, -1);
         ec_pop(S, 1);
     }
@@ -74,7 +79,7 @@ int main(int argc, char **argv) {
 
     t0 = now_ns();
     ec_push_int(S, CALLS);
-    if (ec_call(S, m, "sum_native", 1) != EC_OK) return fail(S);
+    if (ec_call_function(S, sum_native, 1) != EC_OK) return fail(S);
     total = ec_to_int(S, -1);
     ec_pop(S, 1);
     to_c = now_ns() - t0;

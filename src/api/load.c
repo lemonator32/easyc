@@ -444,6 +444,9 @@ ec_Status ec_load_ex(ec_State *S, const char *name, const char *src, size_t len,
         st = EC_ERR_LOAD;
     }
 
+    for (i = 0; compiled && st == EC_OK && i < n; i++)
+        if (!asts[i]->reused && ec_make_functions(S, mods[i]) != 0) st = EC_ERR_MEMORY;
+
     if (compiled) {
         if (st != EC_OK) {
             for (i = 0; i < n; i++)

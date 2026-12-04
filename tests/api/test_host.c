@@ -649,6 +649,278 @@ done:
     ec_free(S);
 }
 
+/* ---- function handles ------------------------------------------------------------------- */
+
+EC_TEST(host_function_handles) {
+    const char *src = "struct P { int x; };\n"
+                      "int calls;\n"
+                      "export int add(int a, byte b) { calls++; return a + b; }\n"
+                      "export int count() { return calls; }\n"
+                      "export void fail(int code) { throw error{\"failed\", code}; }\n"
+                      "export int run(Callback f, int x) { return f == NULL ? -1 : f(x); }\n"
+                      "int secret() { return 1; }\n"
+                      "export int takes(P p) { return p.x; }\n";
+    Sink out;
+    ec_State *S = new_state(&out, 0, EC_LIMIT_ERROR);
+    ec_Module *m;
+    const ec_Function *add, *count, *fail, *run;
+    const ec_ErrorInfo *e;
+    int i;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_declare(S, "typedef int (*Callback)(int x);"), EC_OK);
+    m = load(t, S, "fh.ec", src);
+    if (!m) goto done;
+
+    /* lookups that fail */
+    EC_CHECK(ec_find_function(S, m, "missing") == NULL);
+    EC_CHECK(has_diag(S, "module has no function named 'missing'"));
+    EC_CHECK(ec_find_function(S, m, "secret") == NULL);
+    EC_CHECK(has_diag(S, "function 'secret' is not exported"));
+    EC_CHECK(ec_find_function(S, m, "takes") == NULL);
+    EC_CHECK(has_diag(S, "function 'takes' cannot be called from C"));
+    EC_CHECK(ec_find_function(S, m, "<globals>") == NULL);
+    EC_CHECK(ec_find_function(S, m, NULL) == NULL);
+    EC_CHECK(ec_find_function(NULL, m, "add") == NULL);
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+
+    add = ec_find_function(S, m, "add");
+    count = ec_find_function(S, m, "count");
+    fail = ec_find_function(S, m, "fail");
+    run = ec_find_function(S, m, "run");
+    EC_CHECK(add && count && fail && run);
+    if (!add || !count || !fail || !run) goto done;
+    EC_CHECK(ec_find_function(S, m, "add") == add); /* the same handle again */
+
+    /* a handle obtained once and used in later calls, across collections */
+    for (i = 0; i < 3; i++) {
+        EC_CHECK_EQ_I(ec_push_int(S, 40), EC_OK);
+        EC_CHECK_EQ_I(ec_push_int(S, i), EC_OK);
+        EC_CHECK_EQ_I(ec_call_function(S, add, 2), EC_OK);
+        EC_CHECK_EQ_I(ec_get_top(S), 1);
+        EC_CHECK_EQ_I((int)ec_to_int(S, -1), 40 + i);
+        ec_pop(S, 1);
+        ec_collect_garbage(S);
+    }
+    /* handles and ec_call reach the same function */
+    EC_CHECK_EQ_I(ec_call(S, m, "count", 0), EC_OK);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), 3);
+    EC_CHECK_EQ_I(ec_call_function(S, count, 0), EC_OK);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), 3);
+    ec_pop(S, 2);
+
+    /* wrong arguments: popped, with the same diagnostics as ec_call */
+    EC_CHECK_EQ_I(ec_push_cstring(S, "x"), EC_OK);
+    EC_CHECK_EQ_I(ec_push_int(S, 1), EC_OK);
+    EC_CHECK_EQ_I(ec_call_function(S, add, 2), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "argument 1 of 'add' must be 'int', not a string"));
+    EC_CHECK_EQ_I(ec_push_int(S, 1), EC_OK);
+    EC_CHECK_EQ_I(ec_push_int(S, 256), EC_OK);
+    EC_CHECK_EQ_I(ec_call_function(S, add, 2), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "argument 2 of 'add' is 256, which does not fit in 'byte'"));
+    EC_CHECK_EQ_I(ec_push_int(S, 1), EC_OK);
+    EC_CHECK_EQ_I(ec_call_function(S, add, 1), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "'add' expects 2 arguments but 1 was given"));
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+    EC_CHECK_EQ_I(ec_call_function(S, add, 2), EC_ERR_ARG); /* not enough on the stack */
+    EC_CHECK(has_diag(S, "ec_call_function: 2 arguments requested but the stack holds 0"));
+    EC_CHECK_EQ_I(ec_push_int(S, 1), EC_OK);
+    EC_CHECK_EQ_I(ec_call_function(S, NULL, 1), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "ec_call_function: the function is NULL"));
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+    EC_CHECK_EQ_I(ec_call_function(NULL, add, 0), EC_ERR_ARG);
+    EC_CHECK_EQ_I(ec_call_function(S, add, -1), EC_ERR_ARG);
+
+    /* an uncaught error through a handle */
+    EC_CHECK_EQ_I(ec_push_int(S, 12), EC_OK);
+    EC_CHECK_EQ_I(ec_call_function(S, fail, 1), EC_ERR_RUNTIME);
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+    e = ec_last_error(S);
+    EC_CHECK(e != NULL);
+    if (e) {
+        EC_CHECK_STR(e->message, "failed");
+        EC_CHECK_EQ_I(e->code, 12);
+        EC_CHECK_STR(e->file, "fh.ec");
+    }
+
+    /* pushed as function pointers: ec_to_function gives back the handle,
+     * and scripts can call them */
+    EC_CHECK_EQ_I(ec_push_function(S, add), EC_OK);
+    EC_CHECK_EQ_I(ec_type_of(S, -1), EC_TYPE_FUNCTION);
+    EC_CHECK(!ec_is_null(S, -1));
+    EC_CHECK(ec_to_function(S, -1) == add);
+    EC_CHECK_EQ_I(ec_push_int(S, 1), EC_OK);
+    EC_CHECK_EQ_I(ec_push_int(S, 2), EC_OK);
+    EC_CHECK_EQ_I(ec_call_value(S, -3, 2), EC_OK);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), 3);
+    ec_pop(S, 2);
+    EC_CHECK_EQ_I(ec_push_function(S, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_type_of(S, -1), EC_TYPE_FUNCTION);
+    EC_CHECK(ec_is_null(S, -1));
+    EC_CHECK(ec_to_function(S, -1) == NULL);
+    EC_CHECK_EQ_I(ec_push_int(S, 5), EC_OK);
+    EC_CHECK_EQ_I(ec_call_function(S, run, 2), EC_OK); /* run(NULL, 5) */
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), -1);
+    ec_pop(S, 1);
+    EC_CHECK_EQ_I(ec_push_function(S, add), EC_OK); /* int add(int, byte) is not a Callback */
+    EC_CHECK_EQ_I(ec_push_int(S, 5), EC_OK);
+    EC_CHECK_EQ_I(ec_call_function(S, run, 2), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "argument 1 of 'run' must be 'function pointer', not a function of another type"));
+    EC_CHECK_EQ_I(ec_push_int(S, 7), EC_OK);
+    EC_CHECK(ec_to_function(S, -1) == NULL); /* not a function */
+    EC_CHECK(ec_to_function(S, 5) == NULL);  /* no value there */
+    EC_CHECK(ec_to_function(NULL, -1) == NULL);
+    ec_pop(S, 1);
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+    EC_CHECK_EQ_I(ec_push_function(NULL, add), EC_ERR_ARG);
+done:
+    ec_free(S);
+}
+
+typedef struct Saved {
+    const ec_Function *cb;
+} Saved;
+
+/* keep(f): remember a callback as a handle, with no reference */
+static ec_Status nat_keep(ec_State *S, void *ud) {
+    ((Saved *)ud)->cb = ec_to_function(S, 0);
+    return EC_OK;
+}
+
+/* call_kept(x): call the kept callback from inside a native */
+static ec_Status nat_call_kept(ec_State *S, void *ud) {
+    ec_Status st;
+    if (ec_push_value(S, 0) != EC_OK) return EC_ERR_MEMORY;
+    st = ec_call_function(S, ((Saved *)ud)->cb, 1);
+    if (st != EC_OK) return st;
+    return ec_push_int(S, ec_to_int(S, -1) * 100);
+}
+
+static int table_read(void *ud, const char *path, char **data, size_t *len) {
+    const char *const *f;
+    for (f = (const char *const *)ud; f[0]; f += 2) {
+        if (strcmp(f[0], path) == 0) {
+            *len = strlen(f[1]);
+            *data = (char *)malloc(*len + 1);
+            if (!*data) return -1;
+            memcpy(*data, f[1], *len + 1);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void table_free(void *ud, char *data, size_t len) {
+    (void)ud;
+    (void)len;
+    free(data);
+}
+
+/* Callbacks kept as handles, including functions of an imported module. */
+EC_TEST(host_function_handle_callbacks) {
+    static const char *const files[] = {
+        "main.ec", "import \"lib\";\n"
+                   "int local(int x) { return x + 1; }\n"
+                   "export void use_lib() { keep(triple); }\n"
+                   "export void use_local() { keep(local); }\n"
+                   "export int nested(int x) { return call_kept(x); }\n",
+        "lib.ec", "int scale = 3;\n"
+                  "export int triple(int x) { return x * scale; }\n",
+        NULL, NULL};
+    Saved saved = {NULL};
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *m = NULL;
+    const ec_Function *triple, *local, *nested;
+    ec_config_init(&cfg);
+    cfg.read_file = table_read;
+    cfg.free_file = table_free;
+    cfg.file_ud = (void *)files;
+    S = ec_new(&cfg);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_declare(S, "typedef int (*Callback)(int x);"), EC_OK);
+    EC_CHECK_EQ_I(ec_register_native(S, "void keep(Callback f)", nat_keep, &saved), EC_OK);
+    EC_CHECK_EQ_I(ec_register_native(S, "int call_kept(int x)", nat_call_kept, &saved), EC_OK);
+    EC_CHECK_EQ_I(ec_load_file(S, "main.ec", &m), EC_OK);
+    if (!m) {
+        dump_diags(S);
+        goto done;
+    }
+    nested = ec_find_function(S, m, "nested");
+    EC_CHECK(nested != NULL);
+    EC_CHECK(ec_find_function(S, m, "triple") == NULL); /* imported, not m's own */
+
+    /* a callback from the imported module */
+    EC_CHECK_EQ_I(ec_call(S, m, "use_lib", 0), EC_OK);
+    triple = saved.cb;
+    EC_CHECK(triple != NULL);
+    if (!triple || !nested) goto done;
+    ec_collect_garbage(S); /* no reference is needed to keep it */
+    EC_CHECK_EQ_I(ec_push_int(S, 5), EC_OK);
+    EC_CHECK_EQ_I(ec_call_function(S, triple, 1), EC_OK);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), 15); /* lib's globals were initialized */
+    ec_pop(S, 1);
+    /* through a native called by the script */
+    EC_CHECK_EQ_I(ec_push_int(S, 2), EC_OK);
+    EC_CHECK_EQ_I(ec_call_function(S, nested, 1), EC_OK);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), 600);
+    ec_pop(S, 1);
+
+    /* a function that is not exported can still be a callback */
+    EC_CHECK_EQ_I(ec_call(S, m, "use_local", 0), EC_OK);
+    local = saved.cb;
+    EC_CHECK(local != NULL && local != triple);
+    if (!local) goto done;
+    EC_CHECK_EQ_I(ec_push_int(S, 9), EC_OK);
+    EC_CHECK_EQ_I(ec_call_function(S, local, 1), EC_OK);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), 10);
+    ec_pop(S, 1);
+    /* the earlier handle is still valid after later loads */
+    EC_CHECK_EQ_I(ec_load(S, "other.ec", "export int one() { return 1; }\n", 31, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_push_int(S, 1), EC_OK);
+    EC_CHECK_EQ_I(ec_call_function(S, triple, 1), EC_OK);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), 3);
+    ec_pop(S, 1);
+done:
+    ec_free(S);
+}
+
+/* A call through a handle can yield and be resumed, like ec_call. */
+EC_TEST(host_function_handle_yield) {
+    const char *src = "export long count(int n) {\n"
+                      "    long s = 0;\n"
+                      "    for (int i = 0; i < n; i++) s += i;\n"
+                      "    return s;\n"
+                      "}\n";
+    Sink out;
+    ec_State *S = new_state(&out, 50, EC_LIMIT_YIELD);
+    ec_Module *m;
+    const ec_Function *count;
+    ec_Status st;
+    int yields = 0;
+    if (!S) return;
+    m = load(t, S, "yh.ec", src);
+    if (!m) goto done;
+    count = ec_find_function(S, m, "count");
+    EC_CHECK(count != NULL);
+    if (!count) goto done;
+    EC_CHECK_EQ_I(ec_push_int(S, 500), EC_OK);
+    st = ec_call_function(S, count, 1);
+    while (st == EC_YIELD) {
+        yields++;
+        EC_CHECK_EQ_I(ec_push_int(S, 1), EC_OK);
+        EC_CHECK_EQ_I(ec_call_function(S, count, 1), EC_ERR_ARG); /* busy */
+        EC_CHECK_EQ_I(ec_get_top(S), 0);
+        st = ec_resume(S);
+    }
+    EC_CHECK_EQ_I(st, EC_OK);
+    EC_CHECK(yields >= 5);
+    EC_CHECK_EQ_I(ec_to_int(S, -1), 124750);
+    ec_pop(S, 1);
+    EC_CHECK(has_diag(S, "ec_call_function: a run is suspended"));
+done:
+    ec_free(S);
+}
+
 /* ---- yield and resume ------------------------------------------------------------------- */
 
 EC_TEST(host_yield_resume) {
@@ -886,6 +1158,9 @@ static const ectest_case cases[] = {
     {"host_declarations", host_declarations},
     {"host_callbacks", host_callbacks},
     {"host_refs", host_refs},
+    {"host_function_handles", host_function_handles},
+    {"host_function_handle_callbacks", host_function_handle_callbacks},
+    {"host_function_handle_yield", host_function_handle_yield},
     {"host_yield_resume", host_yield_resume},
     {"host_limits_in_callbacks", host_limits_in_callbacks},
     {"host_init_error_not_caught", host_init_error_not_caught},

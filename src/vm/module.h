@@ -54,6 +54,8 @@ typedef struct ec_Func {
     int         is_export;
     const char *sig;        /* "R(PP..)" if every parameter and the result can be
                                exchanged with C (see vm/stdlib.h), else NULL */
+    const struct ec_Function *handle; /* its parsed signature, for calls from C
+                                         (api/embed.h); NULL if sig is NULL */
 } ec_Func;
 
 typedef struct ec_EnumInfo {

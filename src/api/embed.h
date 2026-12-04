@@ -8,6 +8,7 @@
 #include "core/arena.h"
 #include "front/ast.h"
 #include "front/intern.h"
+#include "vm/module.h"
 
 #include <stddef.h>
 
@@ -51,6 +52,24 @@ void ec_set_last_error(ec_State *S, ec_Status st, const char *file, uint32_t lin
 enum { EC_LOAD_LAYER = 1, EC_LOAD_CHECK_ONLY = 2, EC_LOAD_LINE0 = 4 };
 ec_Status ec_load_ex(ec_State *S, const char *name, const char *src, size_t len, int flags,
                      ec_Module **out, int *syntax_error, char *type_buf, size_t type_n);
+
+/* A script function that C can call (ec_Function in easyc.h): the function
+ * with its exchange signature parsed. One for each function that has a
+ * signature (ec_Func.sig), made when its module is loaded, in the module's
+ * arena, so it lives exactly as long as the function. */
+struct ec_Function {
+    const ec_Func *func;
+    ec_Module     *mod;
+    ec_XType       ret;
+    ec_XType      *params;
+    uint32_t       nparams;
+    uint32_t       arg_slots; /* VM slots of all parameters */
+    uint32_t       ret_slots;
+};
+
+/* Make the ec_Function of each function of a newly compiled module.
+ * Returns 0, or -1 when out of memory. */
+int ec_make_functions(ec_State *S, ec_Module *m);
 
 /* Free what the embedding API owns (called by ec_free). */
 void ec_embed_free(ec_State *S);

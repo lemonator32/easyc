@@ -419,6 +419,30 @@ is expected returns `EC_ERR_ARG` with a diagnostic, and the script does not
 run. The module's global variables are initialized before the first call
 and keep their values between calls.
 
+### Function handles
+
+A host that calls the same function often (once per frame, per event, per
+record) can look it up once and call it through a handle:
+
+```c
+const ec_Function *on_tick = ec_find_function(S, m, "on_tick");  /* once, after loading */
+if (!on_tick) { /* not found, not exported, or not callable: see ec_diagnostics() */ }
+...
+ec_push_int(S, tick);
+if (ec_call_function(S, on_tick, 1) != EC_OK) { /* see ec_last_error() */ }
+```
+
+`ec_call_function` behaves exactly like `ec_call`: the same argument checks,
+results, errors and yielding, and natives may use it too. It skips finding
+the function by name and preparing its signature, so it is about twice as
+fast for a small function (see [`bench/README.md`](../bench/README.md)).
+
+Handles belong to the state. They stay valid until `ec_free()`, need no
+release, and are not affected by the garbage collector: script functions
+live as long as their module, and modules as long as the state. Looking up
+the same function again returns the same handle. Use a handle only with the
+state it came from.
+
 ## Callbacks
 
 A script can pass a function to the host through a function pointer
@@ -442,6 +466,25 @@ static ec_Status apply(ec_State *S, void *ud) {
 `ec_call_value` works like `ec_call` for a function value: the arguments are
 popped and the result pushed; the function value itself stays. A native
 may also call any exported function with `ec_call`.
+
+To keep a callback and call it later, take it as a handle with
+`ec_to_function`. A handle needs no reference: the function cannot be
+freed, and the function need not be exported.
+
+```c
+static const ec_Function *on_alert;  /* NULL until a script sets one */
+
+static ec_Status when_low(ec_State *S, void *ud) {  /* void when_low(AlertFn f) */
+    on_alert = ec_to_function(S, 0);   /* NULL for a NULL function pointer */
+    return EC_OK;
+}
+/* ... later ... */
+ec_push_int(S, energy);
+ec_call_function(S, on_alert, 1);
+```
+
+`ec_push_function` does the opposite: it pushes a handle as a function
+pointer value, to pass a script function to another script function.
 
 If the called script function fails, `ec_call_value` returns the status to
 the native, and `ec_last_error()` describes the error. A native that
@@ -469,7 +512,7 @@ them safe:
 | host struct | `EC_TYPE_STRUCT` | `ec_push_struct` | `ec_to_struct` |
 | pointer to host struct | `EC_TYPE_POINTER` | (from scripts) | `ec_to_struct`, `ec_store_struct` |
 | handle (`File *`) | `EC_TYPE_HANDLE` | `ec_push_handle` | `ec_to_handle`, `ec_close_handle` |
-| function pointer | `EC_TYPE_FUNCTION` | (from scripts) | `ec_call_value` |
+| function pointer | `EC_TYPE_FUNCTION` | `ec_push_function` | `ec_to_function`, `ec_call_value` |
 
 - Index `0` is the bottom of the current frame (inside a native, its first
   argument); `-1` is the top. `ec_get_top` gives the frame's size,
@@ -487,8 +530,9 @@ The collector is non-moving mark-and-sweep. Values on the value stack are
 roots, so a string a native pushes, or reads from its arguments, is safe
 while it stays there.
 
-To keep a value longer (a callback to call later, a string, a handle), take
-a reference. A reference keeps its value alive until it is released:
+To keep a value longer (a string, a handle), take a reference. A reference
+keeps its value alive until it is released. (A callback is simpler to keep
+as a function handle, which needs no reference: see [Callbacks](#callbacks).)
 
 ```c
 ec_Ref *on_tick = ec_ref_new(S, 0);     /* the value at index 0 */

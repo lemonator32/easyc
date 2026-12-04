@@ -1121,15 +1121,12 @@ static ec_Status call_error(ec_State *S, const char *file, int nargs, const char
     return EC_ERR_ARG;
 }
 
-/* Push the result of a finished call (`sig` is the function's signature). */
-static ec_Status push_result(ec_State *S, const char *sig, const ec_Value *results) {
-    ec_XType ret;
-    const char *p;
+/* Push the result of a finished call of fn. */
+static ec_Status push_result(ec_State *S, const ec_Function *fn, const ec_Value *results) {
     ec_HostVal hv;
-    if (ec_xsig_split(sig, strlen(sig), &ret, &p) < 0) return EC_ERR_ARG;
-    if (ret.k == 'v') return EC_OK;
+    if (fn->ret.k == 'v') return EC_OK;
     if (reserve1(S) != EC_OK) return EC_ERR_MEMORY;
-    if (ec_slots_to_host(S, &ret, results, &hv) != 0) return EC_ERR_MEMORY;
+    if (ec_slots_to_host(S, &fn->ret, results, &hv) != 0) return EC_ERR_MEMORY;
     return push_hv(S, &hv);
 }
 
@@ -1138,33 +1135,48 @@ static void free_buf(ec_State *S, ec_Value *buf, const ec_Value *stack_buf, uint
     if (buf && buf != stack_buf) ec_mem_free(&S->alloc, buf, (n + 1) * sizeof *buf);
 }
 
-/* Call function fi of module m with the top nargs values. */
-static ec_Status invoke(ec_State *S, ec_Module *m, uint32_t fi, int nargs, const char *name) {
-    const ec_Func *f = &m->funcs[fi];
-    const char *sig = f->sig, *p, *q;
-    ec_XType ret, xt;
+int ec_make_functions(ec_State *S, ec_Module *m) {
+    uint32_t i, k;
+    for (i = 0; i < m->nfuncs; i++) {
+        ec_Func *f = &m->funcs[i];
+        ec_Function *fn;
+        const char *p;
+        int np;
+        if (!f->sig) continue;
+        fn = (ec_Function *)ec_arena_alloc(&m->arena, sizeof *fn);
+        if (!fn) return -1;
+        np = ec_xsig_split(f->sig, strlen(f->sig), &fn->ret, &p);
+        if (np < 0) return -1; /* cannot happen: the compiler built the signature */
+        fn->params =
+            (ec_XType *)ec_arena_alloc(&m->arena, (np ? (size_t)np : 1) * sizeof *fn->params);
+        if (!fn->params) return -1;
+        fn->func = f;
+        fn->mod = m;
+        fn->nparams = (uint32_t)np;
+        for (k = 0; k < fn->nparams; k++) {
+            ec_xsig_next(&p, &fn->params[k]);
+            fn->arg_slots += ec_xtype_slots(S, &fn->params[k]);
+        }
+        fn->ret_slots = ec_xtype_slots(S, &fn->ret);
+        f->handle = fn;
+    }
+    return 0;
+}
+
+/* Call fn with the top nargs values (the caller has checked there are that many). */
+static ec_Status invoke(ec_State *S, const ec_Function *fn, int nargs) {
+    const char *name = fn->func->name, *file = fn->mod->file;
     /* Most calls need only a few slots: avoid allocating for them. */
     ec_Value vbuf[8], rbuf[8];
     ec_Value *vals, *results;
-    uint32_t nslots = 0, rslots, off;
-    size_t first, i;
-    int np;
+    uint32_t nslots = fn->arg_slots, rslots = fn->ret_slots, off, i;
+    size_t first;
     ec_Status st;
 
-    if (!sig)
-        return call_error(S, m->file, nargs,
-                          "function '%s' cannot be called from C: its parameters and result "
-                          "must be types that can be passed between C and EasyC",
-                          name);
-    np = ec_xsig_split(sig, strlen(sig), &ret, &p);
-    if (np != nargs)
-        return call_error(S, m->file, nargs, "'%s' expects %d argument%s but %d %s given", name,
-                          np, np == 1 ? "" : "s", nargs, nargs == 1 ? "was" : "were");
-    for (q = p, i = 0; i < (size_t)np; i++) {
-        ec_xsig_next(&q, &xt);
-        nslots += ec_xtype_slots(S, &xt);
-    }
-    rslots = ec_xtype_slots(S, &ret);
+    if ((uint32_t)nargs != fn->nparams)
+        return call_error(S, file, nargs, "'%s' expects %u argument%s but %d %s given", name,
+                          (unsigned)fn->nparams, fn->nparams == 1 ? "" : "s", nargs,
+                          nargs == 1 ? "was" : "were");
     vals = nslots + 1 <= 8 ? vbuf
                            : (ec_Value *)ec_mem_alloc_array(&S->alloc, nslots + 1, sizeof *vals);
     results = rslots + 1 <= 8
@@ -1176,36 +1188,35 @@ static ec_Status invoke(ec_State *S, ec_Module *m, uint32_t fi, int nargs, const
         ec_pop(S, nargs);
         return EC_ERR_MEMORY;
     }
-    first = S->hstack.count - (size_t)np;
-    for (off = 0, i = 0; i < (size_t)np; i++) {
+    first = S->hstack.count - (size_t)nargs;
+    for (off = 0, i = 0; i < fn->nparams; i++) {
+        const ec_XType *xt = &fn->params[i];
         char why[160], tn[160];
-        int rc;
-        ec_xsig_next(&p, &xt);
-        rc = ec_host_to_slots(S, &S->hstack.items[first + i], &xt, &vals[off], why, sizeof why);
+        int rc = ec_host_to_slots(S, &S->hstack.items[first + i], xt, &vals[off], why, sizeof why);
         if (rc != 0) {
             free_buf(S, vals, vbuf, nslots);
             free_buf(S, results, rbuf, rslots);
-            ec_xtype_name(S, &xt, tn, sizeof tn);
+            ec_xtype_name(S, xt, tn, sizeof tn);
             if (rc == -2)
-                return call_error(S, m->file, nargs,
+                return call_error(S, file, nargs,
                                   "argument %u of '%s' is %s, which does not fit in '%s'",
                                   (unsigned)(i + 1), name, why, tn);
-            return call_error(S, m->file, nargs, "argument %u of '%s' must be '%s', not %s",
+            return call_error(S, file, nargs, "argument %u of '%s' must be '%s', not %s",
                               (unsigned)(i + 1), name, tn, why);
         }
-        off += ec_xtype_slots(S, &xt);
+        off += ec_xtype_slots(S, xt);
     }
     /* No collection can run before the VM copies the arguments to its stack. */
     ec_pop(S, nargs);
     memset(results, 0, (rslots + 1) * sizeof *results);
-    st = ec_vm_run(S, m, fi, vals, nslots, results, rslots);
+    st = ec_vm_run(S, fn->mod, (uint32_t)(fn->func - fn->mod->funcs), vals, nslots, results,
+                   rslots);
     free_buf(S, vals, vbuf, nslots);
     if (st == EC_YIELD) {
         S->susp = SUSP_CALL;
-        S->susp_sig = sig;
-        S->susp_ret_slots = rslots;
+        S->susp_fn = fn;
     } else if (st == EC_OK) {
-        st = push_result(S, sig, results);
+        st = push_result(S, fn, results);
     }
     free_buf(S, results, rbuf, rslots);
     return st;
@@ -1224,48 +1235,99 @@ int ec_suspended_check(ec_State *S, const char *file, const char *what) {
     return 1;
 }
 
-ec_Status ec_call(ec_State *S, ec_Module *m, const char *name, int nargs) {
-    int32_t fi;
-
-    if (!S || !m || !name || nargs < 0) return EC_ERR_ARG;
-    if (ec_suspended_check(S, m->file, "ec_call")) {
+/* The checks every call from C makes before invoke(): no suspended run, and
+ * nargs values on the stack. `what` names the API function. */
+static ec_Status call_check(ec_State *S, const char *file, int nargs, const char *what) {
+    if (ec_suspended_check(S, file, what)) {
         ec_pop(S, nargs);
         return EC_ERR_ARG;
     }
     if ((size_t)nargs > S->hstack.count - S->hbase)
-        return call_error(S, m->file, 0, "ec_call: %d arguments requested but the stack holds %d",
+        return call_error(S, file, 0, "%s: %d arguments requested but the stack holds %d", what,
                           nargs, ec_get_top(S));
-    fi = ec_module_find_func(m, name);
-    if (fi < 0) return call_error(S, m->file, nargs, "module has no function named '%s'", name);
-    if (!m->funcs[fi].is_export)
-        return call_error(S, m->file, nargs,
-                          "function '%s' is not exported (declare it with 'export' to "
-                          "call it from C)",
-                          name);
-    return invoke(S, m, (uint32_t)fi, nargs, name);
+    return EC_OK;
+}
+
+/* The exported function `name` of m, or NULL with a diagnostic about `nargs`
+ * arguments to pop (call_error) if there is none or C cannot call it. */
+static const ec_Function *lookup(ec_State *S, ec_Module *m, const char *name, int nargs) {
+    int32_t fi = ec_module_find_func(m, name);
+    if (fi < 0) {
+        call_error(S, m->file, nargs, "module has no function named '%s'", name);
+        return NULL;
+    }
+    if (!m->funcs[fi].is_export) {
+        call_error(S, m->file, nargs,
+                   "function '%s' is not exported (declare it with 'export' to call it from C)",
+                   name);
+        return NULL;
+    }
+    if (!m->funcs[fi].handle) {
+        call_error(S, m->file, nargs,
+                   "function '%s' cannot be called from C: its parameters and result must be "
+                   "types that can be passed between C and EasyC",
+                   name);
+        return NULL;
+    }
+    return m->funcs[fi].handle;
+}
+
+ec_Status ec_call(ec_State *S, ec_Module *m, const char *name, int nargs) {
+    const ec_Function *fn;
+    ec_Status st;
+    if (!S || !m || !name || nargs < 0) return EC_ERR_ARG;
+    if ((st = call_check(S, m->file, nargs, "ec_call")) != EC_OK) return st;
+    fn = lookup(S, m, name, nargs);
+    return fn ? invoke(S, fn, nargs) : EC_ERR_ARG;
 }
 
 ec_Status ec_call_value(ec_State *S, int fn_index, int nargs) {
     const ec_HostVal *hv;
     const ec_Func *f;
-    ec_Module *m;
+    ec_Status st;
     if (!S || nargs < 0) return EC_ERR_ARG;
-    if (ec_suspended_check(S, NULL, "ec_call_value")) {
-        ec_pop(S, nargs);
-        return EC_ERR_ARG;
-    }
-    if ((size_t)nargs > S->hstack.count - S->hbase)
-        return call_error(S, NULL, 0,
-                          "ec_call_value: %d arguments requested but the stack holds %d", nargs,
-                          ec_get_top(S));
+    if ((st = call_check(S, NULL, nargs, "ec_call_value")) != EC_OK) return st;
     hv = slot_at(S, fn_index);
     if (!hv || hv->type != EC_TYPE_FUNCTION)
         return call_error(S, NULL, nargs,
                           "ec_call_value: the value at index %d is not a function", fn_index);
     f = (const ec_Func *)hv->v.ref;
     if (!f) return call_error(S, NULL, nargs, "ec_call_value: the function pointer is NULL");
-    m = (ec_Module *)f->mod;
-    return invoke(S, m, (uint32_t)(f - m->funcs), nargs, f->name);
+    if (!f->handle) /* not expected: function values reach C only with a signature */
+        return call_error(S, f->mod->file, nargs, "function '%s' cannot be called from C",
+                          f->name);
+    return invoke(S, f->handle, nargs);
+}
+
+const ec_Function *ec_find_function(ec_State *S, ec_Module *m, const char *name) {
+    if (!S || !m || !name) return NULL;
+    return lookup(S, m, name, 0);
+}
+
+ec_Status ec_call_function(ec_State *S, const ec_Function *fn, int nargs) {
+    ec_Status st;
+    if (!S || nargs < 0) return EC_ERR_ARG;
+    if ((st = call_check(S, fn ? fn->mod->file : NULL, nargs, "ec_call_function")) != EC_OK)
+        return st;
+    if (!fn)
+        return call_error(S, NULL, nargs,
+                          "ec_call_function: the function is NULL (did ec_find_function fail?)");
+    return invoke(S, fn, nargs);
+}
+
+const ec_Function *ec_to_function(const ec_State *S, int index) {
+    const ec_HostVal *hv;
+    if (!S) return NULL;
+    hv = slot_at(S, index);
+    if (!hv || hv->type != EC_TYPE_FUNCTION || !hv->v.ref) return NULL;
+    return ((const ec_Func *)hv->v.ref)->handle;
+}
+
+ec_Status ec_push_function(ec_State *S, const ec_Function *fn) {
+    ec_Value v;
+    memset(&v, 0, sizeof v);
+    v.ref = fn ? (void *)fn->func : NULL;
+    return push(S, EC_TYPE_FUNCTION, v);
 }
 
 ec_Status ec_resume(ec_State *S) {
@@ -1275,7 +1337,7 @@ ec_Status ec_resume(ec_State *S) {
     ec_Status st;
     if (!S || S->susp == SUSP_NONE || S->in_native || S->in_hook) return EC_ERR_ARG;
     kind = S->susp;
-    n = kind == SUSP_CALL ? S->susp_ret_slots : 1;
+    n = kind == SUSP_CALL ? S->susp_fn->ret_slots : 1;
     if (n > 2) {
         res = (ec_Value *)ec_mem_alloc_array(&S->alloc, n, sizeof *res);
         if (!res) return EC_ERR_MEMORY;
@@ -1284,9 +1346,9 @@ ec_Status ec_resume(ec_State *S) {
     S->susp = SUSP_NONE;
     st = ec_vm_resume(S, res, n);
     if (st == EC_YIELD) {
-        S->susp = kind; /* susp_sig, susp_ret_slots and susp_exit are unchanged */
+        S->susp = kind; /* susp_fn and susp_exit are unchanged */
     } else if (st == EC_OK) {
-        if (kind == SUSP_CALL) st = push_result(S, S->susp_sig, res);
+        if (kind == SUSP_CALL) st = push_result(S, S->susp_fn, res);
         else if (S->susp_exit) *S->susp_exit = (int)res[0].i;
     }
     if (res != results) ec_mem_free(&S->alloc, res, n * sizeof *res);

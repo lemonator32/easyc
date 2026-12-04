@@ -93,10 +93,10 @@ Same machine and compiler flags as above, best of 5 runs:
 
 | Host | Lines | API functions | Setup | C → script call | Script → C call |
 | --- | --- | --- | --- | --- | --- |
-| EasyC | 67 | 13 | 160 µs | 93.5 ns | 37.1 ns |
-| Lua 5.4.9 | 64 | 14 | 146 µs | 36.7 ns | 29.3 ns |
-| Wren 0.4.0 | 90 | 15 | 648 µs | 31.5 ns | 41.2 ns |
-| Janet 1.43.1 | 80 | 21 | 1878 µs | 31.1 ns | 20.4 ns |
+| EasyC | 72 | 14 | 163 µs | 47.1 ns | 36.0 ns |
+| Lua 5.4.9 | 64 | 14 | 145 µs | 36.3 ns | 29.3 ns |
+| Wren 0.4.0 | 90 | 15 | 664 µs | 31.6 ns | 40.9 ns |
+| Janet 1.43.1 | 80 | 21 | 1880 µs | 30.6 ns | 20.2 ns |
 
 *Lines* counts the host's non-blank, non-comment lines, without the helpers all hosts share (`common.h`: a file reader and a timer). *API functions* counts the distinct library functions and macros the host uses. *Setup* is creating the interpreter, registering the natives and loading the script; the Lua host also opens Lua's standard libraries, as most hosts do.
 
@@ -109,4 +109,4 @@ Same machine and compiler flags as above, best of 5 runs:
 
 **Calls from scripts into C now cost about the same as elsewhere.** Writing this comparison found two avoidable costs in EasyC, both fixed. Every native call formatted the name of its result type for an error message that is only needed when the native returns a wrong value. And every `ec_call` heap-allocated two small buffers for the arguments and result; small calls now use the stack. Before those fixes, the EasyC host measured 127.1 ns per call into the script and 68.4 ns per call into C.
 
-**Calls from C into scripts are still 2.5–3 times slower than in the others.** `ec_call` finds the function by name and parses its signature string on every call. (The lookup by name is now a hash probe, so it no longer grows with the module's size; see [`FUNCTION_HANDLES.md`](../docs/FUNCTION_HANDLES.md).) Lua looks up a global by name too (`lua_getglobal`), but its strings are interned and the lookup is a hash probe. Wren and Janet hand the host a handle to a function, resolved once. A comparable EasyC API (look up an exported function once, then call it with the signature already parsed) is the obvious next step for hosts that call scripts often, such as one call per frame or per event.
+**Calls from C into scripts are now about 1.3–1.5 times slower than in the others, down from 2.5–3 times.** The EasyC host looks each function up once with `ec_find_function` and calls it with `ec_call_function`, as the Wren and Janet hosts do with their handles (see [`FUNCTION_HANDLES.md`](../docs/FUNCTION_HANDLES.md)). Before, `ec_call` found the function by name, by comparing it with every function of the module, and parsed its signature string on every call: 93.5 ns per call here, and 806 ns in a module of 203 functions. `ec_call` now finds the function through a hash index and no longer parses signatures, so hosts that keep calling by name gain too (about 62 ns, whatever the module's size).
