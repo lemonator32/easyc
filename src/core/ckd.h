@@ -56,7 +56,20 @@ static inline bool ec_ckd_mul_i64_portable(int64_t *r, int64_t a, int64_t b) {
     return ovf;
 }
 
+static inline bool ec_ckd_mul_u64_portable(uint64_t *r, uint64_t a, uint64_t b) {
+    *r = a * b;
+    return a != 0 && *r / a != b;
+}
+
 /* ---- dispatching wrappers ---------------------------------------------- */
+
+static inline bool ec_ckd_mul_u64(uint64_t *r, uint64_t a, uint64_t b) {
+#if EC_CKD_HAVE_BUILTINS
+    return __builtin_mul_overflow(a, b, r);
+#else
+    return ec_ckd_mul_u64_portable(r, a, b);
+#endif
+}
 
 static inline bool ec_ckd_add_size(size_t *r, size_t a, size_t b) {
 #if EC_CKD_HAVE_BUILTINS
