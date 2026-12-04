@@ -957,6 +957,230 @@ EC_TEST(api_imports_failed_init_retries) {
     ec_free(S);
 }
 
+/* ---- REPL sessions ---- */
+
+typedef struct EvalOut {
+    ec_Status st;
+    char      text[512]; /* "VALUE : TYPE", or "" */
+} EvalOut;
+
+static EvalOut eval(ec_Session *sess, const char *src) {
+    EvalOut o;
+    ec_EvalResult r;
+    o.st = ec_session_eval(sess, src, strlen(src), &r);
+    o.text[0] = '\0';
+    if (o.st == EC_OK && r.has_value)
+        snprintf(o.text, sizeof o.text, "%.*s : %s", (int)r.value_len, r.value, r.type);
+    return o;
+}
+
+#define EVAL_IS(sess, src, want)                                                          \
+    do {                                                                                  \
+        EvalOut o_ = eval((sess), (src));                                                 \
+        EC_CHECK_EQ_I(o_.st, EC_OK);                                                      \
+        EC_CHECK_STR(o_.text, (want));                                                    \
+    } while (0)
+
+EC_TEST(api_session_values) {
+    ec_State *S = ec_new(NULL);
+    ec_Session *sess;
+    if (!S) return;
+    sess = ec_session_new(S);
+    EC_CHECK(sess != NULL);
+    if (!sess) {
+        ec_free(S);
+        return;
+    }
+    EVAL_IS(sess, "1 + 2", "3 : int");
+    EVAL_IS(sess, "2.5 * 2;", "5.0 : double");
+    EVAL_IS(sess, "\"tab\\there \\\"q\\\"\"", "\"tab\\there \\\"q\\\"\" : string");
+    EVAL_IS(sess, "'x'", "'x' : char");
+    EVAL_IS(sess, "1 < 2", "true : bool");
+    EVAL_IS(sess, "(byte)200", "200 : byte");
+    EVAL_IS(sess, "struct V { int x; double y; };", "");
+    EVAL_IS(sess, "struct Line { V a; V b; string name; };", "");
+    EVAL_IS(sess, "Line l = { .a = { .x = 1 }, .b = { .y = 2.5 }, .name = \"L\" };", "");
+    EVAL_IS(sess, "l",
+            "Line{ .a = V{ .x = 1, .y = 0.0 }, .b = V{ .x = 0, .y = 2.5 }, .name = \"L\" } : Line");
+    EVAL_IS(sess, "int fixed[3] = {1, 2, 3};", "");
+    EVAL_IS(sess, "fixed", "{1, 2, 3} : int[3]");
+    EVAL_IS(sess, "fixed[1:]", "{2, 3} : int[]");
+    EVAL_IS(sess, "int dyn[..];", "");
+    EVAL_IS(sess, "array_push(dyn, 7); array_push(dyn, 8);", "");
+    EVAL_IS(sess, "dyn", "{7, 8} : int[..]");
+    EVAL_IS(sess, "enum Color { RED, GREEN = 5 };", "");
+    EVAL_IS(sess, "GREEN", "GREEN : Color");
+    EVAL_IS(sess, "struct Node { int v; Node *next; };", "");
+    EVAL_IS(sess, "Node *n = new Node{ .v = 1, .next = new Node{ .v = 2 } };", "");
+    EVAL_IS(sess, "n", "&Node{ .v = 1, .next = &Node{ .v = 2, .next = NULL } } : Node *");
+    EVAL_IS(sess, "n->next->next = n;", ""); /* assignments show nothing; cycles are cut */
+    {
+        EvalOut o = eval(sess, "n");
+        EC_CHECK_EQ_I(o.st, EC_OK);
+        EC_CHECK(strstr(o.text, "&...") != NULL);
+    }
+    EVAL_IS(sess, "typedef int (*Op)(int);", "");
+    EVAL_IS(sess, "Op op = NULL;", "");
+    EVAL_IS(sess, "op", "NULL : int (*)(int)");
+    EVAL_IS(sess, "int twice(int v) { return 2 * v; }", "");
+    EVAL_IS(sess, "op = twice;", "");
+    EVAL_IS(sess, "op", "&twice : int (*)(int)");
+    EVAL_IS(sess, "void nothing() {}", "");
+    EVAL_IS(sess, "nothing()", "");
+    ec_session_free(sess);
+    ec_free(S);
+}
+
+EC_TEST(api_session_layers) {
+    ec_State *S = ec_new(NULL);
+    ec_Session *sess;
+    char type[64];
+    if (!S) return;
+    sess = ec_session_new(S);
+    if (!sess) {
+        ec_free(S);
+        return;
+    }
+    /* Declarations persist; statements run; later declarations hide earlier ones. */
+    EVAL_IS(sess, "int x = 40;", "");
+    EVAL_IS(sess, "x += 2;", "");
+    EVAL_IS(sess, "x", "42 : int");
+    EVAL_IS(sess, "int f() { return x; }", "");
+    EVAL_IS(sess, "string x = \"now a string\";", "");
+    EVAL_IS(sess, "x", "\"now a string\" : string");
+    EVAL_IS(sess, "f()", "42 : int"); /* f keeps the x it was compiled with */
+    EVAL_IS(sess, "for (int i = 0; i < 3; i++) { if (i == 2) print(\"two\"); }", "");
+
+    /* Unfinished input. */
+    EC_CHECK_EQ_I(eval(sess, "int g() {").st, EC_INCOMPLETE);
+    EC_CHECK_EQ_I(eval(sess, "1 +").st, EC_INCOMPLETE);
+    EC_CHECK_EQ_I(eval(sess, "\"open").st, EC_INCOMPLETE);
+    EC_CHECK_EQ_I(eval(sess, "/* note").st, EC_INCOMPLETE);
+    EC_CHECK_EQ_I(eval(sess, "f(1,").st, EC_INCOMPLETE);
+    EVAL_IS(sess, "int g() {\n    return 7;\n}", "");
+    EVAL_IS(sess, "g()", "7 : int");
+    EVAL_IS(sess, "   ", "");
+
+    /* Errors: numbered from the input's first line, and nothing is kept. */
+    ec_clear_diagnostics(S);
+    EC_CHECK_EQ_I(eval(sess, "int y = 1;\nint z = y + \"s\";").st, EC_ERR_LOAD);
+    {
+        size_t n = 0;
+        const ec_Diagnostic *d = ec_diagnostics(S, &n);
+        EC_CHECK(n >= 1);
+        if (n >= 1) {
+            EC_CHECK_EQ_I(d[0].line, 2);
+            EC_CHECK(strncmp(d[0].file, "<input:", 7) == 0);
+        }
+    }
+    EC_CHECK_EQ_I(eval(sess, "y").st, EC_ERR_LOAD);
+    EC_CHECK(has_diag(S, "undeclared identifier 'y'"));
+    /* A declaration whose initializer fails is dropped. */
+    EC_CHECK_EQ_I(eval(sess, "int zero = 0;").st, EC_OK);
+    EC_CHECK_EQ_I(eval(sess, "int bad = 1 / zero;").st, EC_ERR_RUNTIME);
+    EC_CHECK_EQ_I(eval(sess, "bad").st, EC_ERR_LOAD);
+    EVAL_IS(sess, "zero + 1", "1 : int");
+    EC_CHECK_EQ_I(eval(sess, "1 / zero").st, EC_ERR_RUNTIME);
+
+    /* :type does not evaluate. */
+    EC_CHECK_EQ_I(ec_session_type(sess, "(double)g()", 11, type, sizeof type), EC_OK);
+    EC_CHECK_STR(type, "double");
+    EC_CHECK_EQ_I(ec_session_type(sess, "nope", 4, type, sizeof type), EC_ERR_LOAD);
+
+    /* The REPL helpers are not visible to ordinary scripts. */
+    {
+        ec_Module *m = NULL;
+        const char *src = "int main() { print(__repl_show(1)); return 0; }";
+        EC_CHECK_EQ_I(ec_load(S, "plain.ec", src, strlen(src), &m), EC_ERR_LOAD);
+        EC_CHECK(has_diag(S, "undeclared identifier '__repl_show'"));
+    }
+
+    ec_session_reset(sess);
+    EC_CHECK_EQ_I(eval(sess, "g()").st, EC_ERR_LOAD);
+    EVAL_IS(sess, "int g = 3;", ""); /* a fresh start */
+    EVAL_IS(sess, "g", "3 : int");
+    ec_session_free(sess);
+    ec_free(S);
+}
+
+EC_TEST(api_session_imports_and_load) {
+    static const FakeFile files[] = {
+        {"lib/shapes.ec", "export struct Box { int w; int h; };\n"
+                          "export int area(Box b) { return b.w * b.h; }\n"
+                          "int hidden() { return 1; }\n"},
+        {"tools.ec", "import \"lib/shapes\";\n"
+                     "int helper(int v) { return v + 1; }\n"
+                     "int loaded = helper(41);\n"
+                     "int main() { print(\"main must not run\"); return 0; }\n"},
+        {NULL, NULL}};
+    ec_Config cfg;
+    ec_State *S;
+    ec_Session *sess;
+    ec_config_init(&cfg);
+    cfg.read_file = fake_read;
+    cfg.free_file = fake_free;
+    cfg.file_ud = (void *)files;
+    S = ec_new(&cfg);
+    if (!S) return;
+    sess = ec_session_new(S);
+    if (!sess) {
+        ec_free(S);
+        return;
+    }
+    EVAL_IS(sess, "import \"lib/shapes\";", "");
+    EVAL_IS(sess, "area(Box{ .w = 2, .h = 3 })", "6 : int");
+    EC_CHECK_EQ_I(eval(sess, "hidden()").st, EC_ERR_LOAD);
+    /* :load makes all of a file's declarations visible, and its imports too. */
+    EC_CHECK_EQ_I(ec_session_load(sess, "tools.ec"), EC_OK);
+    EVAL_IS(sess, "helper(1) + loaded", "44 : int");
+    EVAL_IS(sess, "area(Box{ .w = 4, .h = 4 })", "16 : int");
+    EC_CHECK_EQ_I(ec_session_load(sess, "missing.ec"), EC_ERR_LOAD);
+    EC_CHECK(has_diag(S, "cannot read 'missing.ec'"));
+    ec_session_free(sess);
+    ec_free(S);
+}
+
+/* A yielding evaluation can be cancelled, and the session goes on. */
+EC_TEST(api_session_yield_cancel) {
+    ec_Config cfg;
+    ec_State *S;
+    ec_Session *sess;
+    ec_config_init(&cfg);
+    cfg.instruction_limit = 10000;
+    cfg.limit_mode = EC_LIMIT_YIELD;
+    S = ec_new(&cfg);
+    if (!S) return;
+    sess = ec_session_new(S);
+    if (!sess) {
+        ec_free(S);
+        return;
+    }
+    EVAL_IS(sess, "int n = 0;", "");
+    EC_CHECK_EQ_I(eval(sess, "while (true) n++;").st, EC_YIELD);
+    EC_CHECK_EQ_I(eval(sess, "n").st, EC_ERR_ARG); /* still suspended */
+    ec_cancel(S);
+    {
+        EvalOut o = eval(sess, "n > 0");
+        EC_CHECK_EQ_I(o.st, EC_OK);
+        EC_CHECK_STR(o.text, "true : bool");
+    }
+    /* A declaration whose initializer is cancelled runs it again when used. */
+    EC_CHECK_EQ_I(eval(sess, "int spin() { int i = 0; while (i < 1000000) i++; return i; }").st,
+                  EC_OK);
+    EC_CHECK_EQ_I(eval(sess, "int big = spin();").st, EC_YIELD);
+    ec_cancel(S);
+    {
+        EvalOut o = eval(sess, "big");
+        EC_CHECK_EQ_I(o.st, EC_YIELD);
+        while (o.st == EC_YIELD) o.st = ec_resume(S);
+        EC_CHECK_EQ_I(o.st, EC_OK);
+        ec_pop(S, ec_get_top(S));
+    }
+    EVAL_IS(sess, "big", "1000000 : int");
+    ec_session_free(sess);
+    ec_free(S);
+}
+
 EC_TEST(api_value_stack) {
     ec_State *S = ec_new(NULL);
     size_t len = 0;
@@ -1062,6 +1286,10 @@ static const ectest_case cases[] = {
     {"api_imports_virtual_files", api_imports_virtual_files},
     {"api_imports_shared_between_loads", api_imports_shared_between_loads},
     {"api_imports_failed_init_retries", api_imports_failed_init_retries},
+    {"api_session_values", api_session_values},
+    {"api_session_layers", api_session_layers},
+    {"api_session_imports_and_load", api_session_imports_and_load},
+    {"api_session_yield_cancel", api_session_yield_cancel},
     {"api_value_stack", api_value_stack},
     {"api_native_strings_and_gc", api_native_strings_and_gc},
 };

@@ -112,6 +112,43 @@ and their initializers run on the first call into any module that imports
 them. If an initializer fails, the files whose initializers did not finish
 run them again on the next call.
 
+## REPL sessions
+
+`easyc repl` is built on a session API that any host can use, for example
+to give its application a scripting console:
+
+```c
+ec_Session *sess = ec_session_new(S);
+ec_EvalResult r;
+ec_Status st = ec_session_eval(sess, line, strlen(line), &r);
+if (st == EC_INCOMPLETE) {
+    /* unbalanced brackets, an open string or comment, a trailing operator:
+       read another line and evaluate both together */
+} else if (st == EC_OK && r.has_value) {
+    printf("%.*s : %s\n", (int)r.value_len, r.value, r.type); /* 42 : int */
+}
+/* errors: ec_diagnostics() for load errors (named "<input:N>", lines
+   counted in the input), cfg.err for uncaught runtime errors */
+ec_session_free(sess);
+```
+
+An input is declarations (variables, functions, types, imports), statements,
+or one expression. Declarations stay visible to later inputs; statements
+and expressions run at once, and an expression's value is formatted with
+its type (`Point{ .x = 1, .y = 2 } : Point`; assignments show nothing). A
+later declaration of a name hides the earlier one for later inputs, but
+code compiled earlier keeps using the declaration it saw. Variables
+declared inside a statement input, such as a `for` loop, are local to it. A
+declaration whose initializer fails is dropped.
+
+`ec_session_type` gives an expression's type without evaluating it,
+`ec_session_load` brings in all of a file's declarations (exported or not;
+its `main` does not run), and `ec_session_reset` forgets everything
+declared so far. Each declaring input is a module of the state, which keeps
+it until `ec_free`. Session runs obey the state's limits; a run that yields
+returns `EC_YIELD` and must be finished with `ec_resume()` or `ec_cancel()`
+before the next input.
+
 ## What the host provides
 
 A host extends the language for its scripts with four kinds of

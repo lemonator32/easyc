@@ -30,6 +30,7 @@ typedef struct LoadFile {
     char       *owned;  /* read_file buffer, given back with free_file */
     size_t      owned_len;
     ec_Module  *reused; /* compiled by an earlier load */
+    int         layered; /* a REPL layer (front/ast.h) */
     ec_Prescan  scan;
     size_t     *imports; /* indices into the load's files, one per scan.imports */
     ec_Ast      ast;
@@ -42,6 +43,8 @@ typedef struct Loader {
     EC_VEC(LoadFile) files;
     int failed;
     int err; /* out of memory */
+    int syntax_error; /* the first file did not parse */
+    int line0;        /* number the first file's lines from 0 */
 } Loader;
 
 /* ---- paths ----------------------------------------------------------------------------- */
@@ -126,9 +129,11 @@ static size_t dir_len(const char *file) {
     return n > 0 ? n - 1 : 0;
 }
 
-/* Does the last component of path lack an extension? */
+/* Does the last component of path lack an extension? (Names in angle
+ * brackets, like the REPL's "<input:3>", are never files.) */
 static int needs_ext(const char *path) {
     const char *base = path, *p;
+    if (path[0] == '<') return 0;
     for (p = path; *p; p++)
         if (is_sep(*p)) base = p + 1;
     return strchr(base, '.') == NULL;
@@ -169,6 +174,7 @@ static long add_file(Loader *L, const char *file, const char *src, size_t len, c
     f.owned = owned;
     f.owned_len = len;
     f.reused = reused;
+    f.layered = reused && reused->layered;
     if (!f.file) {
         L->err = 1;
     } else {
@@ -276,7 +282,7 @@ static void collect(Loader *L) {
     for (fi = 0; fi < L->files.count && !L->err; fi++) {
         LoadFile *f = &L->files.items[fi];
         size_t k, n;
-        if (ec_prescan(L->arena, L->interns, f->file, f->src, f->len, &f->scan) != 0) {
+        if (ec_prescan(L->arena, L->interns, f->file, f->src, f->len, f->layered, &f->scan) != 0) {
             L->err = 1;
             return;
         }
@@ -318,8 +324,11 @@ static int parse_all(Loader *L, const ec_Ast *host) {
                 EC_VEC_PUSH(&S->alloc, &types, t->scan.types[j], &L->err);
         }
         if (ec_parse(L->arena, L->interns, &S->diags, f->file, f->src, f->len, host, types.items,
-                     types.count, &f->ast) != 0)
+                     types.count, fi == 0 && L->line0 ? 0 : 1, &f->ast) != 0) {
             ok = 0;
+            if (fi == 0) L->syntax_error = 1;
+        }
+        f->ast.layered = f->layered;
         for (k = 0; k < f->ast.ndecls; k++) f->ast.decls[k]->unit = (int)fi;
         f->ast.reused = f->reused != NULL;
         f->ast.module = f->reused;
@@ -341,7 +350,36 @@ static int parse_all(Loader *L, const ec_Ast *host) {
     return ok && !L->arena->oom ? 0 : -1;
 }
 
+/* The type name __repl_typeof gave in `export string __repl_run() { return
+ * __repl_typeof(...); }` (api/session.c). */
+static void find_typeof(const ec_Ast *ast, char *buf, size_t n) {
+    size_t i;
+    if (!buf || !n) return;
+    buf[0] = '\0';
+    for (i = 0; i < ast->ndecls; i++) {
+        const ec_Decl *d = ast->decls[i];
+        const ec_Stmt *body, *ret;
+        const ec_Expr *e;
+        if (d->kind != D_FUNC || strcmp(d->name, "__repl_run") != 0) continue;
+        body = d->u.func.body;
+        if (!body || body->kind != S_BLOCK || body->u.block.count == 0) continue;
+        ret = body->u.block.items[0];
+        if (ret->kind != S_RETURN || !ret->u.ret.value) continue;
+        e = ret->u.ret.value;
+        if (e->cv.kind == CV_STR) {
+            size_t k = e->cv.slen < n - 1 ? e->cv.slen : n - 1;
+            memcpy(buf, e->cv.s, k);
+            buf[k] = '\0';
+        }
+    }
+}
+
 ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec_Module **out) {
+    return ec_load_ex(S, name, src, len, 0, out, NULL, NULL, 0);
+}
+
+ec_Status ec_load_ex(ec_State *S, const char *name, const char *src, size_t len, int flags,
+                     ec_Module **out, int *syntax_error, char *type_buf, size_t type_n) {
     ec_Arena arena;
     ec_Interns interns;
     ec_Ast host;
@@ -352,9 +390,10 @@ ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec
     size_t *lens = NULL;
     ec_Status st = EC_OK;
     size_t errors_before, i, n;
-    int compiled = 0;
+    int compiled = 0, checked_only = 0;
 
     if (out) *out = NULL;
+    if (syntax_error) *syntax_error = 0;
     if (!S || (!src && len)) return EC_ERR_ARG;
     if (!name) name = "<input>";
     if (!src) src = "";
@@ -367,8 +406,10 @@ ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec
     L.S = S;
     L.arena = &arena;
     L.interns = &interns;
+    L.line0 = (flags & EC_LOAD_LINE0) != 0;
 
-    add_file(&L, name, src, len, NULL, NULL);
+    if (add_file(&L, name, src, len, NULL, NULL) == 0)
+        L.files.items[0].layered = (flags & EC_LOAD_LAYER) != 0;
     collect(&L);
     if (L.err) arena.oom = 1;
     n = L.files.count;
@@ -387,14 +428,20 @@ ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec
                 srcs[i] = L.files.items[i].src;
                 lens[i] = L.files.items[i].len;
             }
-            if (ec_check(&arena, &interns, &S->diags, &host, asts, n) == 0 && !arena.oom &&
-                ec_compile(S, &host, asts, n, srcs, lens, mods) == 0)
-                compiled = 1;
+            if (ec_check(&arena, &interns, &S->diags, &host, asts, n) == 0 && !arena.oom) {
+                if (flags & EC_LOAD_CHECK_ONLY) {
+                    find_typeof(asts[0], type_buf, type_n);
+                    checked_only = 1;
+                } else if (ec_compile(S, &host, asts, n, srcs, lens, mods) == 0) {
+                    compiled = 1;
+                }
+            }
         }
     }
-    if (arena.oom || (!compiled && S->alloc.limit_hit)) {
+    if (syntax_error) *syntax_error = L.syntax_error;
+    if (arena.oom || (!compiled && !checked_only && S->alloc.limit_hit)) {
         st = EC_ERR_MEMORY;
-    } else if (!compiled || S->diags.error_count > errors_before) {
+    } else if ((!compiled && !checked_only) || S->diags.error_count > errors_before) {
         st = EC_ERR_LOAD;
     }
 

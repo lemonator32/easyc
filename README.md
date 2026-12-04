@@ -8,7 +8,7 @@
 
 EasyC is aimed first at **scripting and extending native applications**: a statically typed, C-inspired language that C developers can embed without learning a radically different syntax such as Lua's. It is also meant for education and tinkering. The runtime and C API are designed together as first-class parts of the project; resource limits and host-provided functionality are part of that direction. EasyC is not meant to replace C, Go, or Rust.
 
-> **Project status:** EasyC is in early development. Milestones 1–4 are in place, and milestone 5 has begun with modules: the interpreter type-checks and runs programs with functions, primitive types, structs, enums, strings, fixed and dynamic arrays, slices, checked pointers, function pointers, `new`, `defer`, `try`/`catch`/`throw`, `goto`, and a basic standard library (math, strings, `StringBuilder`, parsing), with garbage collection and compile-time and runtime errors with source positions. Applications can embed the interpreter through the C API: register native functions, plain-data structs, handle and resource types, and constants; load scripts from strings or files; call exported script functions and receive callbacks; keep script values alive with references; exchange values; bound memory and instructions (with resumable yielding); and receive errors (see [`docs/EMBEDDING.md`](docs/EMBEDDING.md) and [`examples/robot`](examples/robot)). Programs can span several files with `import` and `export` (each file loads once per state, circular imports are allowed, and imports are found next to the importing file or through search paths, `easyc -I DIR`). Arenas and the REPL are not implemented yet. The specification is a draft proposal, and claims about usability, performance, and advantages over other embeddable languages remain unvalidated until they are measured.
+> **Project status:** EasyC is in early development. Milestones 1–4 are in place, and milestone 5 has begun with modules and the REPL: the interpreter type-checks and runs programs with functions, primitive types, structs, enums, strings, fixed and dynamic arrays, slices, checked pointers, function pointers, `new`, `defer`, `try`/`catch`/`throw`, `goto`, and a basic standard library (math, strings, `StringBuilder`, parsing), with garbage collection and compile-time and runtime errors with source positions. Applications can embed the interpreter through the C API: register native functions, plain-data structs, handle and resource types, and constants; load scripts from strings or files; call exported script functions and receive callbacks; keep script values alive with references; exchange values; bound memory and instructions (with resumable yielding); and receive errors (see [`docs/EMBEDDING.md`](docs/EMBEDDING.md) and [`examples/robot`](examples/robot)). Programs can span several files with `import` and `export` (each file loads once per state, circular imports are allowed, and imports are found next to the importing file or through search paths, `easyc -I DIR`). `easyc repl` evaluates declarations, statements and expressions interactively, showing each expression's value and type, and the same sessions are available to embedding hosts. Arenas are not implemented yet. The specification is a draft proposal, and claims about usability, performance, and advantages over other embeddable languages remain unvalidated until they are measured.
 
 ## What is kept from C, and what is different
 
@@ -130,6 +130,21 @@ ctest --preset linux-gcc
 ```
 
 On Windows, run the `windows-msvc` and `windows-clang-cl` presets from a Visual Studio Developer prompt. The WebAssembly presets need extra tools: `wasm-emscripten` needs `EMSDK` to be set, and `wasm-wasi` needs `WASI_SDK_PATH` to be set and `wasmtime` on `PATH`. Build output goes to `build/<preset>/`.
+
+To try the language interactively, run the REPL (`:help` lists its commands):
+
+```text
+$ build/linux-gcc/bin/easyc repl
+> struct Point { int x; int y; };
+> Point p = { .x = 1, .y = 2 };
+> p
+Point{ .x = 1, .y = 2 } : Point
+> int sq(int v) {
+...     return v * v;
+... }
+> sq(p.y + 10)
+144 : int
+```
 
 CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as errors and runs the test suite on each.
 

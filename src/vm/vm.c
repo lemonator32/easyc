@@ -600,6 +600,59 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *ar
     return st;
 }
 
+ec_Status ec_vm_init(ec_State *S, ec_Module *M) {
+    size_t entry_depth = S->nframes, need, i, base;
+    ec_Status st;
+    if (M->init_state != EC_INIT_NONE) return EC_OK;
+    base = entry_depth ? S->frames[entry_depth - 1].base +
+                             S->frames[entry_depth - 1].fn->frame_size
+                       : 0;
+    if (entry_depth == 0) {
+        S->has_error = 0;
+        S->budget = S->instruction_limit;
+    }
+    S->nested_err = 0;
+    S->nested_status = EC_OK;
+    S->initq.count = 0;
+    if (queue_inits(S, M, entry_depth) != 0) {
+        unqueue_inits(S, entry_depth);
+        return EC_ERR_MEMORY;
+    }
+    need = base + 1;
+    for (i = 0; i < S->initq.count; i++) {
+        const ec_Module *m = S->initq.items[i];
+        need += m->funcs[m->init_index].frame_size;
+    }
+    if (ensure_stack(S, need) != 0) {
+        unqueue_inits(S, entry_depth);
+        return EC_ERR_MEMORY;
+    }
+    /* M runs last, so its frame is at the bottom. */
+    for (i = S->initq.count; i-- > 0;) {
+        ec_Module *m = S->initq.items[i];
+        ec_Frame *fr = push_frame(S);
+        if (!fr) {
+            S->nframes = entry_depth;
+            unqueue_inits(S, entry_depth);
+            return EC_ERR_MEMORY;
+        }
+        fr->mod = m;
+        fr->fn = &m->funcs[m->init_index];
+        fr->pc = 0;
+        fr->base = base;
+        base += fr->fn->frame_size;
+    }
+    S->initq.count = 0;
+    st = execute(S, entry_depth, NULL, 0);
+    if (st != EC_OK && st != EC_YIELD) unqueue_inits(S, entry_depth);
+    return st;
+}
+
+void ec_vm_cancel(ec_State *S) {
+    S->nframes = 0;
+    unqueue_inits(S, 0);
+}
+
 ec_Status ec_vm_resume(ec_State *S, ec_Value *results, uint32_t nresults) {
     ec_Status st;
     if (!S->nframes) return EC_ERR_ARG;
@@ -1152,6 +1205,16 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
                 break;
             }
             if (ec_format_value(S, REG(1), A(2)) != 0) goto oom;
+            s = ec_str_new(S, S->scratch.items, S->scratch.count);
+            if (!s) goto oom;
+            REG(0).ref = s;
+            break;
+        }
+        case OP_SHOW: {
+            ec_String *s;
+            GC_CHECK();
+            S->scratch.count = 0;
+            if (ec_show_value(S, ec_str_data(fr->mod->strings[A(2)]), &REG(1)) != 0) goto oom;
             s = ec_str_new(S, S->scratch.items, S->scratch.count);
             if (!s) goto oom;
             REG(0).ref = s;

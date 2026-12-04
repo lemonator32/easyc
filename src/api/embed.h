@@ -43,6 +43,15 @@ void ec_set_last_error(ec_State *S, ec_Status st, const char *file, uint32_t lin
                        const char *msg, size_t msglen, int code, const char *trace,
                        size_t tracelen);
 
+/* ec_load with options (api/load.c): EC_LOAD_LAYER loads src as a REPL
+ * layer (front/ast.h); EC_LOAD_CHECK_ONLY checks without compiling and puts
+ * the type __repl_typeof found in type_buf (api/session.c); EC_LOAD_LINE0
+ * numbers src's lines from 0 (a generated first line). *syntax_error
+ * (may be NULL) is set if src itself did not parse. */
+enum { EC_LOAD_LAYER = 1, EC_LOAD_CHECK_ONLY = 2, EC_LOAD_LINE0 = 4 };
+ec_Status ec_load_ex(ec_State *S, const char *name, const char *src, size_t len, int flags,
+                     ec_Module **out, int *syntax_error, char *type_buf, size_t type_n);
+
 /* Free what the embedding API owns (called by ec_free). */
 void ec_embed_free(ec_State *S);
 

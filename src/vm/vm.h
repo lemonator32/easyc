@@ -29,6 +29,13 @@ typedef struct ec_Frame {
 ec_Status ec_vm_run(ec_State *S, ec_Module *m, uint32_t func, const ec_Value *args,
                     uint32_t nargs, ec_Value *results, uint32_t nresults);
 
+/* Run the global initializers of m and of the files it imports that have
+ * not run yet (EC_OK at once if m's have). */
+ec_Status ec_vm_init(ec_State *S, ec_Module *m);
+
+/* Abandon a suspended run: initializers it had not finished run again. */
+void ec_vm_cancel(ec_State *S);
+
 /* Continue a run that returned EC_YIELD, with a fresh budget. */
 ec_Status ec_vm_resume(ec_State *S, ec_Value *results, uint32_t nresults);
 
@@ -38,5 +45,7 @@ void ec_vm_free(ec_State *S);
 int  ec_format_print(ec_State *S, const ec_Fmt *f, const ec_Value *args);
 int  ec_format_value(ec_State *S, ec_Value v, int kind);
 const char *ec_kind_name(int kind);
+/* Append "TYPE\nVALUE" for the value at v, described by desc (vm/show.c). */
+int  ec_show_value(ec_State *S, const char *desc, const ec_Value *v);
 
 #endif /* EC_VM_VM_H */

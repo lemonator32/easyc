@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Exit codes (BSD sysexits). */
 enum {
@@ -36,7 +37,7 @@ static void usage(FILE *f) {
     fputs("usage: easyc <file.ec> [args...]          run a program\n"
           "       easyc run [options] <file.ec> [args...]\n"
           "       easyc check [options] <file.ec>   parse and type-check only\n"
-          "       easyc repl                        interactive session\n"
+          "       easyc repl [options]              interactive session (:help inside)\n"
           "       easyc --version | --help\n"
           "\n"
           "options:\n"
@@ -140,8 +141,9 @@ static void free_source(void *ud, char *data, size_t len) {
     free(data);
 }
 
-/* Print diagnostics with source snippets: `src` is the main file's; other
- * files (imports) are read again as needed. */
+/* Print diagnostics with source snippets: `src` is the main file's (with
+ * file NULL: the REPL input's); other files (imports) are read again as
+ * needed. */
 static void print_diagnostics(ec_State *S, const char *file, const char *main_src,
                               size_t main_len, int color) {
     char stack_buf[1024];
@@ -155,7 +157,9 @@ static void print_diagnostics(ec_State *S, const char *file, const char *main_sr
     for (i = 0; i < n; i++) {
         const char *src = main_src;
         size_t len = main_len, need;
-        if (d[i].file && strcmp(d[i].file, file) != 0) {
+        int mine = !d[i].file || (file ? strcmp(d[i].file, file) == 0
+                                       : strncmp(d[i].file, "<input:", 7) == 0);
+        if (!mine) {
             if (!other_file || strcmp(other_file, d[i].file) != 0) {
                 free(other);
                 other = NULL;
@@ -185,9 +189,52 @@ static void print_diagnostics(ec_State *S, const char *file, const char *main_sr
     ec_clear_diagnostics(S);
 }
 
+/* A state configured from the options, with the HOST_* constants declared.
+ * NULL (after a message) on failure. */
+static ec_State *new_state(const Options *opts) {
+    ec_Config cfg;
+    ec_State *S;
+    ec_config_init(&cfg);
+    cfg.memory_limit = opts->mem_limit;
+    cfg.instruction_limit = opts->max_instructions;
+    cfg.out = ec_host_write_stdout;
+    cfg.err = ec_host_write_stderr;
+    cfg.read_file = read_source;
+    cfg.free_file = free_source;
+    cfg.search_paths = opts->search;
+    cfg.nsearch_paths = opts->nsearch;
+
+    S = ec_new(&cfg);
+    if (!S) {
+        fputs("easyc: cannot create interpreter state (memory limit too small?)\n", stderr);
+        return NULL;
+    }
+
+    /* Scripts can tell which platform they run on: exactly one of these is true. */
+    if (ec_declare(S,
+#if defined(__wasi__) || defined(__EMSCRIPTEN__)
+                   "const bool HOST_WINDOWS = false; const bool HOST_MACOS = false;"
+                   "const bool HOST_LINUX = false; const bool HOST_WASM = true;"
+#elif defined(_WIN32)
+                   "const bool HOST_WINDOWS = true; const bool HOST_MACOS = false;"
+                   "const bool HOST_LINUX = false; const bool HOST_WASM = false;"
+#elif defined(__APPLE__)
+                   "const bool HOST_WINDOWS = false; const bool HOST_MACOS = true;"
+                   "const bool HOST_LINUX = false; const bool HOST_WASM = false;"
+#else
+                   "const bool HOST_WINDOWS = false; const bool HOST_MACOS = false;"
+                   "const bool HOST_LINUX = true; const bool HOST_WASM = false;"
+#endif
+                   ) != EC_OK) {
+        fputs("easyc: cannot create interpreter state (memory limit too small?)\n", stderr);
+        ec_free(S);
+        return NULL;
+    }
+    return S;
+}
+
 static int cmd_load(int argc, char **argv, int run) {
     Options o;
-    ec_Config cfg;
     ec_State *S;
     ec_Module *m = NULL;
     ec_Status st;
@@ -212,41 +259,8 @@ static int cmd_load(int argc, char **argv, int run) {
         return EXIT_NOINPUT;
     }
 
-    ec_config_init(&cfg);
-    cfg.memory_limit = o.mem_limit;
-    cfg.instruction_limit = o.max_instructions;
-    cfg.out = ec_host_write_stdout;
-    cfg.err = ec_host_write_stderr;
-    cfg.read_file = read_source;
-    cfg.free_file = free_source;
-    cfg.search_paths = o.search;
-    cfg.nsearch_paths = o.nsearch;
-
-    S = ec_new(&cfg);
+    S = new_state(&o);
     if (!S) {
-        fputs("easyc: cannot create interpreter state (memory limit too small?)\n", stderr);
-        free(src);
-        return EXIT_SOFTWARE;
-    }
-
-    /* Scripts can tell which platform they run on: exactly one of these is true. */
-    if (ec_declare(S,
-#if defined(__wasi__) || defined(__EMSCRIPTEN__)
-                   "const bool HOST_WINDOWS = false; const bool HOST_MACOS = false;"
-                   "const bool HOST_LINUX = false; const bool HOST_WASM = true;"
-#elif defined(_WIN32)
-                   "const bool HOST_WINDOWS = true; const bool HOST_MACOS = false;"
-                   "const bool HOST_LINUX = false; const bool HOST_WASM = false;"
-#elif defined(__APPLE__)
-                   "const bool HOST_WINDOWS = false; const bool HOST_MACOS = true;"
-                   "const bool HOST_LINUX = false; const bool HOST_WASM = false;"
-#else
-                   "const bool HOST_WINDOWS = false; const bool HOST_MACOS = false;"
-                   "const bool HOST_LINUX = true; const bool HOST_WASM = false;"
-#endif
-                   ) != EC_OK) {
-        fputs("easyc: cannot create interpreter state (memory limit too small?)\n", stderr);
-        ec_free(S);
         free(src);
         return EXIT_SOFTWARE;
     }
@@ -265,7 +279,10 @@ static int cmd_load(int argc, char **argv, int run) {
         int code = 0;
         /* argv[rest..argc) are the program's arguments. */
         ec_set_args(S, argc - rest, (const char *const *)(argv + rest));
+        ec_term_catch_interrupt(S);
+        ec_term_set_running(1);
         st = ec_run_main(S, m, &code);
+        ec_term_set_running(0);
         if (st == EC_ERR_RUNTIME || st == EC_ERR_LIMIT || st == EC_ERR_MEMORY) {
             /* The runtime already wrote the message and stack trace to the
              * error sink; the matching diagnostics would only repeat it. */
@@ -295,6 +312,228 @@ static int cmd_load(int argc, char **argv, int run) {
     return rc;
 }
 
+/* ---- repl -------------------------------------------------------------------------------- */
+
+typedef struct Line {
+    char  *data;
+    size_t len, cap;
+} Line;
+
+static int line_append(Line *l, const char *s, size_t n) {
+    if (l->len + n + 1 > l->cap) {
+        size_t ncap = l->cap ? l->cap : 256;
+        char *nd;
+        while (ncap < l->len + n + 1) ncap *= 2;
+        nd = (char *)realloc(l->data, ncap);
+        if (!nd) return -1;
+        l->data = nd;
+        l->cap = ncap;
+    }
+    memcpy(l->data + l->len, s, n);
+    l->len += n;
+    l->data[l->len] = '\0';
+    return 0;
+}
+
+/* Read one line (with its newline) into l. 0 at end of input, -1 if
+ * interrupted (Ctrl-C), 1 otherwise. */
+static int read_line(Line *l) {
+    char buf[1024];
+    l->len = 0;
+    for (;;) {
+        size_t n;
+        if (!fgets(buf, sizeof buf, stdin)) {
+            if (ec_term_take_sigint()) {
+                clearerr(stdin);
+                return -1;
+            }
+            return l->len ? 1 : 0;
+        }
+        n = strlen(buf);
+        if (line_append(l, buf, n) != 0) return 0;
+        if (n && buf[n - 1] == '\n') return 1;
+    }
+}
+
+static void repl_help(void) {
+    fputs("Enter declarations, statements or an expression; declarations stay visible\n"
+          "and an expression's value is shown with its type. Unfinished input (open\n"
+          "brackets, a trailing operator) continues on the next line.\n"
+          "\n"
+          "  :help            show this help\n"
+          "  :quit            leave (also Ctrl-D)\n"
+          "  :type EXPR       show the type of EXPR without evaluating it\n"
+          "  :load FILE       load FILE's declarations into the session\n"
+          "  :reset           forget everything declared so far\n"
+          "  :limits          show memory use and limits\n"
+          "  :time INPUT      evaluate INPUT and show how long it took\n"
+          "\n"
+          "Ctrl-C stops a running evaluation or discards unfinished input.\n",
+          stdout);
+}
+
+/* Report the outcome of one evaluation. */
+static void repl_report(ec_State *S, ec_Status st, const ec_EvalResult *r, const char *src,
+                        size_t len, int color) {
+    if (st == EC_ERR_RUNTIME || st == EC_ERR_LIMIT || st == EC_ERR_MEMORY) {
+        /* The runtime already wrote the message and trace to stderr. */
+        size_t n = 0, i;
+        const ec_Diagnostic *d = ec_diagnostics(S, &n);
+        int reported = 0;
+        for (i = 0; i < n; i++)
+            if (d[i].line != 0) reported = 1;
+        if (!reported) print_diagnostics(S, NULL, src, len, color);
+        ec_clear_diagnostics(S);
+        return;
+    }
+    print_diagnostics(S, NULL, src, len, color);
+    if (st == EC_OK && r && r->has_value) {
+        fwrite(r->value, 1, r->value_len, stdout);
+        printf(" : %s\n", r->type);
+    } else if (st != EC_OK && st != EC_ERR_LOAD) {
+        fprintf(stderr, "easyc: %s\n", ec_status_name(st));
+    }
+}
+
+static ec_Status repl_eval(ec_Session *sess, const char *src, size_t len, ec_EvalResult *r) {
+    ec_Status st;
+    ec_term_set_running(1);
+    st = ec_session_eval(sess, src, len, r);
+    ec_term_set_running(0);
+    return st;
+}
+
+static const char *skip_space(const char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    return s;
+}
+
+/* Run a meta-command. Returns 0 to stop the session. */
+static int repl_command(ec_State *S, ec_Session *sess, const Options *o, char *line, int color) {
+    char *cmd = line + 1, *arg;
+    size_t n = strlen(cmd);
+    while (n && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r' || cmd[n - 1] == ' ')) cmd[--n] = '\0';
+    arg = cmd;
+    while (*arg && *arg != ' ' && *arg != '\t') arg++;
+    if (*arg) *arg++ = '\0';
+    arg = (char *)skip_space(arg);
+
+    if (strcmp(cmd, "q") == 0 || strcmp(cmd, "quit") == 0 || strcmp(cmd, "exit") == 0) return 0;
+    if (strcmp(cmd, "h") == 0 || strcmp(cmd, "help") == 0 || strcmp(cmd, "?") == 0) {
+        repl_help();
+    } else if (strcmp(cmd, "type") == 0 || strcmp(cmd, "t") == 0) {
+        char type[256];
+        if (!*arg) {
+            fputs("usage: :type EXPR\n", stderr);
+        } else if (ec_session_type(sess, arg, strlen(arg), type, sizeof type) == EC_OK) {
+            printf("%s\n", type);
+        }
+        print_diagnostics(S, NULL, arg, strlen(arg), color);
+    } else if (strcmp(cmd, "load") == 0 || strcmp(cmd, "l") == 0) {
+        ec_Status st;
+        if (!*arg) {
+            fputs("usage: :load FILE\n", stderr);
+            return 1;
+        }
+        ec_term_set_running(1);
+        st = ec_session_load(sess, arg);
+        ec_term_set_running(0);
+        repl_report(S, st, NULL, NULL, 0, color);
+    } else if (strcmp(cmd, "reset") == 0) {
+        ec_session_reset(sess);
+        puts("session reset");
+    } else if (strcmp(cmd, "limits") == 0) {
+        printf("memory: %lu bytes in use, %lu peak", (unsigned long)ec_memory_used(S),
+               (unsigned long)ec_memory_peak(S));
+        if (o->mem_limit) printf(", limit %lu", (unsigned long)o->mem_limit);
+        printf("\ninstructions per evaluation: ");
+        if (o->max_instructions) printf("%llu\n", (unsigned long long)o->max_instructions);
+        else puts("unlimited");
+    } else if (strcmp(cmd, "time") == 0) {
+        ec_EvalResult r;
+        ec_Status st;
+        clock_t t0;
+        if (!*arg) {
+            fputs("usage: :time INPUT\n", stderr);
+            return 1;
+        }
+        t0 = clock();
+        st = repl_eval(sess, arg, strlen(arg), &r);
+        if (st == EC_INCOMPLETE) {
+            fputs("error: :time needs a complete input on one line\n", stderr);
+            return 1;
+        }
+        repl_report(S, st, &r, arg, strlen(arg), color);
+        printf("time: %.3f ms\n", (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC);
+    } else {
+        fprintf(stderr, "unknown command ':%s' (try :help)\n", cmd);
+    }
+    return 1;
+}
+
+static int cmd_repl(int argc, char **argv) {
+    Options o;
+    ec_State *S;
+    ec_Session *sess;
+    Line line = {NULL, 0, 0}, input = {NULL, 0, 0};
+    int tty = ec_term_stdin_tty(), color, rest = parse_options(argc, argv, &o);
+
+    if (rest < 0) return EXIT_USAGE;
+    if (o.file) {
+        fputs("easyc: repl takes no file (use :load FILE inside)\n", stderr);
+        return EXIT_USAGE;
+    }
+    S = new_state(&o);
+    if (!S) return EXIT_SOFTWARE;
+    sess = ec_session_new(S);
+    if (!sess) {
+        ec_free(S);
+        return EXIT_SOFTWARE;
+    }
+    color = o.color >= 0 ? o.color : ec_term_stderr_color();
+    ec_term_catch_interrupt(S);
+    if (tty) printf("EasyC %s - :help for help, :quit to leave\n", ec_version());
+
+    for (;;) {
+        int rd;
+        if (tty) {
+            fputs(input.len ? "... " : "> ", stdout);
+            fflush(stdout);
+        }
+        rd = read_line(&line);
+        if (rd < 0) { /* Ctrl-C: drop unfinished input */
+            if (tty) fputs("\n", stdout);
+            input.len = 0;
+            continue;
+        }
+        if (rd == 0) {
+            if (input.len) fputs("error: unfinished input at end of file\n", stderr);
+            if (tty) fputs("\n", stdout);
+            break;
+        }
+        if (!input.len && skip_space(line.data)[0] == ':') {
+            if (!repl_command(S, sess, &o, (char *)skip_space(line.data), color)) break;
+            fflush(stdout);
+            continue;
+        }
+        if (line_append(&input, line.data, line.len) != 0) break;
+        {
+            ec_EvalResult r;
+            ec_Status st = repl_eval(sess, input.data, input.len, &r);
+            if (st == EC_INCOMPLETE) continue;
+            repl_report(S, st, &r, input.data, input.len, color);
+            input.len = 0;
+            fflush(stdout);
+        }
+    }
+
+    free(line.data);
+    free(input.data);
+    ec_session_free(sess);
+    ec_free(S);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *cmd;
 
@@ -314,7 +553,8 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "run") == 0) return cmd_load(argc - 2, argv + 2, 1);
     if (strcmp(cmd, "check") == 0) return cmd_load(argc - 2, argv + 2, 0);
-    if (strcmp(cmd, "repl") == 0 || strcmp(cmd, "disasm") == 0) {
+    if (strcmp(cmd, "repl") == 0) return cmd_repl(argc - 2, argv + 2);
+    if (strcmp(cmd, "disasm") == 0) {
         fprintf(stderr, "easyc: '%s' is not implemented yet\n", cmd);
         return EXIT_SOFTWARE;
     }

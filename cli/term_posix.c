@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <unistd.h>
 
 int ec_term_stderr_color(void) {
@@ -13,4 +14,37 @@ int ec_term_stderr_color(void) {
     if (no_color && *no_color) return 0;
     if (term && strcmp(term, "dumb") == 0) return 0;
     return isatty(fileno(stderr));
+}
+
+int ec_term_stdin_tty(void) {
+    return isatty(fileno(stdin));
+}
+
+static ec_State *volatile int_state;
+static volatile sig_atomic_t int_running, int_seen;
+
+static void on_sigint(int sig) {
+    (void)sig;
+    if (int_running && int_state) ec_interrupt(int_state);
+    else int_seen = 1;
+}
+
+void ec_term_catch_interrupt(ec_State *S) {
+    struct sigaction sa;
+    int_state = S;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* no SA_RESTART: a pending read returns */
+    sigaction(SIGINT, &sa, NULL);
+}
+
+void ec_term_set_running(int on) {
+    int_running = on;
+}
+
+int ec_term_take_sigint(void) {
+    int seen = int_seen;
+    int_seen = 0;
+    return seen;
 }

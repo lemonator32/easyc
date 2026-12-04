@@ -10,14 +10,14 @@
 #include "front/intern.h"
 
 /* Parse `src` into *out. Nodes are allocated from `arena`. Errors go to
- * `diags`. `prelude` (may be NULL) is an already parsed AST, parsed with the
+ * `diags`. Lines are numbered from `first_line` (normally 1). `prelude` (may be NULL) is an already parsed AST, parsed with the
  * same interns, whose type names are visible in `src`, as are the `ntypes`
  * interned names in `types` (the types exported by imported files). Returns 0 if parsing succeeded without errors, -1 otherwise (the
  * partial AST is still usable for further checking). Out-of-memory sets
  * arena->oom. */
 int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const char *file,
              const char *src, size_t len, const ec_Ast *prelude, const char *const *types,
-             size_t ntypes, ec_Ast *out);
+             size_t ntypes, uint32_t first_line, ec_Ast *out);
 
 /* An `import "path";` found by ec_prescan: the decoded path (NUL-terminated)
  * and the span of the string literal. */
@@ -35,10 +35,10 @@ typedef struct ec_Prescan {
 } ec_Prescan;
 
 /* A quick lexical scan of a file's top level for module loading: what it
- * imports and which type names it exports (so files that import it can be
+ * imports and which type names it exports (every type name if all_exported) (so files that import it can be
  * parsed before it is). Errors are left for ec_parse to report. Returns -1
  * if out of memory. */
 int ec_prescan(ec_Arena *arena, ec_Interns *interns, const char *file, const char *src,
-               size_t len, ec_Prescan *out);
+               size_t len, int all_exported, ec_Prescan *out);
 
 #endif /* EC_FRONT_PARSER_H */

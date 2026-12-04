@@ -1195,6 +1195,23 @@ static void builtin_into(Comp *C, ec_Expr *e, int32_t dst) {
         EMIT(C, OP_NATIVE, e->u.call.native, base, e->type->kind == TY_VOID ? -1 : dst);
         return;
     }
+    case BI_REPL_SHOW: {
+        const ec_Type *t = args[0]->type;
+        const char *desc = e->u.call.show;
+        int32_t r;
+        if (t->kind == TY_VOID || !desc) { /* void, or an assignment */
+            expr_discard(C, args[0]);
+            r = -1;
+        } else {
+            r = alloc_slots(C, t->slots);
+            expr_into(C, args[0], r);
+        }
+        if (dst < 0) return;
+        set_pos(C, e);
+        if (r < 0) EMIT(C, OP_LOADS, dst, string_index(C, "void\n", 5));
+        else EMIT(C, OP_SHOW, dst, r, string_index(C, desc, strlen(desc)));
+        return;
+    }
     case BI_TO_STRING: {
         int32_t r = expr_reg(C, args[0]);
         if (dst < 0) return;
@@ -2020,6 +2037,7 @@ static ec_Module *new_module(ec_State *S, const ec_Ast *ast, uint32_t hslots, co
     M->src = ec_arena_strndup(&M->arena, src ? src : "", src ? srclen : 0);
     M->srclen = src ? srclen : 0;
     M->host_slots = hslots;
+    M->layered = ast->layered;
     M->nfuncs = nfuncs + 1;
     M->init_index = (int32_t)nfuncs;
     M->nglobals = nglobals;

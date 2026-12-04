@@ -97,6 +97,8 @@ typedef enum ec_Builtin {
     BI_WRAPPING_ADD, BI_WRAPPING_SUB, BI_WRAPPING_MUL,
     BI_FORMAT, BI_COPY, BI_ABS, BI_MIN, BI_MAX, BI_CLAMP,
     BI_SB_APPENDF,
+    BI_REPL_SHOW,   /* __repl_show(e): "TYPE\nVALUE" (REPL layers only, api/session.c) */
+    BI_REPL_TYPEOF, /* __repl_typeof(e): the type name of e, not evaluated (REPL layers only) */
     BI_NATIVE, /* a library function implemented in C (vm/stdlib.c) */
     BI__COUNT
 } ec_Builtin;
@@ -127,6 +129,7 @@ struct ec_Expr {
             int         native;  /* checker: BI_NATIVE / BI_HOST function index */
             ec_Sym     *func;    /* checker: direct call (NULL for calls through pointers) */
             struct ec_Fmt *fmt;  /* checker: parsed print format */
+            const char *show;    /* checker: BI_REPL_SHOW value descriptor (vm/show.c) */
         } call;
         struct {
             ec_Expr    *x;
@@ -275,6 +278,10 @@ typedef struct ec_Ast {
     size_t          nimports;
     int             reused;
     void           *module;
+    /* A REPL layer (api/session.c): every declaration is exported, and of
+     * the names its imports export, the last import's win (later layers
+     * shadow earlier ones) instead of being ambiguous. */
+    int             layered;
 } ec_Ast;
 
 #endif /* EC_FRONT_AST_H */

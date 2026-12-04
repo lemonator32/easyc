@@ -263,7 +263,7 @@ static void scan_add(ec_Arena *arena, ec_Interns *in, ec_PtrMap *all, ScanOut *o
 }
 
 static void scan_top(ec_Arena *arena, ec_Interns *in, const char *file, const char *src,
-                     size_t len, ec_PtrMap *all, ScanOut *out) {
+                     size_t len, ec_PtrMap *all, ScanOut *out, int all_exported) {
     ec_DiagList scratch;
     ec_Lexer L;
     ec_Token t;
@@ -273,7 +273,7 @@ static void scan_top(ec_Arena *arena, ec_Interns *in, const char *file, const ch
     ec_lex_init(&L, file, src, len, &scratch);
     t = ec_lex_next(&L);
     while (t.kind != TK_EOF) {
-        int was_export = exported;
+        int was_export = exported || all_exported;
         exported = 0;
         if (t.kind == TK_LBRACE) depth++;
         else if (t.kind == TK_RBRACE && depth > 0) depth--;
@@ -338,11 +338,11 @@ static void scan_top(ec_Arena *arena, ec_Interns *in, const char *file, const ch
 }
 
 int ec_prescan(ec_Arena *arena, ec_Interns *interns, const char *file, const char *src,
-               size_t len, ec_Prescan *out) {
+               size_t len, int all_exported, ec_Prescan *out) {
     ScanOut so;
     memset(&so, 0, sizeof so);
     memset(out, 0, sizeof *out);
-    scan_top(arena, interns, file, src, len, NULL, &so);
+    scan_top(arena, interns, file, src, len, NULL, &so, all_exported);
     if (so.err) arena->oom = 1;
     out->nimports = so.imports.count;
     if (so.imports.count)
@@ -1754,7 +1754,7 @@ static int parse_top_decl(Parser *P, DeclVec *out) {
 
 int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const char *file,
              const char *src, size_t len, const ec_Ast *prelude, const char *const *types,
-             size_t ntypes, ec_Ast *out) {
+             size_t ntypes, uint32_t first_line, ec_Ast *out) {
     Parser P;
     DeclVec decls = {NULL, 0, 0};
 
@@ -1794,9 +1794,10 @@ int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const cha
         for (i = 0; i < ntypes; i++)
             if (ec_ptrmap_put(&P.typenames, types[i], (void *)types[i]) != 0) arena->oom = 1;
     }
-    scan_top(arena, interns, file, src, len, &P.typenames, NULL);
+    scan_top(arena, interns, file, src, len, &P.typenames, NULL, 0);
 
     ec_lex_init(&P.lex, file, src, len, diags);
+    P.lex.cur.line = first_line;
     P.next = lex_skip_errors(&P);
     advance(&P);
 

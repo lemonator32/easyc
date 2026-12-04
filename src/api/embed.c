@@ -563,7 +563,7 @@ int ec_parse_host_decls(ec_State *S, ec_Arena *arena, ec_Interns *interns, ec_As
     for (i = 0; i < S->hostdecls.count && ok; i++) {
         const ec_HostDecl *hd = &S->hostdecls.items[i];
         ec_Ast part;
-        if (ec_parse(arena, interns, &S->diags, hd->file, hd->src, hd->len, out, NULL, 0,
+        if (ec_parse(arena, interns, &S->diags, hd->file, hd->src, hd->len, out, NULL, 0, 1,
                      &part) != 0 ||
             arena->oom) {
             ok = 0;
@@ -1292,7 +1292,7 @@ ec_Status ec_resume(ec_State *S) {
 void ec_cancel(ec_State *S) {
     if (!S || S->susp == SUSP_NONE || S->in_native) return;
     S->susp = SUSP_NONE;
-    S->nframes = 0;
+    ec_vm_cancel(S);
 }
 
 /* ---- files ------------------------------------------------------------------------------- */

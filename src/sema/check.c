@@ -269,6 +269,8 @@ static const struct {
     {"max", BI_MAX},
     {"clamp", BI_CLAMP},
     {"sb_appendf", BI_SB_APPENDF},
+    {"__repl_show", BI_REPL_SHOW},
+    {"__repl_typeof", BI_REPL_TYPEOF},
 };
 
 /* Reserved for later milestones; using them gives a clear message. */
@@ -456,6 +458,7 @@ static size_t edit_distance(const char *a, const char *b) {
 }
 
 static void consider(const char *name, const char *cand, const char **best, size_t *best_d) {
+    if (strncmp(cand, "__repl_", 7) == 0) return; /* internal to REPL layers */
     size_t d, limit;
     if (!cand || cand == name) return;
     d = edit_distance(name, cand);
@@ -2128,11 +2131,168 @@ static int check_index_arg(Checker *C, ec_Expr **ap, const char *what) {
     return 1;
 }
 
+/* ---- REPL value descriptors ------------------------------------------------------------ */
+
+/* __repl_show(e) formats e's value at run time from a descriptor of its type
+ * (vm/show.c), preceded by the type name and a newline:
+ *   scalars   a h i l (int8..long) y t u U (byte..ulong) f d b c s
+ *   enum      e N : (name = value ,)*
+ *   struct    { Name ; (field : D ,)* }   recursion: @k ; (the k-th enclosing struct, 0 = innermost)
+ *   arrays    [N] D (fixed)   [] D (slice)   [.] D (dynamic)
+ *   pointer   * D   (to a host handle type: o Name ;)
+ *   other     F (function pointer)  B (StringBuilder buffer)  v (void) */
+typedef EC_VEC(char) CharVec;
+
+static void desc_puts(Checker *C, CharVec *v, const char *str) {
+    size_t n = strlen(str);
+    EC_VEC_RESERVE(C->A, v, v->count + n + 1, &C->vec_err);
+    if (v->count + n + 1 > v->cap) return;
+    memcpy(v->items + v->count, str, n);
+    v->count += n;
+}
+
+static void describe(Checker *C, const ec_Type *t, CharVec *v, const ec_Type **stack,
+                     size_t depth) {
+    char num[32];
+    size_t i;
+    if (v->count > 60000 || depth >= 64) { /* absurd types: show as void */
+        desc_puts(C, v, "v");
+        return;
+    }
+    switch (t->kind) {
+    case TY_I8: desc_puts(C, v, "a"); return;
+    case TY_I16: desc_puts(C, v, "h"); return;
+    case TY_I32: desc_puts(C, v, "i"); return;
+    case TY_I64: desc_puts(C, v, "l"); return;
+    case TY_U8: desc_puts(C, v, "y"); return;
+    case TY_U16: desc_puts(C, v, "t"); return;
+    case TY_U32: desc_puts(C, v, "u"); return;
+    case TY_U64: desc_puts(C, v, "U"); return;
+    case TY_F32: desc_puts(C, v, "f"); return;
+    case TY_F64: desc_puts(C, v, "d"); return;
+    case TY_BOOL: desc_puts(C, v, "b"); return;
+    case TY_CHAR: desc_puts(C, v, "c"); return;
+    case TY_STRING: desc_puts(C, v, "s"); return;
+    case TY_FUNC: desc_puts(C, v, "F"); return;
+    case TY_SBUF: desc_puts(C, v, "B"); return;
+    case TY_ENUM:
+        snprintf(num, sizeof num, "e%u:", (unsigned)t->nmembers);
+        desc_puts(C, v, num);
+        for (i = 0; i < t->nmembers; i++) {
+            desc_puts(C, v, t->members[i]->name);
+            snprintf(num, sizeof num, "=%lld,", (long long)(int64_t)t->members[i]->cv.bits);
+            desc_puts(C, v, num);
+        }
+        return;
+    case TY_STRUCT:
+        if (t->opaque) {
+            desc_puts(C, v, "o");
+            desc_puts(C, v, t->name);
+            desc_puts(C, v, ";");
+            return;
+        }
+        for (i = depth; i-- > 0;) {
+            if (stack[i] == t) {
+                snprintf(num, sizeof num, "@%u;", (unsigned)(depth - 1 - i));
+                desc_puts(C, v, num);
+                return;
+            }
+        }
+        stack[depth] = t;
+        desc_puts(C, v, "{");
+        desc_puts(C, v, t->name);
+        desc_puts(C, v, ";");
+        for (i = 0; i < t->nfields; i++) {
+            desc_puts(C, v, t->fields[i].name);
+            desc_puts(C, v, ":");
+            describe(C, t->fields[i].type, v, stack, depth + 1);
+            desc_puts(C, v, ",");
+        }
+        desc_puts(C, v, "}");
+        return;
+    case TY_ARRAY:
+        snprintf(num, sizeof num, "[%u]", (unsigned)t->len);
+        desc_puts(C, v, num);
+        describe(C, t->elem, v, stack, depth);
+        return;
+    case TY_SLICE:
+        desc_puts(C, v, "[]");
+        describe(C, t->elem, v, stack, depth);
+        return;
+    case TY_DYNARRAY:
+        desc_puts(C, v, "[.]");
+        describe(C, t->elem, v, stack, depth);
+        return;
+    case TY_PTR:
+        desc_puts(C, v, "*");
+        describe(C, t->elem, v, stack, depth);
+        return;
+    default:
+        desc_puts(C, v, "v");
+        return;
+    }
+}
+
+/* The descriptor of type t, preceded by its name and a newline. */
+static const char *show_desc(Checker *C, const ec_Type *t) {
+    const ec_Type *stack[64];
+    CharVec v = {NULL, 0, 0};
+    TN n = tname(t);
+    char *out;
+    desc_puts(C, &v, n.s);
+    desc_puts(C, &v, "\n");
+    describe(C, t, &v, stack, 0);
+    out = (char *)alloc(C, v.count + 1);
+    if (out) {
+        if (v.count) memcpy(out, v.items, v.count);
+        out[v.count] = '\0';
+    }
+    EC_VEC_FREE(C->A, &v);
+    return out;
+}
+
+static ec_Type *check_repl_builtin(Checker *C, ec_Expr *e, ec_Builtin b, const char *name) {
+    ec_Expr **args = e->u.call.args;
+    ec_Type *t;
+    if (!C->unit || !C->unit->ast->layered) {
+        error_at(C, e->u.call.callee->span, "undeclared identifier '%s'", name);
+        return set_type(e, err_ty(C));
+    }
+    if (!check_args_count(C, e, name, 1, 1)) return set_type(e, err_ty(C));
+    t = check_expr(C, &args[0]);
+    if (is_err(t)) return set_type(e, err_ty(C));
+    if (t->kind != TY_VOID) {
+        default_type(C, &args[0]);
+        t = args[0]->type;
+    }
+    if (t->kind == TY_NULL) t = ty(C, TY_VOID); /* show NULL as nothing special */
+    if (b == BI_REPL_TYPEOF) {
+        TN n = tname(t);
+        size_t len = strlen(n.s);
+        char *str = (char *)alloc(C, len + 1);
+        if (!str) return set_type(e, err_ty(C));
+        memcpy(str, n.s, len + 1);
+        e->cv.kind = CV_STR;
+        e->cv.s = str;
+        e->cv.slen = len;
+        return set_type(e, ty(C, TY_STRING));
+    }
+    if (args[0]->kind == E_ASSIGN || args[0]->kind == E_INCDEC) {
+        e->u.call.show = NULL; /* run for its effect: nothing to show */
+        return set_type(e, ty(C, TY_STRING));
+    }
+    e->u.call.show = show_desc(C, t);
+    if (!e->u.call.show) return set_type(e, err_ty(C));
+    return set_type(e, ty(C, TY_STRING));
+}
+
 static ec_Type *check_builtin_call(Checker *C, ec_Expr *e, ec_Builtin b, const char *name) {
     ec_Expr **args = e->u.call.args;
     ec_Type *t;
     e->u.call.builtin = b;
     switch (b) {
+    case BI_REPL_SHOW: case BI_REPL_TYPEOF:
+        return check_repl_builtin(C, e, b, name);
     case BI_PRINT:
         return check_format_call(C, e, 0, "print", ty(C, TY_VOID));
     case BI_FORMAT:
@@ -3573,7 +3733,7 @@ static void declare_decls(Checker *C, ec_Ast *ast) {
                     if (!m) return;
                     m->type = t;
                     m->from_host = d->is_host;
-                    m->exported = d->is_export;
+                    m->exported = d->is_export || (C->unit && C->unit->ast->layered);
                     it->sym = m;
                     t->members[j] = m;
                     declare_global(C, it->name, it->name_span, m);
@@ -3590,7 +3750,7 @@ static void declare_decls(Checker *C, ec_Ast *ast) {
         if (!s) return;
         s->decl = d;
         s->from_host = d->is_host;
-        s->exported = d->is_export;
+        s->exported = d->is_export || (C->unit && C->unit->ast->layered);
         d->sym = s;
         declare_global(C, d->name, d->name_span, s);
     }
@@ -3598,16 +3758,18 @@ static void declare_decls(Checker *C, ec_Ast *ast) {
 
 /* The names a file imports: the exports of each file it imports. */
 static void import_names(Checker *C, Unit *u) {
-    size_t i, j, k;
-    for (i = 0; i < u->ast->nimports; i++) {
-        const ec_Ast *from = u->ast->imports[i];
+    size_t i, j, k, n = u->ast->nimports;
+    for (i = 0; i < n; i++) {
+        /* REPL layers: the last import's names win (they are added first) */
+        size_t at = u->ast->layered ? n - 1 - i : i;
+        const ec_Ast *from = u->ast->imports[at];
         const Unit *t = NULL;
         for (k = 0; k < C->nunits; k++)
             if (C->units[k].ast == from) t = &C->units[k];
         if (!t || t == u) continue;
-        for (k = 0; k < i; k++)
+        for (k = 0; k < n; k++)
             if (u->ast->imports[k] == from) break;
-        if (k < i) continue; /* imported twice */
+        if (k != at) continue; /* imported twice: only the first counts */
         for (j = 0; j < t->own.cap; j++) {
             ec_Sym *s = (ec_Sym *)t->own.vals[j];
             ec_Sym *prev;
@@ -3615,7 +3777,7 @@ static void import_names(Checker *C, Unit *u) {
             prev = (ec_Sym *)ec_ptrmap_get(&u->imported, s->name);
             if (!prev) {
                 if (ec_ptrmap_put(&u->imported, s->name, s) != 0) C->arena->oom = 1;
-            } else if (prev != s && !prev->ambig_a) {
+            } else if (prev != s && !prev->ambig_a && !u->ast->layered) {
                 ec_Span none;
                 ec_Sym *amb;
                 memset(&none, 0, sizeof none);

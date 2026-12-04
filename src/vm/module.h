@@ -85,6 +85,7 @@ struct ec_Module {
     uint32_t          nglobals;
     int32_t           globals_layout;
     uint32_t          host_slots; /* the host's globals come first (api/embed.c) */
+    int               layered;    /* a REPL layer (front/ast.h) */
     int               init_state; /* EC_INIT_* */
     size_t            init_depth; /* frame depth of the run that queued its initializers */
 };

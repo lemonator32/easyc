@@ -82,12 +82,14 @@ set(EC_LIB_SOURCES
     src/compile/xsig.c
     src/vm/object.c
     src/vm/format.c
+    src/vm/show.c
     src/vm/gc.c
     src/vm/stdlib.c
     src/vm/vm.c
     src/api/easyc.c
     src/api/embed.c
-    src/api/load.c)
+    src/api/load.c
+    src/api/session.c)
 
 # The runtime uses <math.h>; some platforms keep it in a separate libm.
 include(CheckLibraryExists)
@@ -270,6 +272,14 @@ if(EC_BUILD_TESTS)
             COMMAND easyc_cli check --no-color ${PROJECT_SOURCE_DIR}/tests/cli/import_error.ec)
         set_tests_properties(cli/import-error PROPERTIES
             PASS_REGULAR_EXPRESSION "bad_lib\\.ec:2:12: error: undeclared identifier 'missing_name'\n.*return missing_name;")
+
+        # The REPL reads standard input; without a terminal it prints no prompts.
+        add_test(NAME cli/repl
+            COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:easyc_cli> -DARGS=repl\;--no-color
+                    -DINPUT=${PROJECT_SOURCE_DIR}/tests/cli/repl_session.txt
+                    -P ${PROJECT_SOURCE_DIR}/tests/cli/run_with_input.cmake)
+        set_tests_properties(cli/repl PROPERTIES
+            PASS_REGULAR_EXPRESSION "42 : int\nPoint{ \\.x = 1, \\.y = 2 } : Point\n1600 : int\nbool\nprinted 9\n.*undeclared identifier 'undefined_name'.*unknown command ':nonsense'[^\n]*\nexit: 0")
 
         add_test(NAME cli/instruction-limit
             COMMAND easyc_cli run --max-instructions=1000 ${PROJECT_SOURCE_DIR}/tests/cli/forever.ec)

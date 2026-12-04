@@ -188,7 +188,7 @@ Decisions taken in spec v0.3 (traditional syntax, mixed memory management, no po
 
 1. **Embedding API spec section.** Spec §10 describes the workflow and capabilities. The concrete API in §4.3 above is a proposal that still needs to become a precise spec section and be tested against the example host.
 2. **Output sink:** what `print` writes to (assumed: a host callback), and whether I/O functions exist in sandboxed mode.
-3. **REPL semantics** (redefinition and shadowing) aren't covered by the "declarations only at top level" rule. Either document the layering approach or say that REPLs are outside the spec.
+3. **REPL semantics** (redefinition and shadowing) aren't covered by the "declarations only at top level" rule. *Settled:* the layering approach of §6, documented for hosts in `docs/EMBEDDING.md` (REPL sessions). A later declaration hides an earlier one for later inputs, while code compiled earlier keeps the declaration it saw; declarations inside a statement input are local to it.
 4. **Syntax spellings that depart from C** (spec §1.3): `T name[..]` for dynamic arrays, `new` / `new(arena)`, `import` / `export`, `a[i:j]` slicing, `for (T x : e)`, and the restricted declarator subset (no arrays of arrays or pointers to arrays). Review each for C-developer familiarity; do not change syntax solely for superficial resemblance.
 5. **Struct/enum conventions:** global enum members and the `struct` name used as a type without the keyword differ from classic C. Confirm both.
 6. **Arena design:** how the collector treats arena contents, whether arena pointers can be stored in GC objects, and the generation-check cost (§4.1).

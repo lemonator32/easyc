@@ -76,7 +76,8 @@
     X(FMT, 4)      /* d fmt base nargs: format into a new string */                        \
     X(SBFMT, 4)    /* p fmt base nargs: append formatted text to the StringBuilder *p */   \
     X(ABS, 3)      /* d a k (checked) */                                                   \
-    X(MIN, 4) X(MAX, 4) /* d a b k */
+    X(MIN, 4) X(MAX, 4) /* d a b k */                                                       \
+    X(SHOW, 3)     /* d base desc: "TYPE\nVALUE" of the value at base (vm/show.c) */
 
 typedef enum ec_Op {
 #define X(name, n) OP_##name,

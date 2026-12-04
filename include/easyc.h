@@ -395,6 +395,58 @@ typedef struct ec_ErrorInfo {
 
 EC_API const ec_ErrorInfo *ec_last_error(const ec_State *S);
 
+/* ---- REPL sessions ------------------------------------------------------------
+ *
+ * A session evaluates EasyC one input at a time, as `easyc repl` does. An
+ * input is either declarations (variables, functions, types, imports),
+ * which stay visible to later inputs, or statements, or one expression,
+ * which run at once. An expression's value is reported with its type.
+ * A later declaration of a name hides the earlier one for later inputs;
+ * code compiled earlier keeps using the declaration it saw. Variables
+ * declared inside a statement input are local to that input.
+ *
+ * Output (print) goes to cfg.out and uncaught errors to cfg.err, as for
+ * any run; load errors are in ec_diagnostics(), named "<input:N>" with
+ * lines counted from 1 in the input. Inputs are modules of the state
+ * (ec_load), so they stay in memory until ec_free, also after
+ * ec_session_reset.
+ */
+typedef struct ec_Session ec_Session;
+
+typedef struct ec_EvalResult {
+    int         has_value; /* the input was an expression of a non-void type (not an
+                              assignment or ++/--) */
+    const char *type;      /* its type ("int", "Point", "int[]") */
+    const char *value;     /* its value: 42, "text", Point{ .x = 1, .y = 2 } */
+    size_t      value_len;
+} ec_EvalResult; /* the strings belong to the session, until its next call */
+
+EC_API ec_Session *ec_session_new(ec_State *S); /* NULL if out of memory */
+EC_API void        ec_session_free(ec_Session *sess);
+
+/* Evaluate one input. Returns EC_INCOMPLETE (doing nothing) if the input
+ * cannot be complete yet: unbalanced brackets, an unterminated string,
+ * character or comment, or a trailing operator; read another line and
+ * call again with both. Otherwise like ec_load (EC_ERR_LOAD) followed by
+ * a run (EC_ERR_RUNTIME, ...). If the run yields (EC_LIMIT_YIELD),
+ * EC_YIELD is returned: finish it with ec_resume() or ec_cancel() before
+ * the next input; its value is not reported. out may be NULL. */
+EC_API ec_Status ec_session_eval(ec_Session *sess, const char *src, size_t len,
+                                 ec_EvalResult *out);
+
+/* The type of an expression, without evaluating it, as a NUL-terminated
+ * name in buf (snprintf semantics). EC_ERR_LOAD if it does not check. */
+EC_API ec_Status ec_session_type(ec_Session *sess, const char *expr, size_t len, char *buf,
+                                 size_t buf_size);
+
+/* Load a file (through cfg.read_file) into the session: all its top-level
+ * declarations become visible to later inputs, exported or not, and its
+ * global initializers run. Its main does not run. */
+EC_API ec_Status ec_session_load(ec_Session *sess, const char *path);
+
+/* Forget every declaration made so far (later inputs start empty). */
+EC_API void ec_session_reset(ec_Session *sess);
+
 #ifdef __cplusplus
 }
 #endif

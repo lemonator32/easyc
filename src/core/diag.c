@@ -30,6 +30,15 @@ void ec_diag_free(ec_DiagList *L) {
     L->cap = 0;
 }
 
+void ec_diag_truncate(ec_DiagList *L, size_t count) {
+    while (L->count > count) {
+        ec_Diagnostic *d = &L->items[--L->count];
+        if (d->severity == EC_SEV_ERROR) L->error_count--;
+        ec_mem_free_str(L->A, (char *)d->file);
+        ec_mem_free_str(L->A, (char *)d->message);
+    }
+}
+
 static char *format_message(ec_Alloc *A, const char *fmt, va_list ap) {
     va_list ap2;
     int n;

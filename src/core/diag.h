@@ -36,6 +36,9 @@ int ec_diag_add(ec_DiagList *L, ec_Severity sev, const char *file, uint32_t line
 int ec_diag_addv(ec_DiagList *L, ec_Severity sev, const char *file, uint32_t line, uint32_t col,
                  uint32_t end_line, uint32_t end_col, const char *fmt, va_list ap);
 
+/* Drop the diagnostics after the first `count`. */
+void ec_diag_truncate(ec_DiagList *L, size_t count);
+
 /* Implementation of the public ec_diagnostic_format(). */
 size_t ec_diag_format(const ec_Diagnostic *d, const char *src, size_t src_len, unsigned flags,
                       char *buf, size_t buf_size);
