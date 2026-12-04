@@ -66,6 +66,8 @@ typedef struct Checker {
     ec_Type     *sb_ty;       /* struct StringBuilder */
     ec_PtrMap    globals;     /* interned name -> ec_Sym */
     ec_PtrMap    builtins;    /* built-in functions, types and constants (hidden by globals) */
+    const ec_HostSig *host;   /* functions registered by the host */
+    size_t       nhost;
 
     EC_VEC(LocalEntry) locals;
     EC_VEC(size_t)     scopes;  /* locals.count at each scope start */
@@ -277,6 +279,18 @@ static ec_Type *builtin_struct(Checker *C, const char *name, const char *const *
     return t;
 }
 
+int ec_check_is_builtin(const char *name) {
+    static const char *const others[] = {"error", "StringBuilder", "M_PI", "M_E"};
+    size_t i;
+    for (i = 0; i < sizeof builtin_funcs / sizeof builtin_funcs[0]; i++)
+        if (strcmp(builtin_funcs[i].name, name) == 0) return 1;
+    for (i = 0; i < ec_nnatives; i++)
+        if (strcmp(ec_natives[i].name, name) == 0) return 1;
+    for (i = 0; i < sizeof others / sizeof others[0]; i++)
+        if (strcmp(others[i], name) == 0) return 1;
+    return 0;
+}
+
 static void declare_builtins(Checker *C) {
     size_t i;
     for (i = 0; i < sizeof builtin_funcs / sizeof builtin_funcs[0]; i++) {
@@ -288,6 +302,12 @@ static void declare_builtins(Checker *C) {
         ec_Sym *s = put_builtin(C, SYM_BUILTIN, ec_natives[i].name);
         if (!s) return;
         s->builtin = BI_NATIVE;
+        s->native = (int)i;
+    }
+    for (i = 0; i < C->nhost; i++) {
+        ec_Sym *s = put_builtin(C, SYM_BUILTIN, C->host[i].name);
+        if (!s) return;
+        s->builtin = BI_HOST;
         s->native = (int)i;
     }
     {
@@ -1890,8 +1910,15 @@ static ec_Type *sig_type(Checker *C, char c) {
     switch (c) {
     case 'v': return ty(C, TY_VOID);
     case 'b': return ty(C, TY_BOOL);
+    case 'a': return ty(C, TY_I8);
+    case 'h': return ty(C, TY_I16);
     case 'i': return ty(C, TY_I32);
     case 'l': return ty(C, TY_I64);
+    case 'y': return ty(C, TY_U8);
+    case 't': return ty(C, TY_U16);
+    case 'u': return ty(C, TY_U32);
+    case 'U': return ty(C, TY_U64);
+    case 'f': return ty(C, TY_F32);
     case 'd': return ty(C, TY_F64);
     case 'c': return ty(C, TY_CHAR);
     case 's': return ty(C, TY_STRING);
@@ -1913,7 +1940,7 @@ static ec_Type *sig_type(Checker *C, char c) {
 }
 
 static ec_Type *check_native_call(Checker *C, ec_Expr *e, int idx, const char *name) {
-    const char *sig = ec_natives[idx].sig;
+    const char *sig = e->u.call.builtin == BI_HOST ? C->host[idx].sig : ec_natives[idx].sig;
     ec_Type *ret = sig_type(C, sig[0]);
     size_t np = strlen(sig) - 3, i; /* "R(" ... ")" */
     e->u.call.native = idx;
@@ -2011,7 +2038,7 @@ static ec_Type *check_builtin_call(Checker *C, ec_Expr *e, ec_Builtin b, const c
             return set_type(e, err_ty(C));
         }
         return check_format_call(C, e, 1, "sb_appendf", ty(C, TY_VOID));
-    case BI_NATIVE:
+    case BI_NATIVE: case BI_HOST:
         return set_type(e, err_ty(C)); /* handled by check_native_call */
     case BI_COPY: {
         ec_Type *dt, *st;
@@ -2153,8 +2180,8 @@ static ec_Type *check_call(Checker *C, ec_Expr *e) {
     }
     callee->u.ident.sym = s;
     if (s->kind == SYM_BUILTIN) {
-        if (s->builtin == BI_NATIVE) {
-            e->u.call.builtin = BI_NATIVE;
+        if (s->builtin == BI_NATIVE || s->builtin == BI_HOST) {
+            e->u.call.builtin = s->builtin;
             return check_native_call(C, e, s->native, s->name);
         }
         return check_builtin_call(C, e, s->builtin, s->name);
@@ -3354,6 +3381,7 @@ static int reserved_builtin(const ec_Sym *b) {
     if (b->kind != SYM_BUILTIN) return 0;
     switch (b->builtin) {
     case BI_NATIVE: case BI_ABS: case BI_MIN: case BI_MAX: case BI_CLAMP: return 0;
+    case BI_HOST: return 1;
     default: return 1;
     }
 }
@@ -3362,8 +3390,13 @@ static void declare_global(Checker *C, const char *name, ec_Span sp, ec_Sym *s) 
     ec_Sym *prev = (ec_Sym *)ec_ptrmap_get(&C->globals, name);
     ec_Sym *b = (ec_Sym *)ec_ptrmap_get(&C->builtins, name);
     if (b && reserved_builtin(b)) {
-        error_at(C, sp, "'%s' is a built-in %s and cannot be redefined", name,
-                 b->kind == SYM_TYPE ? "type" : "function");
+        if (b->kind == SYM_BUILTIN && b->builtin == BI_HOST)
+            error_at(C, sp, "'%s' is a function provided by the host application and cannot be "
+                            "redefined",
+                     name);
+        else
+            error_at(C, sp, "'%s' is a built-in %s and cannot be redefined", name,
+                     b->kind == SYM_TYPE ? "type" : "function");
         return;
     }
     if (prev) {
@@ -3529,11 +3562,14 @@ static void check_function(Checker *C, ec_Decl *d) {
     C->cur_ret = NULL;
 }
 
-int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *ast) {
+int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *ast,
+             const ec_HostSig *host, size_t nhost) {
     Checker C;
     size_t i;
 
     memset(&C, 0, sizeof C);
+    C.host = host;
+    C.nhost = nhost;
     C.arena = arena;
     C.A = arena->A;
     C.in = interns;

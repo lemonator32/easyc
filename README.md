@@ -8,7 +8,7 @@
 
 EasyC is aimed first at **scripting and extending native applications**: a statically typed, C-inspired language that C developers can embed without learning a radically different syntax such as Lua's. It is also meant for education and tinkering. The runtime and C API are designed together as first-class parts of the project; resource limits and host-provided functionality are part of that direction. EasyC is not meant to replace C, Go, or Rust.
 
-> **Project status:** EasyC is in early development. Milestones 1 and 2 are in place: the interpreter type-checks and runs single-file programs with functions, primitive types, structs, enums, strings, fixed and dynamic arrays, slices, checked pointers, function pointers, `new`, `defer`, `try`/`catch`/`throw`, `goto`, and a basic standard library (math, strings, `StringBuilder`, parsing), with garbage collection and compile-time and runtime errors with source positions. Arenas, modules, and the host binding API are not implemented yet. The specification is a draft proposal, and claims about usability, performance, and advantages over other embeddable languages are unvalidated until a runnable interpreter and a small embedded host example exist.
+> **Project status:** EasyC is in early development. Milestones 1–3 are in place: the interpreter type-checks and runs single-file programs with functions, primitive types, structs, enums, strings, fixed and dynamic arrays, slices, checked pointers, function pointers, `new`, `defer`, `try`/`catch`/`throw`, `goto`, and a basic standard library (math, strings, `StringBuilder`, parsing), with garbage collection and compile-time and runtime errors with source positions. Applications can embed the interpreter through the C API: register native functions, load scripts from strings or files, call exported script functions, exchange values, and receive errors (see [`docs/EMBEDDING.md`](docs/EMBEDDING.md) and [`examples/robot`](examples/robot)). Arenas, modules, native types and resources, and script callbacks are not implemented yet. The specification is a draft proposal, and claims about usability, performance, and advantages over other embeddable languages remain unvalidated until they are measured.
 
 ## What is kept from C, and what is different
 
@@ -57,18 +57,27 @@ int main() {
 }
 ```
 
-A host application embeds the same runtime through the C API (draft sketch):
+A host application embeds the same runtime through the C API:
 
 ```c
-ec_State *S = ec_new(NULL);
+static ec_Status native_print_message(ec_State *S, void *ud) {
+    printf("%s\n", ec_to_string(S, 0, NULL));   /* argument 0 */
+    return EC_OK;
+}
+
+ec_State *S = ec_new(&cfg);                     /* cfg.read_file loads script files */
 ec_register_native(S, "void print_message(string msg)", native_print_message, NULL);
 
 ec_Module *m;
 if (ec_load_file(S, "script.ec", &m) == EC_OK) {
-    ec_run_main(S, m, NULL);
+    ec_push_int(S, 42);
+    if (ec_call(S, m, "on_event", 1) == EC_ERR_RUNTIME)  /* export void on_event(int id) */
+        fprintf(stderr, "%s\n", ec_last_error(S)->message);
 }
 ec_free(S);
 ```
+
+See [`docs/EMBEDDING.md`](docs/EMBEDDING.md) for the full guide.
 
 ## Language specification
 
@@ -134,6 +143,7 @@ CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as err
 │   ├── api/            # implementation of easyc.h
 │   └── host/           # optional desktop helpers: file loading, stdio
 ├── cli/                # the easyc command-line tool
+├── examples/robot/     # a small application embedding EasyC
 ├── tests/
 │   ├── unit/           # internal unit tests
 │   ├── api/            # public API tests
@@ -141,6 +151,7 @@ CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as err
 │   └── lang/           # golden .ec tests
 ├── .github/workflows/ # CI matrix: every preset, warnings as errors
 ├── docs/
+│   ├── EMBEDDING.md    # guide to the C API
 │   ├── EasyC Language Specification.md
 │   └── IMPLEMENTATION_PLAN.md
 ├── CMakeLists.txt

@@ -64,6 +64,12 @@ typedef void *(*ec_AllocFn)(void *ud, void *ptr, size_t old_size, size_t new_siz
 /* Output sink: receives raw UTF-8 bytes (not NUL-terminated). */
 typedef void (*ec_WriteFn)(void *ud, const char *data, size_t len);
 
+/* Read a whole source file. On success store a buffer and its length and
+ * return 0; return nonzero if the file cannot be read. EasyC passes the
+ * buffer back to ec_FreeFileFn once it is done with it. */
+typedef int (*ec_ReadFileFn)(void *ud, const char *path, char **data, size_t *len);
+typedef void (*ec_FreeFileFn)(void *ud, char *data, size_t len);
+
 typedef enum ec_LimitMode {
     EC_LIMIT_ERROR = 0, /* exceeding instruction_limit stops execution with EC_ERR_LIMIT */
     EC_LIMIT_YIELD = 1  /* exceeding instruction_limit suspends with EC_YIELD */
@@ -79,7 +85,12 @@ typedef struct ec_Config {
     ec_WriteFn   out;               /* print output; NULL = discard */
     ec_WriteFn   err;               /* error traces; NULL = discard */
     void        *io_ud;             /* passed to out and err */
-    /* New fields are appended here (loader, search paths, ...). */
+    /* Source file access for ec_load_file(). The core library never touches
+     * the file system itself; NULL read_file means ec_load_file() fails. */
+    ec_ReadFileFn read_file;
+    ec_FreeFileFn free_file;        /* may be NULL if read_file's buffers need no freeing */
+    void         *file_ud;          /* passed to read_file and free_file */
+    /* New fields are appended here (search paths, ...). */
 } ec_Config;
 
 /* Fill cfg with defaults. Always call this before setting fields. */
@@ -150,9 +161,108 @@ EC_API ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t 
  * copied when main starts; argv must stay valid until then. */
 EC_API ec_Status ec_set_args(ec_State *S, int argc, const char *const *argv);
 
+/* Read `path` with the configured read_file callback and compile it, as
+ * ec_load() does. Fails with EC_ERR_LOAD (and a diagnostic) if the file
+ * cannot be read or no read_file callback is configured. */
+EC_API ec_Status ec_load_file(ec_State *S, const char *path, ec_Module **out);
+
 /* Run the module's `int main()` or `int main(string args[])`; its return
  * value is stored in *exit_code. */
 EC_API ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code);
+
+/* ---- Exchanging values ---------------------------------------------------
+ *
+ * Values pass between C and EasyC on a value stack owned by the state.
+ * Values on the stack are safe from the garbage collector; a string returned
+ * by ec_to_string() stays valid while its value is on the stack.
+ *
+ * Indices: 0 is the bottom of the current frame (inside a native function,
+ * its first argument), and negative indices count down from the top (-1 is
+ * the top value). Every EasyC integer type (and char, as a code point)
+ * travels as EC_TYPE_INT; float and double as EC_TYPE_DOUBLE. A ulong
+ * above INT64_MAX travels as its bit pattern.
+ */
+
+typedef enum ec_ValueType {
+    EC_TYPE_NONE = 0, /* no value at that index */
+    EC_TYPE_BOOL,
+    EC_TYPE_INT,
+    EC_TYPE_DOUBLE,
+    EC_TYPE_STRING
+} ec_ValueType;
+
+/* Number of values in the current frame. */
+EC_API int  ec_get_top(const ec_State *S);
+/* Remove the top n values (all of them if n exceeds the frame). */
+EC_API void ec_pop(ec_State *S, int n);
+
+/* Push a value. Return EC_ERR_MEMORY if the stack cannot grow. */
+EC_API ec_Status ec_push_bool(ec_State *S, int b);
+EC_API ec_Status ec_push_int(ec_State *S, int64_t v);
+EC_API ec_Status ec_push_double(ec_State *S, double v);
+/* Copies len bytes (UTF-8; may contain NUL). */
+EC_API ec_Status ec_push_string(ec_State *S, const char *s, size_t len);
+EC_API ec_Status ec_push_cstring(ec_State *S, const char *s);
+
+EC_API ec_ValueType ec_type_of(const ec_State *S, int index);
+/* Read a value. A value of another type reads as 0 / 0.0 / "" (an int reads
+ * as a double too). */
+EC_API int         ec_to_bool(const ec_State *S, int index);
+EC_API int64_t     ec_to_int(const ec_State *S, int index);
+EC_API double      ec_to_double(const ec_State *S, int index);
+/* NUL-terminated text; *len (if given) receives the length in bytes. */
+EC_API const char *ec_to_string(const ec_State *S, int index, size_t *len);
+
+/* ---- Calling script functions --------------------------------------------- */
+
+/* Call the function `name` that module m declares with `export`. Its
+ * arguments are the top nargs values (first argument deepest); they are
+ * popped, and the result (if the function returns one) is pushed.
+ * Parameters and the result must be bool, char, string or numbers.
+ * Argument types are checked (integers must fit the parameter's type):
+ * a mismatch returns EC_ERR_ARG with a diagnostic. An uncaught error
+ * returns EC_ERR_RUNTIME (see ec_last_error()). */
+EC_API ec_Status ec_call(ec_State *S, ec_Module *m, const char *name, int nargs);
+
+/* ---- Native functions -------------------------------------------------------
+ *
+ * A native function receives its arguments at stack indices 0..n-1 and, if
+ * it returns a value, pushes it before returning EC_OK. To raise an EasyC
+ * error (catchable by try/catch in the script) return ec_throw(...). It
+ * must not call ec_call() (script callbacks are not supported yet).
+ */
+typedef ec_Status (*ec_NativeFn)(ec_State *S, void *ud);
+
+/* Make `fn` callable from scripts loaded afterwards. The prototype is an
+ * EasyC function declaration without a body, e.g. "int clamp_hp(int hp)";
+ * its parameters and result must be bool, char, string or numbers (or a
+ * void result). Returns EC_ERR_ARG with a diagnostic if the prototype is
+ * invalid or the name is taken. */
+EC_API ec_Status ec_register_native(ec_State *S, const char *prototype, ec_NativeFn fn,
+                                    void *ud);
+
+/* Raise an error from a native function: `return ec_throw(S, 7, "no %s", x);`
+ * The script sees an `error` with this message and code. */
+EC_API ec_Status ec_throw(ec_State *S, int code, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 3, 4)))
+#endif
+    ;
+
+/* ---- Errors ------------------------------------------------------------------ */
+
+/* The uncaught error that ended the last run, as a script would see it.
+ * Owned by S; valid until the next run. NULL if the last run succeeded. */
+typedef struct ec_ErrorInfo {
+    ec_Status   status;  /* EC_ERR_RUNTIME, EC_ERR_MEMORY or EC_ERR_LIMIT */
+    const char *message;
+    int         code;    /* the error's code (-1 for errors raised by the runtime) */
+    const char *trace;   /* "    at fn (file:line:col)" lines, innermost first */
+    const char *file;
+    uint32_t    line, col;
+} ec_ErrorInfo;
+
+EC_API const ec_ErrorInfo *ec_last_error(const ec_State *S);
 
 #ifdef __cplusplus
 }

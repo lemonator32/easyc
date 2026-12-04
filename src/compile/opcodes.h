@@ -69,6 +69,7 @@
     X(CALLI, 2)    /* f base: call through the function pointer in R[f] */                \
     X(THROW, 1)    /* r: raise the error value R[r..r+2] */                                \
     X(NATIVE, 3)   /* fn base d: library function; args at base, result at d (-1 none) */  \
+    X(HCALL, 3)    /* fn base d: host function (ec_register_native), like NATIVE */        \
     X(COPY, 3)     /* d s esz: copy slice s into slice d */                                \
     X(FMT, 4)      /* d fmt base nargs: format into a new string */                        \
     X(SBFMT, 4)    /* p fmt base nargs: append formatted text to the StringBuilder *p */   \

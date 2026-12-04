@@ -1138,7 +1138,7 @@ static void builtin_into(Comp *C, ec_Expr *e, int32_t dst) {
         EMIT(C, OP_MIN, dst, t, hi, kind_of(e->type));
         return;
     }
-    case BI_NATIVE: {
+    case BI_NATIVE: case BI_HOST: {
         uint32_t slots = 0;
         int32_t base, off;
         for (i = 0; i < n; i++) slots += args[i]->type->slots;
@@ -1150,7 +1150,8 @@ static void builtin_into(Comp *C, ec_Expr *e, int32_t dst) {
         }
         if (dst < 0 && e->type->kind != TY_VOID) dst = alloc_slots(C, 1);
         set_pos(C, e);
-        EMIT(C, OP_NATIVE, e->u.call.native, base, e->type->kind == TY_VOID ? -1 : dst);
+        EMIT(C, e->u.call.builtin == BI_HOST ? OP_HCALL : OP_NATIVE, e->u.call.native, base,
+             e->type->kind == TY_VOID ? -1 : dst);
         return;
     }
     case BI_TO_STRING: {
@@ -1826,6 +1827,46 @@ static void finish_func(Comp *C, FuncState *fs, ec_Func *f, const char *name, ui
     if (!f->name || !f->code || !f->lines || !f->cols) C->err = 1;
 }
 
+/* Signature letter of a type that can be exchanged with C, or 0. */
+static char host_letter(const ec_Type *t) {
+    switch (t->kind) {
+    case TY_VOID: return 'v';
+    case TY_BOOL: return 'b';
+    case TY_CHAR: return 'c';
+    case TY_STRING: return 's';
+    case TY_I8: return 'a';
+    case TY_I16: return 'h';
+    case TY_I32: return 'i';
+    case TY_I64: return 'l';
+    case TY_U8: return 'y';
+    case TY_U16: return 't';
+    case TY_U32: return 'u';
+    case TY_U64: return 'U';
+    case TY_F32: return 'f';
+    case TY_F64: return 'd';
+    default: return 0;
+    }
+}
+
+/* The function's signature for ec_call, or NULL if it cannot be called from C. */
+static const char *host_sig(Comp *C, const ec_Sym *s) {
+    char *sig = (char *)ec_arena_alloc(&C->M->arena, s->nparams + 4);
+    size_t i;
+    if (!sig) {
+        C->err = 1;
+        return NULL;
+    }
+    sig[0] = host_letter(s->type);
+    sig[1] = '(';
+    for (i = 0; i < s->nparams; i++) {
+        sig[2 + i] = host_letter(s->params[i]);
+        if (!sig[2 + i] || sig[2 + i] == 'v') return NULL;
+    }
+    sig[2 + i] = ')';
+    sig[3 + i] = '\0';
+    return sig[0] ? sig : NULL;
+}
+
 static void compile_function(Comp *C, const ec_Decl *d, ec_Func *f) {
     FuncState fs;
     const ec_Sym *s = d->sym;
@@ -1855,6 +1896,8 @@ static void compile_function(Comp *C, const ec_Decl *d, ec_Func *f) {
     if (s->type->kind == TY_VOID) EMIT(C, OP_RET, 0, 0);
     else EMIT(C, OP_TRAP, string_index(C, "missing return", 14));
     finish_func(C, &fs, f, d->name, params, s->type->slots);
+    f->is_export = d->is_export;
+    f->sig = host_sig(C, s);
     fs_free(C, &fs);
     C->fs = NULL;
 }

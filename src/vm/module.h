@@ -34,6 +34,9 @@ typedef struct ec_Func {
     uint32_t    frame_size; /* slots */
     ec_Handler *handlers;
     uint32_t    nhandlers;
+    int         is_export;
+    const char *sig;        /* "R(PP..)" if every parameter and the result can be
+                               exchanged with C (see vm/stdlib.h), else NULL */
 } ec_Func;
 
 typedef struct ec_EnumInfo {

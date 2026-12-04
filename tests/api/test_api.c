@@ -7,6 +7,7 @@
 #include "ectest.h"
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -444,6 +445,468 @@ EC_TEST(api_main_args) {
     ec_free(S);
 }
 
+/* ---- embedding ------------------------------------------------------------ */
+
+static int has_diag(const ec_State *S, const char *needle) {
+    size_t n = 0, i;
+    const ec_Diagnostic *d = ec_diagnostics(S, &n);
+    for (i = 0; i < n; i++)
+        if (strstr(d[i].message, needle)) return 1;
+    return 0;
+}
+
+static ec_Status nat_add(ec_State *S, void *ud) {
+    (void)ud;
+    return ec_push_int(S, ec_to_int(S, 0) + ec_to_int(S, 1));
+}
+
+static ec_Status nat_greet(ec_State *S, void *ud) {
+    char buf[64];
+    size_t len = 0;
+    const char *who = ec_to_string(S, 0, &len);
+    (void)ud;
+    snprintf(buf, sizeof buf, "hello, %s (%u)", who, (unsigned)len);
+    return ec_push_cstring(S, buf);
+}
+
+static ec_Status nat_note(ec_State *S, void *ud) {
+    Sink *out = (Sink *)ud;
+    sink_write(out, "note:", 5);
+    sink_write(out, ec_to_string(S, 0, NULL), strlen(ec_to_string(S, 0, NULL)));
+    sink_write(out, "\n", 1);
+    return EC_OK;
+}
+
+static ec_Status nat_half(ec_State *S, void *ud) {
+    (void)ud;
+    return ec_push_double(S, (double)ec_to_int(S, 0) / 2.0);
+}
+
+static ec_Status nat_is_big(ec_State *S, void *ud) {
+    (void)ud;
+    return ec_push_bool(S, ec_to_double(S, 0) > 100.0);
+}
+
+EC_TEST(api_native_functions) {
+    const char *src = "int main() {\n"
+                      "    note(greet(\"ann\"));\n"
+                      "    print(\"%d %g %d\", add(40, 2), half(5), (int)is_big(1e3));\n"
+                      "    return add(1, 2);\n"
+                      "}\n";
+    Sink out;
+    ec_State *S = new_with_sink(&out, 0);
+    ec_Module *m = NULL;
+    int code = 0;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_register_native(S, "int add(int a, int b)", nat_add, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_register_native(S, "string greet(const string who)", nat_greet, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_register_native(S, "void note(string s)", nat_note, &out), EC_OK);
+    EC_CHECK_EQ_I(ec_register_native(S, "double half(long x)", nat_half, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_register_native(S, "bool is_big(float x)", nat_is_big, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_load(S, "natives.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 3);
+    EC_CHECK_STR(out.buf, "note:hello, ann (3)\n42 2.5 1\n");
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+    ec_free(S);
+}
+
+EC_TEST(api_native_bad_prototypes) {
+    ec_State *S = ec_new(NULL);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_register_native(S, "int f(int *p)", nat_add, NULL), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "parameter 'p' of native function 'f' must be bool, char, string or a number"));
+    EC_CHECK_EQ_I(ec_register_native(S, "int g(int xs[])", nat_add, NULL), EC_ERR_ARG);
+    EC_CHECK_EQ_I(ec_register_native(S, "int *h()", nat_add, NULL), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "native function 'h' must return void"));
+    EC_CHECK_EQ_I(ec_register_native(S, "Player p()", nat_add, NULL), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "unknown type name 'Player'"));
+    EC_CHECK_EQ_I(ec_register_native(S, "int print(int x)", nat_add, NULL), EC_ERR_ARG);
+    EC_CHECK_EQ_I(ec_register_native(S, "double sqrt(double x)", nat_add, NULL), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "'sqrt' is a built-in name"));
+    EC_CHECK_EQ_I(ec_register_native(S, "int main()", nat_add, NULL), EC_ERR_ARG);
+    EC_CHECK_EQ_I(ec_register_native(S, "int add(int a, int b)", nat_add, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_register_native(S, "int add(int a)", nat_add, NULL), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "native function 'add' is already registered"));
+    EC_CHECK_EQ_I(ec_register_native(S, "this is not C", nat_add, NULL), EC_ERR_ARG);
+    EC_CHECK_EQ_I(ec_register_native(S, "int x;", nat_add, NULL), EC_ERR_ARG);
+    EC_CHECK_EQ_I(ec_register_native(S, NULL, nat_add, NULL), EC_ERR_ARG);
+    EC_CHECK_EQ_I(ec_register_native(S, "int ok()", NULL, NULL), EC_ERR_ARG);
+    ec_free(S);
+}
+
+EC_TEST(api_native_calls_are_type_checked) {
+    const char *bad_arg = "int main() { return add(\"x\", 1); }\n";
+    const char *redefine = "int add(int a, int b) { return a; }\nint main() { return 0; }\n";
+    ec_State *S = ec_new(NULL);
+    ec_Module *m = NULL;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_register_native(S, "int add(int a, int b)", nat_add, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_load(S, "a.ec", bad_arg, strlen(bad_arg), &m), EC_ERR_LOAD);
+    EC_CHECK(has_diag(S, "cannot convert"));
+    ec_clear_diagnostics(S);
+    EC_CHECK_EQ_I(ec_load(S, "b.ec", redefine, strlen(redefine), &m), EC_ERR_LOAD);
+    EC_CHECK(has_diag(S, "'add' is a function provided by the host application"));
+    ec_free(S);
+}
+
+static ec_Status nat_check_age(ec_State *S, void *ud) {
+    int64_t age = ec_to_int(S, 0);
+    (void)ud;
+    if (age < 0) return ec_throw(S, 7, "age %lld is negative", (long long)age);
+    return ec_push_int(S, age);
+}
+
+EC_TEST(api_native_throw) {
+    const char *src = "int main() {\n"
+                      "    try {\n"
+                      "        check_age(-3);\n"
+                      "    } catch (error e) {\n"
+                      "        print(\"%s/%d\", e.message, e.code);\n"
+                      "    }\n"
+                      "    return check_age(-4);\n"
+                      "}\n";
+    Sink out;
+    ec_State *S = new_with_sink(&out, 0);
+    ec_Module *m = NULL;
+    const ec_ErrorInfo *e;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_register_native(S, "int check_age(int age)", nat_check_age, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_load(S, "throw.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK(ec_last_error(S) == NULL);
+    EC_CHECK_EQ_I(ec_run_main(S, m, NULL), EC_ERR_RUNTIME);
+    EC_CHECK(strstr(out.buf, "age -3 is negative/7\n") == out.buf);
+    e = ec_last_error(S);
+    EC_CHECK(e != NULL);
+    if (e) {
+        EC_CHECK_EQ_I(e->status, EC_ERR_RUNTIME);
+        EC_CHECK_STR(e->message, "age -4 is negative");
+        EC_CHECK_EQ_I(e->code, 7);
+        EC_CHECK_STR(e->file, "throw.ec");
+        EC_CHECK_EQ_U(e->line, 7);
+        EC_CHECK(strstr(e->trace, "at main (throw.ec:7:") != NULL);
+    }
+    ec_free(S);
+}
+
+static ec_Status nat_byte_300(ec_State *S, void *ud) {
+    (void)ud;
+    return ec_push_int(S, 300);
+}
+static ec_Status nat_wrong_type(ec_State *S, void *ud) {
+    (void)ud;
+    return ec_push_cstring(S, "nope");
+}
+static ec_Status nat_no_result(ec_State *S, void *ud) {
+    (void)S;
+    (void)ud;
+    return EC_OK;
+}
+static ec_Status nat_bad_status(ec_State *S, void *ud) {
+    (void)S;
+    (void)ud;
+    return EC_ERR_LIMIT;
+}
+
+static void expect_run_error(ectest_ctx *t, const char *proto, ec_NativeFn fn,
+                             const char *call, const char *message) {
+    char src[200];
+    ec_State *S = ec_new(NULL);
+    ec_Module *m = NULL;
+    const ec_ErrorInfo *e;
+    if (!S) return;
+    snprintf(src, sizeof src, "int main() { %s; return 0; }\n", call);
+    EC_CHECK_EQ_I(ec_register_native(S, proto, fn, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_load(S, "r.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, NULL), EC_ERR_RUNTIME);
+    e = ec_last_error(S);
+    EC_CHECK(e != NULL);
+    if (e) EC_CHECK_STR(e->message, message);
+    ec_free(S);
+}
+
+EC_TEST(api_native_bad_results) {
+    expect_run_error(t, "byte b()", nat_byte_300, "b()",
+                     "native function 'b' returned 300, which does not fit in its result type "
+                     "'byte'");
+    expect_run_error(t, "int w()", nat_wrong_type, "w()",
+                     "native function 'w' returned a string, but it is declared to return 'int'");
+    expect_run_error(t, "int n()", nat_no_result, "n()", "native function 'n' did not push a result");
+    expect_run_error(t, "void s()", nat_bad_status, "s()",
+                     "native function 's' failed (EC_ERR_LIMIT)");
+}
+
+static ec_Status nat_reenter(ec_State *S, void *ud) {
+    return ec_call(S, *(ec_Module **)ud, "f", 0);
+}
+
+/* Script callbacks from inside a native are not supported yet: ec_call
+ * refuses, and the native's failure becomes a runtime error. */
+EC_TEST(api_native_cannot_reenter) {
+    const char *src = "export int f() { return 1; }\nint main() { reenter(); return 0; }\n";
+    ec_State *S = ec_new(NULL);
+    ec_Module *m = NULL;
+    const ec_ErrorInfo *e;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_register_native(S, "void reenter()", nat_reenter, &m), EC_OK);
+    EC_CHECK_EQ_I(ec_load(S, "re.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, NULL), EC_ERR_RUNTIME);
+    EC_CHECK(has_diag(S, "ec_call cannot be used inside a native function"));
+    e = ec_last_error(S);
+    EC_CHECK(e != NULL && strcmp(e->message, "native function 'reenter' failed (EC_ERR_ARG)") == 0);
+    ec_free(S);
+}
+
+EC_TEST(api_call_exported) {
+    const char *src = "int calls;\n"
+                      "struct P { int x; };\n"
+                      "export int add3(int a, long b, byte c) { calls++; return a + (int)b + c; }\n"
+                      "export string shout(string s) { return string_to_upper(s) + \"!\"; }\n"
+                      "export double avg(float a, double b) { return ((double)a + b) / 2.0; }\n"
+                      "export bool is_even(ulong x) { return x % 2 == 0; }\n"
+                      "export char next(char c) { return (char)((int)c + 1); }\n"
+                      "export void bump() { calls += 10; }\n"
+                      "export int count() { return calls; }\n"
+                      "int secret() { return 1; }\n"
+                      "export int takes(P p) { return p.x; }\n"
+                      "int main() { return 0; }\n";
+    ec_State *S = ec_new(NULL);
+    ec_Module *m = NULL;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "call.ec", src, strlen(src), &m), EC_OK);
+
+    ec_push_int(S, 1);
+    ec_push_int(S, 2);
+    ec_push_int(S, 3);
+    EC_CHECK_EQ_I(ec_call(S, m, "add3", 3), EC_OK);
+    EC_CHECK_EQ_I(ec_get_top(S), 1);
+    EC_CHECK_EQ_I(ec_type_of(S, -1), EC_TYPE_INT);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), 6);
+    ec_pop(S, 1);
+
+    ec_push_cstring(S, "hey");
+    EC_CHECK_EQ_I(ec_call(S, m, "shout", 1), EC_OK);
+    EC_CHECK_STR(ec_to_string(S, -1, NULL), "HEY!");
+    ec_pop(S, 1);
+
+    ec_push_double(S, 1.5);
+    ec_push_int(S, 2); /* an int is accepted for a double */
+    EC_CHECK_EQ_I(ec_call(S, m, "avg", 2), EC_OK);
+    EC_CHECK(ec_to_double(S, -1) == 1.75);
+    ec_pop(S, 1);
+
+    ec_push_int(S, -2); /* ulong: the bit pattern of -2 is even */
+    EC_CHECK_EQ_I(ec_call(S, m, "is_even", 1), EC_OK);
+    EC_CHECK_EQ_I(ec_type_of(S, -1), EC_TYPE_BOOL);
+    EC_CHECK(ec_to_bool(S, -1));
+    ec_pop(S, 1);
+
+    ec_push_int(S, 'a');
+    EC_CHECK_EQ_I(ec_call(S, m, "next", 1), EC_OK);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), 'b');
+    ec_pop(S, 1);
+
+    EC_CHECK_EQ_I(ec_call(S, m, "bump", 0), EC_OK);
+    EC_CHECK_EQ_I(ec_get_top(S), 0); /* void: nothing pushed */
+    EC_CHECK_EQ_I(ec_call(S, m, "count", 0), EC_OK);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), 11); /* globals persist between calls */
+    ec_pop(S, 1);
+
+    /* errors: the arguments are popped and nothing is pushed */
+    EC_CHECK_EQ_I(ec_call(S, m, "secret", 0), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "function 'secret' is not exported"));
+    EC_CHECK_EQ_I(ec_call(S, m, "missing", 0), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "module has no function named 'missing'"));
+    ec_push_int(S, 1);
+    EC_CHECK_EQ_I(ec_call(S, m, "takes", 1), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "function 'takes' cannot be called from C"));
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+    ec_push_int(S, 1);
+    EC_CHECK_EQ_I(ec_call(S, m, "add3", 1), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "'add3' expects 3 arguments but 1 was given"));
+    ec_push_int(S, 1);
+    ec_push_cstring(S, "two");
+    ec_push_int(S, 3);
+    EC_CHECK_EQ_I(ec_call(S, m, "add3", 3), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "argument 2 of 'add3' must be 'long', not a string"));
+    ec_push_int(S, 1);
+    ec_push_int(S, 2);
+    ec_push_int(S, 256);
+    EC_CHECK_EQ_I(ec_call(S, m, "add3", 3), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "argument 3 of 'add3' is 256, which does not fit in 'byte'"));
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+    EC_CHECK_EQ_I(ec_call(S, m, "count", 2), EC_ERR_ARG);
+    EC_CHECK_EQ_I(ec_call(NULL, m, "count", 0), EC_ERR_ARG);
+    ec_free(S);
+}
+
+EC_TEST(api_call_runtime_error) {
+    const char *src = "export int div(int a, int b) {\n"
+                      "    return a / b;\n"
+                      "}\n"
+                      "export void fail() { throw error{\"custom\", 5}; }\n";
+    Sink out;
+    ec_State *S = new_with_sink(&out, 0);
+    ec_Module *m = NULL;
+    const ec_ErrorInfo *e;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "div.ec", src, strlen(src), &m), EC_OK);
+    ec_push_int(S, 1);
+    ec_push_int(S, 0);
+    EC_CHECK_EQ_I(ec_call(S, m, "div", 2), EC_ERR_RUNTIME);
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+    e = ec_last_error(S);
+    EC_CHECK(e != NULL);
+    if (e) {
+        EC_CHECK_STR(e->message, "division by zero");
+        EC_CHECK_EQ_I(e->code, -1);
+        EC_CHECK_EQ_U(e->line, 2);
+        EC_CHECK_STR(e->trace, "    at div (div.ec:2:12)\n");
+    }
+    EC_CHECK_EQ_I(ec_call(S, m, "fail", 0), EC_ERR_RUNTIME);
+    e = ec_last_error(S);
+    EC_CHECK(e != NULL && e->code == 5 && strcmp(e->message, "custom") == 0);
+    /* a later successful call clears it */
+    ec_push_int(S, 6);
+    ec_push_int(S, 3);
+    EC_CHECK_EQ_I(ec_call(S, m, "div", 2), EC_OK);
+    EC_CHECK(ec_last_error(S) == NULL);
+    ec_free(S);
+}
+
+typedef struct FakeFile {
+    const char *path;
+    const char *text;
+} FakeFile;
+
+static int fake_read(void *ud, const char *path, char **data, size_t *len) {
+    const FakeFile *f;
+    for (f = (const FakeFile *)ud; f->path; f++) {
+        if (strcmp(f->path, path) == 0) {
+            *len = strlen(f->text);
+            *data = (char *)malloc(*len + 1);
+            if (!*data) return -1;
+            memcpy(*data, f->text, *len + 1);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int fake_frees;
+static void fake_free(void *ud, char *data, size_t len) {
+    (void)ud;
+    (void)len;
+    fake_frees++;
+    free(data);
+}
+
+EC_TEST(api_load_file) {
+    static const FakeFile files[] = {{"game/main.ec", "int main() { return 9; }\n"},
+                                     {"bad.ec", "int main() { return x; }\n"},
+                                     {NULL, NULL}};
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *m = NULL;
+    int code = 0;
+    ec_config_init(&cfg);
+    cfg.read_file = fake_read;
+    cfg.free_file = fake_free;
+    cfg.file_ud = (void *)files;
+    fake_frees = 0;
+    S = ec_new(&cfg);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load_file(S, "game/main.ec", &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 9);
+    EC_CHECK_EQ_I(ec_load_file(S, "missing.ec", &m), EC_ERR_LOAD);
+    EC_CHECK(m == NULL);
+    EC_CHECK(has_diag(S, "cannot read 'missing.ec'"));
+    EC_CHECK_EQ_I(ec_load_file(S, "bad.ec", &m), EC_ERR_LOAD);
+    EC_CHECK(has_diag(S, "undeclared identifier 'x'"));
+    EC_CHECK_EQ_I(fake_frees, 2);
+    ec_free(S);
+
+    S = ec_new(NULL); /* no read_file callback */
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load_file(S, "game/main.ec", &m), EC_ERR_LOAD);
+    EC_CHECK(has_diag(S, "no read_file callback"));
+    EC_CHECK_EQ_I(ec_load_file(S, NULL, &m), EC_ERR_ARG);
+    ec_free(S);
+}
+
+EC_TEST(api_value_stack) {
+    ec_State *S = ec_new(NULL);
+    size_t len = 0;
+    const char *s;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+    EC_CHECK_EQ_I(ec_type_of(S, 0), EC_TYPE_NONE);
+    EC_CHECK_EQ_I(ec_type_of(S, -1), EC_TYPE_NONE);
+    ec_push_bool(S, 5);
+    ec_push_int(S, -7);
+    ec_push_double(S, 0.5);
+    ec_push_string(S, "a\0b", 3);
+    ec_push_cstring(S, "");
+    EC_CHECK_EQ_I(ec_get_top(S), 5);
+    EC_CHECK_EQ_I(ec_type_of(S, 0), EC_TYPE_BOOL);
+    EC_CHECK_EQ_I(ec_to_bool(S, 0), 1);
+    EC_CHECK_EQ_I((int)ec_to_int(S, 1), -7);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -4), -7);
+    EC_CHECK(ec_to_double(S, 1) == -7.0); /* ints read as doubles */
+    EC_CHECK(ec_to_double(S, 2) == 0.5);
+    s = ec_to_string(S, 3, &len);
+    EC_CHECK_EQ_U(len, 3);
+    EC_CHECK(memcmp(s, "a\0b", 4) == 0); /* NUL-terminated after the bytes */
+    s = ec_to_string(S, -1, &len);
+    EC_CHECK(s != NULL && s[0] == '\0' && len == 0);
+    /* wrong type or bad index: defaults */
+    EC_CHECK_EQ_I((int)ec_to_int(S, 3), 0);
+    EC_CHECK_STR(ec_to_string(S, 1, NULL), "");
+    EC_CHECK_EQ_I(ec_to_bool(S, 99), 0);
+    EC_CHECK_EQ_I(ec_type_of(S, -6), EC_TYPE_NONE);
+    ec_pop(S, 2);
+    EC_CHECK_EQ_I(ec_get_top(S), 3);
+    ec_pop(S, 100);
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+    EC_CHECK_EQ_I(ec_push_string(S, NULL, 1), EC_ERR_ARG);
+    EC_CHECK_EQ_I(ec_push_int(NULL, 1), EC_ERR_ARG);
+    ec_free(S);
+}
+
+static ec_Status nat_make(ec_State *S, void *ud) {
+    char buf[300];
+    (void)ud;
+    memset(buf, 'q', sizeof buf);
+    snprintf(buf, 40, "%lld:", (long long)ec_to_int(S, 0));
+    buf[strlen(buf)] = 'q';
+    return ec_push_string(S, buf, sizeof buf);
+}
+
+/* Strings created by natives survive collections while the script uses them. */
+EC_TEST(api_native_strings_and_gc) {
+    const char *src = "int main() {\n"
+                      "    string keep = make(0);\n"
+                      "    int total = 0;\n"
+                      "    for (int i = 1; i <= 20000; i++) total += make(i).len;\n"
+                      "    return string_starts_with(keep, \"0:q\") ? total / 20000 : -1;\n"
+                      "}\n";
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *m = NULL;
+    int code = 0;
+    ec_config_init(&cfg);
+    cfg.memory_limit = 2u << 20; /* the loop makes about 6 MiB of strings */
+    S = ec_new(&cfg);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_register_native(S, "string make(int i)", nat_make, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_load(S, "gcn.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 300);
+    EC_CHECK(ec_gc_count(S) > 0);
+    ec_free(S);
+}
+
 static const ectest_case cases[] = {
     {"api_version", api_version},
     {"api_status_names", api_status_names},
@@ -465,6 +928,17 @@ static const ectest_case cases[] = {
     {"api_gc_live_data_exceeds_limit", api_gc_live_data_exceeds_limit},
     {"api_memory_error_is_uncatchable", api_memory_error_is_uncatchable},
     {"api_main_args", api_main_args},
+    {"api_native_functions", api_native_functions},
+    {"api_native_bad_prototypes", api_native_bad_prototypes},
+    {"api_native_calls_are_type_checked", api_native_calls_are_type_checked},
+    {"api_native_throw", api_native_throw},
+    {"api_native_bad_results", api_native_bad_results},
+    {"api_native_cannot_reenter", api_native_cannot_reenter},
+    {"api_call_exported", api_call_exported},
+    {"api_call_runtime_error", api_call_runtime_error},
+    {"api_load_file", api_load_file},
+    {"api_value_stack", api_value_stack},
+    {"api_native_strings_and_gc", api_native_strings_and_gc},
 };
 
 int main(int argc, char **argv) {

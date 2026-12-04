@@ -16,6 +16,7 @@
  */
 #include "vm/vm.h"
 
+#include "api/embed.h"
 #include "api/state.h"
 #include "compile/opcodes.h"
 #include "core/ckd.h"
@@ -438,10 +439,11 @@ static int build_trace(ec_State *S, uint32_t pc) {
 
 /* Report an uncaught error: a diagnostic for the host, plus the message and
  * the trace on the error sink. */
-static void report(ec_State *S, const char *file, uint32_t l, uint32_t c, const char *msg,
-                   size_t msglen, const char *trace, size_t tracelen) {
+static void report(ec_State *S, ec_Status st, int code, const char *file, uint32_t l, uint32_t c,
+                   const char *msg, size_t msglen, const char *trace, size_t tracelen) {
     char head[700];
     int n;
+    ec_set_last_error(S, st, file, l, c, msg, msglen, code, trace, tracelen);
     if (msglen > 500) msglen = 500;
     ec_diag_add(&S->diags, EC_SEV_ERROR, file, l, c, 0, 0, "%.*s", (int)msglen, msg);
     n = snprintf(head, sizeof head, "%s:%u:%u: error: %.*s\n", file, (unsigned)l, (unsigned)c,
@@ -515,9 +517,11 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *ar
     uint64_t budget = S->instruction_limit;
     int limited = budget != 0;
     int gc_tried = 0;
+    int errcode = -1; /* code of the next runtime error (natives choose theirs) */
 
     E.status = EC_OK;
     E.msg[0] = '\0';
+    if (entry_depth == 0) S->has_error = 0;
     fn = &M->funcs[func];
     if (ensure_stack(S, base0 + fn->frame_size + nargs + 1) != 0) return EC_ERR_MEMORY;
     fr = push_frame(S);
@@ -1147,6 +1151,69 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *ar
             }
             break;
         }
+        case OP_HCALL: {
+            const ec_HostFunc *hf = &S->hostfns.items[A(0)];
+            const char *sig = hf->sig;
+            size_t np = strlen(sig) - 3, i, hbase0 = S->hbase, base;
+            ec_Status st;
+            char why[160];
+            int err = 0, bad = 0;
+            /* Natives allocate (strings they push), so this is an allocation
+             * point; a collection cannot run while the native is running. */
+            GC_CHECK();
+            EC_VEC_RESERVE(&S->alloc, &S->hstack, S->hstack.count + np + 1, &err);
+            if (err) {
+                set_err(&E, EC_ERR_MEMORY, "out of memory (memory limit exceeded)");
+                FAIL();
+            }
+            base = S->hstack.count;
+            for (i = 0; i < np; i++)
+                ec_slot_to_host(sig[2 + i], R[A(1) + (int32_t)i], &S->hstack.items[base + i]);
+            S->hstack.count = base + np;
+            fr->pc = pc;
+            S->hbase = base;
+            S->in_native = 1;
+            S->native_thrown = 0;
+            S->native_pushes = 0;
+            st = hf->fn(S, hf->ud);
+            S->in_native = 0;
+            R = S->stack + fr->base;
+            if (st == EC_OK && sig[0] != 'v') {
+                if (S->native_pushes == 0 || S->hstack.count <= base) {
+                    set_err(&E, EC_ERR_RUNTIME, "native function '%s' did not push a result",
+                            hf->name);
+                    bad = 1;
+                } else {
+                    int rc = ec_host_to_slot(&S->hstack.items[S->hstack.count - 1], sig[0],
+                                             A(2) >= 0 ? &REG(2) : &errv[0], why, sizeof why);
+                    if (rc == -2)
+                        set_err(&E, EC_ERR_RUNTIME, "native function '%s' returned %s, which "
+                                                    "does not fit in its result type '%s'",
+                                hf->name, why, ec_letter_type_name(sig[0]));
+                    else if (rc != 0)
+                        set_err(&E, EC_ERR_RUNTIME, "native function '%s' returned %s, but it "
+                                                    "is declared to return '%s'",
+                                hf->name, why, ec_letter_type_name(sig[0]));
+                    bad = rc != 0;
+                }
+            }
+            S->hstack.count = base;
+            S->hbase = hbase0;
+            if (st == EC_OK) {
+                if (bad) FAIL();
+                break;
+            }
+            if (st == EC_ERR_MEMORY) {
+                set_err(&E, EC_ERR_MEMORY, "out of memory (memory limit exceeded)");
+            } else if (st == EC_ERR_RUNTIME && S->native_thrown) {
+                set_err(&E, EC_ERR_RUNTIME, "%s", S->native_msg);
+                errcode = S->native_code;
+            } else {
+                set_err(&E, EC_ERR_RUNTIME, "native function '%s' failed (%s)", hf->name,
+                        ec_status_name(st));
+            }
+            FAIL();
+        }
         case OP_THROW: {
             const ec_Value *ev = &REG(0);
             GC_CHECK();
@@ -1195,14 +1262,16 @@ fail:
             goto uncatchable;
         }
         errv[0].ref = msg;
-        errv[1].i = -1;
+        errv[1].i = errcode;
         errv[2].ref = tr;
+        errcode = -1;
         goto unwind;
     }
 uncatchable:
     S->scratch.count = 0;
     if (build_trace(S, pc) != 0) S->scratch.count = 0;
-    report(S, ofile, oline, ocol, E.msg, strlen(E.msg), S->scratch.items, S->scratch.count);
+    report(S, E.status, -1, ofile, oline, ocol, E.msg, strlen(E.msg), S->scratch.items,
+           S->scratch.count);
     S->nframes = entry_depth;
     return E.status;
 
@@ -1230,8 +1299,8 @@ unwind : {
         char tfile[260];
         if (trace_origin(ec_str_data(t), ec_str_len(t), tfile, sizeof tfile, &oline, &ocol))
             ofile = tfile;
-        report(S, ofile, oline, ocol, ec_str_data(m), ec_str_len(m), ec_str_data(t),
-               ec_str_len(t));
+        report(S, EC_ERR_RUNTIME, (int)errv[1].i, ofile, oline, ocol, ec_str_data(m),
+               ec_str_len(m), ec_str_data(t), ec_str_len(t));
     }
     S->nframes = entry_depth;
     return EC_ERR_RUNTIME;

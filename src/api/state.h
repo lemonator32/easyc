@@ -11,6 +11,22 @@
 #include "vm/object.h"
 #include "vm/vm.h"
 
+/* A function registered with ec_register_native. */
+typedef struct ec_HostFunc {
+    char       *name;
+    char       *sig;  /* "R(PP..)", letters as in vm/stdlib.h */
+    ec_NativeFn fn;
+    void       *ud;
+} ec_HostFunc;
+
+/* A value on the host value stack (tagged, unlike VM slots). */
+typedef struct ec_HostVal {
+    ec_ValueType type;
+    ec_Value     v;
+} ec_HostVal;
+
+#define EC_NATIVE_MSG_MAX 512
+
 struct ec_State {
     ec_Alloc     alloc;
     ec_DiagList  diags;
@@ -54,6 +70,25 @@ struct ec_State {
     /* main(string args[]) */
     const char *const *argv;
     int          argc;
+
+    /* Embedding (api/host.c). */
+    ec_ReadFileFn read_file;
+    ec_FreeFileFn free_file;
+    void         *file_ud;
+    EC_VEC(ec_HostFunc) hostfns;
+    EC_VEC(ec_HostVal)  hstack;  /* value stack; its strings are GC roots */
+    size_t       hbase;          /* index 0 of the current frame */
+    int          in_native;      /* a native function is running */
+    /* ec_throw() from the running native */
+    int          native_thrown;
+    int          native_code;
+    char         native_msg[EC_NATIVE_MSG_MAX];
+    size_t       native_pushes;  /* values the running native has pushed */
+    /* The uncaught error of the last run (ec_last_error); its strings live
+     * in err_store (fixed size, so recording never allocates). */
+    int          has_error;
+    ec_ErrorInfo last_error;
+    char         err_store[8192];
 };
 
 /* Should the next allocation point collect first? EC_GC_STRESS builds collect

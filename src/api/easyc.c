@@ -1,6 +1,7 @@
 /*
  * easyc.c - implementation of the public API in include/easyc.h.
  */
+#include "api/embed.h"
 #include "api/state.h"
 #include "compile/compile.h"
 #include "front/parser.h"
@@ -63,6 +64,9 @@ ec_State *ec_new(const ec_Config *user) {
     S->io_ud = cfg.io_ud;
     S->instruction_limit = cfg.instruction_limit;
     S->limit_mode = cfg.limit_mode;
+    S->read_file = cfg.read_file;
+    S->free_file = cfg.free_file;
+    S->file_ud = cfg.file_ud;
     S->interrupted = 0;
     return S;
 }
@@ -76,6 +80,7 @@ void ec_free(ec_State *S) {
         S->modules = next;
     }
     ec_heap_free_all(S);
+    ec_embed_free(S);
     ec_vm_free(S);
     ec_diag_free(&S->diags);
     A = S->alloc; /* S lives inside its own allocator; copy before freeing */
@@ -156,6 +161,7 @@ ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec
     ec_Module *m = NULL;
     ec_Status st = EC_OK;
     size_t errors_before;
+    ec_HostSig *host = NULL;
 
     if (out) *out = NULL;
     if (!S || (!src && len)) return EC_ERR_ARG;
@@ -167,8 +173,19 @@ ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec
     ec_arena_init(&arena, &S->alloc);
     ec_interns_init(&interns, &arena);
 
-    if (ec_parse(&arena, &interns, &S->diags, name, src, len, &ast) == 0 && !arena.oom) {
-        if (ec_check(&arena, &interns, &S->diags, &ast) == 0 && !arena.oom) {
+    /* Functions the host registered are visible to the checker. */
+    if (S->hostfns.count) {
+        size_t i;
+        host = (ec_HostSig *)ec_arena_alloc(&arena, S->hostfns.count * sizeof *host);
+        for (i = 0; host && i < S->hostfns.count; i++) {
+            host[i].name = S->hostfns.items[i].name;
+            host[i].sig = S->hostfns.items[i].sig;
+        }
+    }
+    if (!arena.oom &&
+        ec_parse(&arena, &interns, &S->diags, name, src, len, &ast) == 0 && !arena.oom) {
+        if (ec_check(&arena, &interns, &S->diags, &ast, host, host ? S->hostfns.count : 0) == 0 &&
+            !arena.oom) {
             if (ec_compile(S, &ast, &m) != 0) m = NULL;
         }
     }
@@ -194,16 +211,26 @@ ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec
     return EC_OK;
 }
 
+ec_Status ec_ensure_init(ec_State *S, ec_Module *m) {
+    ec_Status st;
+    if (m->initialized) return EC_OK;
+    st = ec_vm_run(S, m, (uint32_t)m->init_index, NULL, 0, NULL, 0);
+    if (st == EC_OK) m->initialized = 1;
+    return st;
+}
+
 ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code) {
     ec_Value result;
     ec_Status st;
     if (exit_code) *exit_code = 0;
     if (!S || !m) return EC_ERR_ARG;
-    if (!m->initialized) {
-        st = ec_vm_run(S, m, (uint32_t)m->init_index, NULL, 0, NULL, 0);
-        if (st != EC_OK) return st;
-        m->initialized = 1;
+    if (S->in_native) {
+        ec_diag_add(&S->diags, EC_SEV_ERROR, m->file, 0, 0, 0, 0,
+                    "ec_run_main cannot be used inside a native function");
+        return EC_ERR_ARG;
     }
+    st = ec_ensure_init(S, m);
+    if (st != EC_OK) return st;
     if (m->main_index < 0) {
         ec_diag_add(&S->diags, EC_SEV_ERROR, m->file, 0, 0, 0, 0,
                     "program has no 'int main()' function");

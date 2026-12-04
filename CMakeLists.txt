@@ -25,6 +25,7 @@ option(EC_BUILD_SHARED "Build the shared library" ${EC_SHARED_DEFAULT})
 option(EC_BUILD_CLI    "Build the easyc command-line tool" ON)
 option(EC_BUILD_TESTS  "Build the test suite" ${PROJECT_IS_TOP_LEVEL})
 option(EC_WERROR       "Treat compiler warnings as errors" OFF)
+option(EC_BUILD_EXAMPLES "Build the example host applications" ${PROJECT_IS_TOP_LEVEL})
 option(EC_GC_STRESS    "Collect garbage on every allocation (debug aid)" OFF)
 set(EC_SANITIZE "" CACHE STRING "Sanitizers to enable, e.g. address,undefined (MSVC: address only)")
 
@@ -83,7 +84,8 @@ set(EC_LIB_SOURCES
     src/vm/gc.c
     src/vm/stdlib.c
     src/vm/vm.c
-    src/api/easyc.c)
+    src/api/easyc.c
+    src/api/embed.c)
 
 # The runtime uses <math.h>; some platforms keep it in a separate libm.
 include(CheckLibraryExists)
@@ -157,6 +159,15 @@ if(EC_BUILD_CLI)
 endif()
 
 # ---- tests -------------------------------------------------------------------------
+
+# ---- examples --------------------------------------------------------------
+
+# A small application that embeds EasyC through the public API only.
+if(EC_BUILD_EXAMPLES)
+    add_executable(robot_host examples/robot/robot_host.c)
+    target_link_libraries(robot_host PRIVATE easyc_static)
+    ec_configure_executable(robot_host)
+endif()
 
 if(EC_BUILD_TESTS)
     enable_testing()
@@ -233,5 +244,12 @@ if(EC_BUILD_TESTS)
             COMMAND easyc_cli run --max-instructions=1000 ${PROJECT_SOURCE_DIR}/tests/cli/forever.ec)
         set_tests_properties(cli/instruction-limit PROPERTIES
             PASS_REGULAR_EXPRESSION "instruction limit exceeded")
+    endif()
+
+    if(EC_BUILD_EXAMPLES)
+        add_test(NAME examples/robot
+            COMMAND robot_host ${PROJECT_SOURCE_DIR}/examples/robot/robot.ec)
+        set_tests_properties(examples/robot PROPERTIES PASS_REGULAR_EXPRESSION
+            "script robot: Rover-3\n.*tick 3: cannot move: needs 2 energy, has 1\n.*robot at x=6 with energy 1\nscore: 253\nscore failed: seconds must be positive \\(code 2\\) at line 36\n$")
     endif()
 endif()

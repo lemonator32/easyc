@@ -140,6 +140,8 @@ void ec_gc_collect(ec_State *S) {
     for (o = S->objects; o; o = o->next)
         if (o->pinned) mark(S, o);
     mark_stack(S);
+    for (i = 0; i < S->hstack.count; i++)
+        if (S->hstack.items[i].type == EC_TYPE_STRING) mark(S, (ec_Obj *)S->hstack.items[i].v.ref);
     while (S->gray.count) trace(S, S->gray.items[--S->gray.count]);
 
     /* sweep */
@@ -161,7 +163,6 @@ void ec_gc_collect(ec_State *S) {
     live = S->heap_bytes;
     S->gc_next = live * 2 > GC_MIN_HEAP ? live * 2 : GC_MIN_HEAP;
     S->gc_count++;
-    (void)i;
 }
 
 void ec_heap_free_all(ec_State *S) {

@@ -5,9 +5,13 @@
  * compiler emits OP_NATIVE with the table index, and the VM calls `fn`.
  *
  * Signature strings are "R(PPP)", one letter per type:
- *   v void   b bool   i int   l long   d double   c char   s string
+ *   v void   b bool   c char   s string
+ *   a int8   h int16  i int    l long
+ *   y byte   t uint16 u uint   U ulong   f float   d double
  *   S string[..]              Z const string[]
  *   I int *  D double *       W StringBuilder *   w const StringBuilder *
+ * Host functions (ec_register_native) and functions called from C (ec_call)
+ * use the scalar letters (b c s a h i l y t u U f d, and v as a result).
  *
  * Arguments are laid out slot by slot (a pointer takes 2 slots, a slice 3).
  * Natives never trigger a collection; they may allocate. They must not
@@ -28,13 +32,13 @@ typedef struct ec_State ec_State;
 #define EC_NATIVE_ERROR 1
 #define EC_NATIVE_OOM   (-1)
 
-typedef int (*ec_NativeFn)(ec_State *S, const ec_Value *args, ec_Value *ret, char *err,
+typedef int (*ec_LibFn)(ec_State *S, const ec_Value *args, ec_Value *ret, char *err,
                            size_t errn);
 
 typedef struct ec_NativeDesc {
     const char *name;
     const char *sig;
-    ec_NativeFn fn;
+    ec_LibFn fn;
 } ec_NativeDesc;
 
 extern const ec_NativeDesc ec_natives[];

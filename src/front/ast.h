@@ -98,6 +98,7 @@ typedef enum ec_Builtin {
     BI_FORMAT, BI_COPY, BI_ABS, BI_MIN, BI_MAX, BI_CLAMP,
     BI_SB_APPENDF,
     BI_NATIVE, /* a library function implemented in C (vm/stdlib.c) */
+    BI_HOST,   /* a function registered by the host application */
     BI__COUNT
 } ec_Builtin;
 
@@ -124,7 +125,7 @@ struct ec_Expr {
             ec_Expr   **args;
             size_t      nargs;
             ec_Builtin  builtin; /* checker */
-            int         native;  /* checker: BI_NATIVE function index */
+            int         native;  /* checker: BI_NATIVE / BI_HOST function index */
             ec_Sym     *func;    /* checker: direct call (NULL for calls through pointers) */
             struct ec_Fmt *fmt;  /* checker: parsed print format */
         } call;

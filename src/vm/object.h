@@ -28,7 +28,8 @@ typedef struct ec_Obj {
     uint8_t        pinned; /* referenced by a module's constant table */
 } ec_Obj;
 
-/* Immutable UTF-8 bytes follow the header (not NUL-terminated). */
+/* Immutable UTF-8 bytes follow the header, followed by a NUL byte so hosts
+ * can read the text as a C string (the text itself may contain NULs). */
 typedef struct ec_String {
     ec_Obj   obj;
     uint32_t len;

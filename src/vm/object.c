@@ -7,7 +7,7 @@
 
 static size_t obj_size(const ec_Obj *o) {
     switch (o->kind) {
-    case OBJ_STRING: return sizeof(ec_String) + ((const ec_String *)o)->len;
+    case OBJ_STRING: return sizeof(ec_String) + ((const ec_String *)o)->len + 1;
     case OBJ_DYN: return sizeof(ec_Dyn);
     default: return sizeof(ec_Buf);
     }
@@ -26,11 +26,12 @@ static void *track(ec_State *S, ec_Obj *o, ec_ObjKind kind, size_t bytes) {
 ec_String *ec_str_new(ec_State *S, const char *data, size_t len) {
     ec_String *s;
     if (len > EC_MAX_STRING_LEN) return NULL;
-    s = (ec_String *)ec_mem_alloc(&S->alloc, sizeof *s + len);
+    s = (ec_String *)ec_mem_alloc(&S->alloc, sizeof *s + len + 1);
     if (!s) return NULL;
     s->len = (uint32_t)len;
     if (len) memcpy(EC_STR_DATA(s), data, len);
-    return (ec_String *)track(S, &s->obj, OBJ_STRING, sizeof *s + len);
+    EC_STR_DATA(s)[len] = '\0'; /* hosts may read the text as a C string */
+    return (ec_String *)track(S, &s->obj, OBJ_STRING, sizeof *s + len + 1);
 }
 
 ec_String *ec_str_concat(ec_State *S, const ec_String *a, const ec_String *b, int *too_long) {
@@ -43,12 +44,13 @@ ec_String *ec_str_concat(ec_State *S, const ec_String *a, const ec_String *b, in
         *too_long = 1;
         return NULL;
     }
-    s = (ec_String *)ec_mem_alloc(&S->alloc, sizeof *s + la + lb);
+    s = (ec_String *)ec_mem_alloc(&S->alloc, sizeof *s + la + lb + 1);
     if (!s) return NULL;
     s->len = (uint32_t)(la + lb);
     memcpy(EC_STR_DATA(s), ec_str_data(a), la);
     memcpy(EC_STR_DATA(s) + la, ec_str_data(b), lb);
-    return (ec_String *)track(S, &s->obj, OBJ_STRING, sizeof *s + la + lb);
+    EC_STR_DATA(s)[la + lb] = '\0';
+    return (ec_String *)track(S, &s->obj, OBJ_STRING, sizeof *s + la + lb + 1);
 }
 
 int ec_str_cmp(const ec_String *a, const ec_String *b) {
