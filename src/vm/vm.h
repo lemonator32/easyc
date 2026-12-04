@@ -48,5 +48,8 @@ int  ec_format_value(ec_State *S, ec_Value v, int kind);
 const char *ec_kind_name(int kind);
 /* Append "TYPE\nVALUE" for the value at v, described by desc (vm/show.c). */
 int  ec_show_value(ec_State *S, const char *desc, const ec_Value *v);
+/* The value at v, described by desc, as text without its type, shortened to
+ * fit buf (n bytes, at least 5). For messages that quote a value. */
+void ec_show_short(ec_State *S, const char *desc, const ec_Value *v, char *buf, size_t n);
 
 #endif /* EC_VM_VM_H */

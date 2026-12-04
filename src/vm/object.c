@@ -11,6 +11,7 @@ static size_t obj_size(const ec_Obj *o) {
     case OBJ_DYN: return sizeof(ec_Dyn);
     case OBJ_HANDLE: return sizeof(ec_Handle);
     case OBJ_ARENA: return sizeof(ec_ArenaObj);
+    case OBJ_MAP: return sizeof(ec_Map);
     default: return sizeof(ec_Buf);
     }
 }
@@ -31,6 +32,7 @@ ec_String *ec_str_new(ec_State *S, const char *data, size_t len) {
     s = (ec_String *)ec_mem_alloc(&S->alloc, sizeof *s + len + 1);
     if (!s) return NULL;
     s->len = (uint32_t)len;
+    s->hash = 0;
     if (len && data) memcpy(EC_STR_DATA(s), data, len); /* NULL data: filled by the caller */
     EC_STR_DATA(s)[len] = '\0'; /* hosts may read the text as a C string */
     return (ec_String *)track(S, &s->obj, OBJ_STRING, sizeof *s + len + 1);
@@ -117,6 +119,7 @@ ec_String *ec_str_concat(ec_State *S, const ec_String *a, const ec_String *b, in
     s = (ec_String *)ec_mem_alloc(&S->alloc, sizeof *s + la + lb + 1);
     if (!s) return NULL;
     s->len = (uint32_t)(la + lb);
+    s->hash = 0;
     memcpy(EC_STR_DATA(s), ec_str_data(a), la);
     memcpy(EC_STR_DATA(s) + la, ec_str_data(b), lb);
     EC_STR_DATA(s)[la + lb] = '\0';
@@ -359,6 +362,8 @@ void ec_arena_obj_destroy(ec_State *S, ec_ArenaObj *a) {
     a->destroyed = 1;
 }
 
+size_t ec_map_free_tables(ec_State *S, ec_Map *m); /* vm/map.c */
+
 /* Free one object and everything it owns (used by the sweeper too). */
 void ec_obj_free(ec_State *S, ec_Obj *o);
 void ec_obj_free(ec_State *S, ec_Obj *o) {
@@ -378,6 +383,9 @@ void ec_obj_free(ec_State *S, ec_Obj *o) {
         ec_mem_free(&S->alloc, a->chunks, a->chunks_cap * sizeof *a->chunks);
         ec_mem_free(&S->alloc, a->cur, a->cur_cap * sizeof *a->cur);
         ec_mem_free(&S->alloc, a->spares, a->spares_cap * sizeof *a->spares);
+    } else if (o->kind == OBJ_MAP) {
+        /* Its entries are an object of their own, freed when collected. */
+        extra = ec_map_free_tables(S, (ec_Map *)o);
     } else if (o->kind == OBJ_HANDLE) {
         /* An unclosed resource: let the host clean it up. */
         ec_Handle *h = (ec_Handle *)o;

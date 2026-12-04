@@ -100,6 +100,7 @@ set(EC_LIB_SOURCES
     src/compile/compile.c
     src/compile/xsig.c
     src/compile/disasm.c
+    src/vm/map.c
     src/vm/object.c
     src/vm/format.c
     src/vm/show.c

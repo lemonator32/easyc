@@ -36,6 +36,16 @@ void ec_config_init(ec_Config *cfg) {
     cfg->limit_mode = EC_LIMIT_ERROR;
 }
 
+static const char ec_seed_anchor = 0;
+
+/* A 64-bit finalizer (splitmix64), to spread a seed over the hash key. */
+static uint64_t ec_mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
 ec_State *ec_new(const ec_Config *user) {
     ec_Config cfg;
     ec_Alloc A;
@@ -68,6 +78,17 @@ ec_State *ec_new(const ec_Config *user) {
     S->free_file = cfg.free_file;
     S->file_ud = cfg.file_ud;
     S->gc_stress = cfg.gc_stress != 0;
+    {
+        /* Without a seed from the host, mix addresses: the state's, the
+         * stack's and the code's (all vary with address space layout
+         * randomization where the platform has it). */
+        uint64_t seed = cfg.hash_seed;
+        if (!seed)
+            seed = (uint64_t)(uintptr_t)S ^ ((uint64_t)(uintptr_t)&cfg << 17) ^
+                   ((uint64_t)(uintptr_t)&ec_seed_anchor << 31) ^ 0x6a09e667f3bcc909ull;
+        S->hash_key[0] = ec_mix64(seed);
+        S->hash_key[1] = ec_mix64(seed ^ 0x9e3779b97f4a7c15ull);
+    }
     S->debug_info = cfg.debug_info != 0;
     S->interrupted = 0;
     if (cfg.nsearch_paths) {

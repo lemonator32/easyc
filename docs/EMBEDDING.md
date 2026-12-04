@@ -44,6 +44,7 @@ cfg.memory_limit = 16u << 20;      /* bytes; 0 = unlimited */
 cfg.instruction_limit = 1000000;   /* per run; 0 = unlimited */
 cfg.out = my_print;                /* where print() writes; NULL discards */
 cfg.err = my_errors;               /* where uncaught errors and traces go */
+cfg.hash_seed = random_u64();      /* for map keys; see "Isolation" */
 
 ec_State *S = ec_new(&cfg);
 /* ... */
@@ -541,6 +542,11 @@ them safe:
   ```
 - A `char` travels as its Unicode code point. A `ulong` above `INT64_MAX`
   travels as its bit pattern.
+- Dynamic arrays, slices, maps and `Arena *` do not cross the API. A native
+  declared with one is refused (`EC_ERR_ARG`), and an exported function
+  that takes or returns one can be imported by other EasyC files but not
+  called from C (`ec_call` returns `EC_ERR_ARG`). A host that needs a table
+  exposes natives over its own.
 
 ## Garbage collection and references
 
@@ -660,6 +666,16 @@ copied in and out by layout, so a script never holds host memory.
 allocates. `instruction_limit` bounds every run, including callbacks;
 `ec_interrupt` stops a run from another thread. Call depth is bounded too
 (deep recursion is a catchable error).
+
+**Seeded map hashing.** The instruction budget counts a map operation as one
+step, however long it takes. If a script could predict where keys land in a
+map, it could choose keys that all collide and make each operation slow
+while the budget saw one step. Map keys are therefore hashed with SipHash
+under a secret seed. Set `cfg.hash_seed` from a real random source (for
+example `getrandom` or `arc4random`) for untrusted scripts: when it is 0,
+the state derives a seed from memory addresses, which may be predictable,
+and always is in WebAssembly. The seed never changes what a script
+computes or prints, because maps iterate in insertion order.
 
 **Independent states.** States share nothing. Give scripts from different
 sources different states, each with only the natives it needs.

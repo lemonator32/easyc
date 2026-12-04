@@ -19,6 +19,7 @@ int ec_ty_equal(const ec_Type *a, const ec_Type *b) {
     switch (a->kind) {
     case TY_ARRAY: return a->len == b->len && ec_ty_equal(a->elem, b->elem);
     case TY_DYNARRAY: return ec_ty_equal(a->elem, b->elem);
+    case TY_MAP: return ec_ty_equal(a->key, b->key) && ec_ty_equal(a->elem, b->elem);
     case TY_PTR: case TY_SLICE: return a->cnst == b->cnst && ec_ty_equal(a->elem, b->elem);
     case TY_FUNC: {
         size_t i;
@@ -47,6 +48,13 @@ void ec_ty_name(const ec_Type *t, char *buf, size_t n) {
         ec_ty_name(t->elem, inner, sizeof inner);
         snprintf(buf, n, "%s[..]", inner);
         return;
+    case TY_MAP: {
+        char key[128];
+        ec_ty_name(t->elem, inner, sizeof inner);
+        ec_ty_name(t->key, key, sizeof key);
+        snprintf(buf, n, "%s[%s]", inner, key);
+        return;
+    }
     case TY_PTR:
         ec_ty_name(t->elem, inner, sizeof inner);
         {

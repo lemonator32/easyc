@@ -145,7 +145,7 @@ static void annotate(Dis *D, const ec_Module *m, int32_t op, const int32_t *a, c
         snprintf(buf, n, "%s%s -> %d", a[4] ? "not " : "",
                  a[0] >= 0 && a[0] < OP__COUNT ? ec_op_names[a[0]] : "?", a[5]);
         break;
-    case OP_SNEXT: snprintf(buf, n, "done -> %d", a[3]); break;
+    case OP_SNEXT: case OP_MNEXT: snprintf(buf, n, "done -> %d", a[3]); break;
     default: break;
     }
 }

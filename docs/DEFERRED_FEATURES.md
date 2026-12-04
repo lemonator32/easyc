@@ -1,6 +1,6 @@
 # Design: the deferred features
 
-*Status: proposed, December 2026.*
+*Status: approved, December 2026. Maps are implemented.*
 
 This note answers open question 9 of the implementation plan: "`any` or sum
 types for generic host values, a map type, closures for callbacks, and
@@ -319,7 +319,67 @@ question should record `any` as not planned.
    Janet tables in `bench/compare`.
 7. Documentation as listed above.
 
-## Decisions for review
+## Implementation notes
+
+- **Types.** `TY_MAP` is a one-slot reference with a key and a value type.
+  The parser reads `[K]` as a map when `K` starts a type
+  (`src/front/parser.c`, `parse_array_suffix`); the checker enforces the key
+  rules and the address rules (`in_map_entry` in `src/sema/check.c`).
+- **Representation.** `ec_Map` (`src/vm/object.h`, `src/vm/map.c`) keeps its
+  entries in an ordinary `ec_Dyn`, the key's slot followed by the value's,
+  so the collector traces them like an array's elements. Each module has a
+  table of map types (`ec_MapInfo`: the entry layout and how keys compare),
+  and a new layout kind, `LK_MAP`, makes zero values allocate empty maps.
+- **Removal.** A removed entry is zeroed (so the collector frees what it
+  held) and its index slot becomes a tombstone. When the entries are full
+  and half of them are removed, the next insert compacts them into a new
+  object, keeping the order. Compacting and `map_clear` empty the old
+  entries object, so a lookup's location that became stale (in
+  `m[k].arr[f()]`, where `f` clears `m`) fails its length check with
+  "the map changed while one of its entries was being updated" instead of
+  reaching another entry.
+- **Code.** `m[k] = v` is one instruction (`MPUT`). Reading and updating
+  entries (`m[k].hp -= 1`) look the entry up (`MREF`) and then use the
+  ordinary heap loads and stores; for an assignment the right side is
+  evaluated first, so it cannot change the map between the lookup and the
+  store. The map instructions run out of line (`map_exec` in
+  `src/vm/vm.c`): inside the interpreter loop they slowed down unrelated
+  instructions.
+- **Hashing.** SipHash-1-3 (checked against an independent implementation),
+  keyed per state from `ec_Config.hash_seed` or, when that is 0, from
+  addresses. Integer keys are hashed as their 8 bytes; a string or `Bytes`
+  key caches its hash in its header after first use, in padding that
+  64-bit builds already had.
+- **Tests.** `tests/lang/maps/` covers every key type, order across removes
+  and re-inserts, sharing, struct values updated in place, maps inside
+  structs, dynamic arrays, `new` and arenas, iteration errors, missing keys,
+  a stale entry location, and 100,000 keys with half removed;
+  `tests/lang/errors/maps.ec` the load-time errors; `tests/api/test_api.c`
+  the REPL display and that output does not depend on the seed. The map
+  tests also pass under AddressSanitizer with `--gc-stress`, and a
+  `--mem-limit` run that fills a map ends with the memory-limit error.
+
+## Results
+
+Measured as in [`bench/README.md`](../bench/README.md) (i7-1260P, WSL2,
+GCC 13.3 `-O3`), best of 5 runs:
+
+| Benchmark | Time |
+| --- | --- |
+| `lookup/linear`: 1,000 names among 500 items, 200 times, by linear search | 1.390 s |
+| `lookup/map`: the same through a map | 0.014 s |
+| `maps` (EasyC / Lua / Wren / Janet) | 0.393 / 0.186 / 0.656 / 0.342 s |
+
+Lua is about twice as fast on `maps`. Its integer hash keeps keys read in
+order next to each other in memory, which the seeded hash deliberately does
+not. Adding maps slowed the other benchmarks by about 2.5% (geometric
+mean), up to 7–10% on `nbody`, through code layout in the interpreter loop
+rather than extra work.
+
+## Decisions
+
+Approved as proposed:
+
 
 1. Add maps; keep closures and unions deferred; drop `any`.
 2. Map syntax `V name[K]`, a reference type like the dynamic array, with one

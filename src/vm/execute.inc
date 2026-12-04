@@ -35,6 +35,7 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
     const int nested = entry_depth > 0; /* started by a native function */
     int gc_tried = 0;
     int errcode = -1; /* code of the next runtime error (natives choose theirs) */
+    int map_rc = 0;   /* map_exec's result, when it is not MAP_OK */
 
     E.status = EC_OK;
     E.msg[0] = '\0';
@@ -204,8 +205,7 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
             if (off + (uint64_t)n > (uint64_t)d->len * d->esz) {
                 set_err(&E, EC_ERR_RUNTIME, "%s", d->obj.chunk == EC_CHUNK_DEAD
                                                       ? EC_ARENA_GONE
-                                                      : "index is out of range (the dynamic "
-                                                        "array changed size)");
+                                                      : stale_message(d));
                 FAIL();
             }
             if (n == 1) {
@@ -628,6 +628,14 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
         }
         case OP_ACLR:
             ((ec_Dyn *)REG(0).ref)->len = 0;
+            break;
+        /* Maps run out of line (vm.c, map_exec), with their rare outcomes
+         * handled after the loop: even a few more lines here slowed down
+         * unrelated instructions. */
+        case OP_MLEN: case OP_MREF: case OP_MPUT: case OP_MHAS: case OP_MGET:
+        case OP_MREM: case OP_MCLR: case OP_MITER: case OP_MNEXT:
+            map_rc = map_exec(S, op, R, &code[pc + 1], &E, &gc_tried);
+            if (map_rc != MAP_OK) goto map_done;
             break;
         case OP_PRINT: {
             const ec_Fmt *f = &fr->mod->fmts[A(0)];
@@ -1066,6 +1074,12 @@ limit:
                 : "instruction limit exceeded");
     goto fail;
 
+map_done:
+    if (map_rc == MAP_JUMP) {
+        pc = (uint32_t)A(3);
+        goto next_instr;
+    }
+    if (map_rc == MAP_FAIL) goto fail;
 oom:
     if (!gc_tried) {
         /* Collect everything collectable, then retry the instruction. */

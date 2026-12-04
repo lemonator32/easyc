@@ -84,7 +84,17 @@
     /* Fused and immediate forms (the compiler emits them for common cases): */          \
     X(JCMP, 6)     /* cmp a b k neg target: jump if (a cmp b) != neg; cmp is EQ..GE */    \
     X(JCMPI, 6)    /* cmp a imm k neg target: as JCMP, b an int32 immediate (int kinds) */ \
-    X(ADDI, 4) X(SUBI, 4) /* d a imm k: checked d = a +/- imm (signed int kinds) */
+    X(ADDI, 4) X(SUBI, 4) /* d a imm k: checked d = a +/- imm (signed int kinds) */      \
+    /* Maps (docs/DEFERRED_FEATURES.md); k is the key register: */                       \
+    X(MLEN, 2)     /* d m */                                                               \
+    X(MREF, 3)     /* d m k: d, d+1 <- entries object, value offset (throws if missing) */ \
+    X(MPUT, 3)     /* m k v: insert or replace the value (R[v..]) of the key */            \
+    X(MHAS, 3)     /* d m k */                                                             \
+    X(MGET, 4)     /* d m k p: copy the value to *R[p..p+1] if present; d <- present */    \
+    X(MREM, 3)     /* d m k: remove; d <- was present */                                   \
+    X(MCLR, 1)     /* m */                                                                 \
+    X(MITER, 2)    /* it m: start a loop: it <- version, it+1 <- 0 */                      \
+    X(MNEXT, 4)    /* k m it target: next key, or jump when done (throws if keys changed) */
 
 typedef enum ec_Op {
 #define X(name, n) OP_##name,

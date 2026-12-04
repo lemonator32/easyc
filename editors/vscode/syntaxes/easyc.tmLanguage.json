@@ -302,7 +302,7 @@
       ]
     },
     "builtins": {
-      "match": "\\b(abs|acos|arena_create|arena_destroy|arena_reset|array_clear|array_insert|array_pop|array_push|array_remove|asin|assert|atan|bb_append|bb_append_byte|bb_clear|bb_len|bb_to_bytes|bytes_to_hex|bytes_to_string|ceil|clamp|copy|cos|exp|floor|fmod|format|from_bytes|hypot|is_inf|is_nan|log|max|min|parse_double|parse_int|pow|print|round|sb_append|sb_append_char|sb_appendf|sb_clear|sb_len|sb_to_string|sin|sqrt|string_compare|string_contains|string_ends_with|string_find|string_join|string_repeat|string_replace|string_split|string_starts_with|string_to_bytes|string_to_lower|string_to_upper|string_trim|tan|to_bytes|to_string|trunc|wrapping_add|wrapping_mul|wrapping_sub)\\b(?=\\s*\\()",
+      "match": "\\b(abs|acos|arena_create|arena_destroy|arena_reset|array_clear|array_insert|array_pop|array_push|array_remove|asin|assert|atan|bb_append|bb_append_byte|bb_clear|bb_len|bb_to_bytes|bytes_to_hex|bytes_to_string|ceil|clamp|copy|cos|exp|floor|fmod|format|from_bytes|hypot|is_inf|is_nan|log|map_clear|map_get|map_has|map_remove|max|min|parse_double|parse_int|pow|print|round|sb_append|sb_append_char|sb_appendf|sb_clear|sb_len|sb_to_string|sin|sqrt|string_compare|string_contains|string_ends_with|string_find|string_join|string_repeat|string_replace|string_split|string_starts_with|string_to_bytes|string_to_lower|string_to_upper|string_trim|tan|to_bytes|to_string|trunc|wrapping_add|wrapping_mul|wrapping_sub)\\b(?=\\s*\\()",
       "name": "support.function.builtin.easyc"
     },
     "calls": {

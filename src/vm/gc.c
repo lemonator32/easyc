@@ -106,6 +106,9 @@ static void trace(ec_State *S, ec_Obj *o) {
         const ec_ArenaObj *a = (const ec_ArenaObj *)o;
         uint32_t i;
         for (i = 0; i < a->nchunks; i++) mark(S, &a->chunks[i]->obj);
+    } else if (o->kind == OBJ_MAP) {
+        const ec_Map *m = (const ec_Map *)o;
+        if (m->ents) mark(S, &m->ents->obj);
     }
     /* strings and byte buffers hold no references */
 }

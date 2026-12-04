@@ -406,10 +406,26 @@ void ec_vm_free(ec_State *S) {
     S->stack_cap = S->frames_cap = S->nframes = 0;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define EC_NOINLINE __attribute__((noinline))
+#else
+#  define EC_NOINLINE
+#endif
+
 /* ---- heap helpers --------------------------------------------------------------------- */
 
+/* A new empty map of the module's map type `mi`. Kept out of zinit, which
+ * the interpreter loop inlines: a larger zinit slowed unrelated instructions. */
+static EC_NOINLINE int zinit_map(ec_State *S, const ec_Module *M, uint32_t mi, ec_Value *d) {
+    const ec_MapInfo *info = &M->maps[mi];
+    ec_Map *o = ec_map_new(S, info, &M->layouts[info->entry_layout]);
+    if (!o) return -1;
+    d->ref = o;
+    return 0;
+}
+
 /* Fill in the zero value of layout L at d (already zeroed bits): empty
- * dynamic arrays and non-zero enum defaults. Returns -1 on OOM. */
+ * dynamic arrays and maps, and non-zero enum defaults. Returns -1 on OOM. */
 static int zinit(ec_State *S, const ec_Module *M, const ec_Layout *L, ec_Value *d) {
     uint32_t i;
     for (i = 0; i < L->nslots; i++) {
@@ -420,9 +436,18 @@ static int zinit(ec_State *S, const ec_Module *M, const ec_Layout *L, ec_Value *
             d[i].ref = o;
         } else if (L->slots[i].kind == LK_ENUM) {
             d[i].i = (int32_t)L->slots[i].aux;
+        } else if (L->slots[i].kind == LK_MAP) {
+            if (zinit_map(S, M, L->slots[i].aux, &d[i]) != 0) return -1;
         }
     }
     return 0;
+}
+
+/* "key K is not in the map", quoting the key. */
+static void map_missing(ec_State *S, const ec_Map *m, ec_Value key, ErrInfo *E) {
+    char k[48];
+    ec_show_short(S, m->info->keydesc, &key, k, sizeof k);
+    set_err(E, EC_ERR_RUNTIME, "key %s is not in the map", k);
 }
 
 /* The slots a pointer {obj, off} designates, or NULL with E set. */
@@ -441,6 +466,105 @@ static ec_Value *deref(const ec_Value *p, uint32_t n, ErrInfo *E) {
         return NULL;
     }
     return &d->data[off];
+}
+
+/* ---- maps (docs/DEFERRED_FEATURES.md) ------------------------------------------------ */
+
+/* LDH and STH beyond an object's length: an array that shrank or a map whose
+ * entries moved (arena chunks are worded by the caller). */
+static const char *stale_message(const ec_Dyn *d) {
+    return d->obj.chunk == EC_CHUNK_MOVED ? EC_MAP_MOVED
+                                          : "index is out of range (the dynamic array changed "
+                                            "size)";
+}
+
+enum { MAP_OK, MAP_FAIL, MAP_OOM, MAP_JUMP };
+
+/* The map instructions, out of line: in the interpreter loop their code
+ * slowed down unrelated instructions (by up to 14% for calls). `a` points
+ * at the operands. Collects garbage first if an instruction may allocate,
+ * as GC_CHECK does. Returns MAP_JUMP when MNEXT has no more keys. */
+static EC_NOINLINE int map_exec(ec_State *S, int op, ec_Value *R, const int32_t *a,
+                                ErrInfo *E, int *gc_tried) {
+    if (op == OP_MPUT || op == OP_MCLR) {
+        /* GC_CHECK in vm/execute.inc: these may allocate. */
+        *gc_tried = 0;
+        if (EC_GC_DUE(S)) {
+            *gc_tried = S->gc_force;
+            ec_gc_collect(S);
+        }
+    }
+    switch (op) {
+    case OP_MLEN:
+        R[a[0]].i = ((const ec_Map *)R[a[1]].ref)->count;
+        return MAP_OK;
+    case OP_MREF: {
+        const ec_Map *m = (const ec_Map *)R[a[1]].ref;
+        int64_t e = ec_map_find(S, m, R[a[2]]);
+        if (e < 0) {
+            map_missing(S, m, R[a[2]], E);
+            return MAP_FAIL;
+        }
+        R[a[0]].ref = m->ents;
+        R[a[0] + 1].i = e * m->ents->esz + 1;
+        return MAP_OK;
+    }
+    case OP_MPUT: {
+        ec_Map *m = (ec_Map *)R[a[0]].ref;
+        int added;
+        int64_t e = ec_map_put(S, m, R[a[1]], &added);
+        if (e == -2) {
+            set_err(E, EC_ERR_RUNTIME, "map is too large");
+            return MAP_FAIL;
+        }
+        if (e < 0) return MAP_OOM;
+        memcpy(m->ents->data + (size_t)e * m->ents->esz + 1, &R[a[2]],
+               (m->ents->esz - 1) * sizeof *R);
+        return MAP_OK;
+    }
+    case OP_MHAS:
+        R[a[0]].u = ec_map_find(S, (const ec_Map *)R[a[1]].ref, R[a[2]]) >= 0;
+        return MAP_OK;
+    case OP_MGET: {
+        const ec_Map *m = (const ec_Map *)R[a[1]].ref;
+        int64_t e = ec_map_find(S, m, R[a[2]]);
+        if (e >= 0) {
+            uint32_t n = m->ents->esz - 1;
+            ec_Value *p = deref(&R[a[3]], n, E);
+            if (!p) return MAP_FAIL;
+            memmove(p, m->ents->data + (size_t)e * m->ents->esz + 1, n * sizeof *R);
+        }
+        R[a[0]].u = e >= 0;
+        return MAP_OK;
+    }
+    case OP_MREM:
+        R[a[0]].u = (uint64_t)ec_map_remove(S, (ec_Map *)R[a[1]].ref, R[a[2]]);
+        return MAP_OK;
+    case OP_MCLR:
+        return ec_map_clear(S, (ec_Map *)R[a[0]].ref) != 0 ? MAP_OOM : MAP_OK;
+    case OP_MITER:
+        R[a[0]].u = ((const ec_Map *)R[a[1]].ref)->version;
+        R[a[0] + 1].i = 0;
+        return MAP_OK;
+    case OP_MNEXT: {
+        const ec_Map *m = (const ec_Map *)R[a[1]].ref;
+        ec_Value *it = &R[a[2]];
+        uint32_t e;
+        if (m->version != (uint32_t)it[0].u) {
+            set_err(E, EC_ERR_RUNTIME, "the map changed during the loop over it (keys were "
+                                       "added or removed)");
+            return MAP_FAIL;
+        }
+        e = ec_map_next(m, (uint32_t)it[1].i);
+        if (e >= m->ents->len) return MAP_JUMP;
+        R[a[0]] = m->ents->data[(size_t)e * m->ents->esz];
+        it[1].i = (int64_t)e + 1;
+        return MAP_OK;
+    }
+    default:
+        set_err(E, EC_ERR_RUNTIME, "internal error: not a map instruction");
+        return MAP_FAIL;
+    }
 }
 
 /* ---- byte images (to_bytes, from_bytes; docs/SERIALIZATION.md) ---------------------- */

@@ -279,6 +279,10 @@ static const struct {
     {"sb_appendf", BI_SB_APPENDF},
     {"to_bytes", BI_TO_BYTES},
     {"from_bytes", BI_FROM_BYTES},
+    {"map_has", BI_MAP_HAS},
+    {"map_get", BI_MAP_GET},
+    {"map_remove", BI_MAP_REMOVE},
+    {"map_clear", BI_MAP_CLEAR},
     {"__repl_show", BI_REPL_SHOW},
     {"__repl_typeof", BI_REPL_TYPEOF},
 };
@@ -730,7 +734,7 @@ static int lvalue_info(const ec_Expr *e, int *ro) {
         return lvalue_info(e->u.member.x, ro);
     case E_INDEX: {
         const ec_Type *xt = e->u.index.x->type;
-        if (xt->kind == TY_DYNARRAY) {
+        if (xt->kind == TY_DYNARRAY || xt->kind == TY_MAP) {
             *ro = 0;
             return 1;
         }
@@ -762,6 +766,27 @@ static ec_Sym *lvalue_root(const ec_Expr *e) {
     }
 }
 
+/* Is `e` storage inside a map's entry (`m[k]`, `m[k].f`, `m[k].arr[i]`)?
+ * Entries move when the map changes, so their addresses cannot be taken
+ * (docs/DEFERRED_FEATURES.md). */
+static int in_map_entry(const ec_Expr *e) {
+    switch (e->kind) {
+    case E_MEMBER: return !e->u.member.arrow && in_map_entry(e->u.member.x);
+    case E_INDEX: {
+        const ec_Type *xt = e->u.index.x->type;
+        if (xt->kind == TY_MAP) return 1;
+        return xt->kind == TY_ARRAY && in_map_entry(e->u.index.x);
+    }
+    default: return 0;
+    }
+}
+
+static void map_entry_error(Checker *C, ec_Span sp, const char *what) {
+    error_at(C, sp, "cannot %s inside a map entry (entries move when the map changes); "
+                    "copy it to a variable, or store pointers in the map",
+             what);
+}
+
 /* Taking the address of a local moves it to the heap (spec 3.5). */
 static void mark_addr_taken(const ec_Expr *e) {
     ec_Sym *s = lvalue_root(e);
@@ -772,6 +797,10 @@ static void mark_addr_taken(const ec_Expr *e) {
  * other array value is copied to the heap first. */
 static int array_view(Checker *C, ec_Expr *e, int want_const) {
     int ro = 0;
+    if (in_map_entry(e)) {
+        map_entry_error(C, e->span, "use an array as a slice");
+        return 0;
+    }
     if (lvalue_info(e, &ro)) {
         if (ro && !want_const) {
             error_at(C, e->span, "cannot use a const array as a slice of non-const elements "
@@ -946,6 +975,19 @@ static int is_array_like(const ec_Type *t) {
     return t->kind == TY_ARRAY || t->kind == TY_DYNARRAY || t->kind == TY_SLICE;
 }
 
+/* Map keys: the types whose == compares values and never fails
+ * (docs/DEFERRED_FEATURES.md). */
+static int map_key_ok(const ec_Type *t) {
+    return ec_ty_is_int(t) || t->kind == TY_CHAR || t->kind == TY_BOOL ||
+           t->kind == TY_ENUM || t->kind == TY_STRING || t->kind == TY_BYTES;
+}
+
+static const char *map_key_hint(const ec_Type *t) {
+    if (ec_ty_is_float(t)) return "NaN is not equal to itself, and 0.0 == -0.0";
+    if (t->kind == TY_PTR) return "a map keyed by pointers would keep every key alive; key it by an id instead";
+    return "";
+}
+
 /* Resolve a written type. `auto` returns NULL (callers handle inference). */
 static ec_Type *resolve_te(Checker *C, ec_TypeExpr *te) {
     ec_Type *base, *t;
@@ -980,6 +1022,11 @@ static ec_Type *resolve_te(Checker *C, ec_TypeExpr *te) {
                                       "(T name[]) or put the array in a struct");
             return te->resolved = err_ty(C);
         }
+        if (base->kind == TY_MAP) {
+            error_at(C, te->ptr_span, "pointers to maps are not supported; a map is shared "
+                                      "when it is assigned or passed");
+            return te->resolved = err_ty(C);
+        }
         for (i = 0; i < te->ptr_depth; i++) t = ptr_to(C, t, i == 0 ? te->is_const : 0);
     }
     if (te->is_funcptr) {
@@ -1010,9 +1057,14 @@ static ec_Type *resolve_te(Checker *C, ec_TypeExpr *te) {
             error_at(C, te->span, "arrays of 'void' are not allowed");
             return te->resolved = err_ty(C);
         }
-        if (is_array_like(t)) {
-            error_at(C, te->array_span, "arrays of arrays are not supported; use an array of "
-                                        "structs");
+        if (is_array_like(t) || t->kind == TY_MAP) {
+            if (te->array == ARR_MAP)
+                error_at(C, te->array_span, "a map's values cannot be arrays or maps; wrap them "
+                                            "in a struct");
+            else
+                error_at(C, te->array_span, "arrays of %s are not supported; use an array of "
+                                            "structs",
+                         t->kind == TY_MAP ? "maps" : "arrays");
             return te->resolved = err_ty(C);
         }
         switch (te->array) {
@@ -1051,6 +1103,34 @@ static ec_Type *resolve_te(Checker *C, ec_TypeExpr *te) {
             t = make_type(C, TY_DYNARRAY);
             if (!t) return err_ty(C);
             t->elem = elem;
+            t->slots = 1;
+            t->plain = 0;
+            t->has_dyn = 1;
+            break;
+        }
+        case ARR_MAP: {
+            ec_Type *elem = t, *key = resolve_te(C, te->map_key);
+            if (!key) {
+                error_at(C, te->map_key->span, "a map's key type cannot be 'auto'");
+                return te->resolved = err_ty(C);
+            }
+            if (is_err(key)) return te->resolved = err_ty(C);
+            if (!map_key_ok(key)) {
+                TN n = tname(key);
+                const char *why = map_key_hint(key);
+                if (*why)
+                    error_at(C, te->map_key->span, "'%s' cannot be a map key: %s", n.s, why);
+                else
+                    error_at(C, te->map_key->span,
+                             "'%s' cannot be a map key (keys may be integers, char, bool, "
+                             "enums, string or Bytes)",
+                             n.s);
+                return te->resolved = err_ty(C);
+            }
+            t = make_type(C, TY_MAP);
+            if (!t) return err_ty(C);
+            t->elem = elem;
+            t->key = key;
             t->slots = 1;
             t->plain = 0;
             t->has_dyn = 1;
@@ -1705,6 +1785,10 @@ static ec_Type *check_unary(Checker *C, ec_Expr *e) {
                      n.s);
             return set_type(e, err_ty(C));
         }
+        if (in_map_entry(x)) {
+            map_entry_error(C, e->span, "take an address");
+            return set_type(e, err_ty(C));
+        }
         mark_addr_taken(x);
         return set_type(e, ptr_to(C, t, ro));
     }
@@ -1813,9 +1897,14 @@ static int check_assignable(Checker *C, ec_Expr *e, const char *what) {
     }
     case E_MEMBER:
         if (e->u.member.field < 0) {
-            error_at(C, e->span, "cannot %s '.len' (use array_push, array_pop and friends to "
-                                 "change a dynamic array's length)",
-                     what);
+            if (e->u.member.x->type->kind == TY_MAP)
+                error_at(C, e->span, "cannot %s '.len' (add and remove keys to change a map's "
+                                     "length)",
+                         what);
+            else
+                error_at(C, e->span, "cannot %s '.len' (use array_push, array_pop and friends "
+                                     "to change a dynamic array's length)",
+                         what);
             return 0;
         }
         if (e->u.member.arrow) {
@@ -1840,7 +1929,7 @@ static int check_assignable(Checker *C, ec_Expr *e, const char *what) {
         return 0;
     case E_INDEX: {
         ec_Type *xt = e->u.index.x->type;
-        if (xt->kind == TY_DYNARRAY) return 1;
+        if (xt->kind == TY_DYNARRAY || xt->kind == TY_MAP) return 1;
         if (xt->kind == TY_SLICE) {
             if (xt->cnst) {
                 error_at(C, e->span, "cannot %s an element of a slice of const elements", what);
@@ -2152,6 +2241,46 @@ static ec_Type *check_dynarr_arg(Checker *C, ec_Expr **ap, const char *fname) {
     return t;
 }
 
+static ec_Type *check_map_arg(Checker *C, ec_Expr **ap, const char *fname) {
+    ec_Type *t = check_expr(C, ap);
+    if (is_err(t)) return t;
+    if (t->kind != TY_MAP) {
+        TN n = tname(t);
+        error_at(C, (*ap)->span, "'%s' needs a map (declared V name[K]), not '%s'", fname, n.s);
+        return err_ty(C);
+    }
+    return t;
+}
+
+/* map_has(m, k), map_get(m, k, &out), map_remove(m, k), map_clear(m). */
+static ec_Type *check_map_call(Checker *C, ec_Expr *e, ec_Builtin b, const char *name) {
+    ec_Expr **args = e->u.call.args;
+    size_t n = b == BI_MAP_CLEAR ? 1 : b == BI_MAP_GET ? 3 : 2, i;
+    ec_Type *t;
+    int ok = 1;
+    if (!check_args_count(C, e, name, n, n)) return set_type(e, err_ty(C));
+    t = check_map_arg(C, &args[0], name);
+    if (is_err(t)) {
+        for (i = 1; i < n; i++) check_expr(C, &args[i]);
+        return set_type(e, err_ty(C));
+    }
+    if (n > 1) ok &= check_expr_to(C, &args[1], t->key, "as a map key");
+    if (b == BI_MAP_GET) {
+        ec_Type *pt = check_expr(C, &args[2]);
+        if (is_err(pt)) return set_type(e, err_ty(C));
+        if (pt->kind != TY_PTR || pt->cnst || !ec_ty_equal(pt->elem, t->elem)) {
+            TN pn = tname(pt), vn = tname(t->elem);
+            error_at(C, args[2]->span, "map_get needs a pointer to the map's value type '%s' "
+                                       "(map_get(m, key, &value)), not '%s'%s",
+                     vn.s, pn.s,
+                     pt->kind == TY_PTR && pt->cnst ? " (it points to const)" : "");
+            return set_type(e, err_ty(C));
+        }
+    }
+    if (!ok) return set_type(e, err_ty(C));
+    return set_type(e, ty(C, b == BI_MAP_CLEAR ? TY_VOID : TY_BOOL));
+}
+
 static int check_index_arg(Checker *C, ec_Expr **ap, const char *what) {
     ec_Type *t = check_expr(C, ap);
     if (is_err(t)) return 0;
@@ -2174,6 +2303,7 @@ static int check_index_arg(Checker *C, ec_Expr **ap, const char *what) {
  *   enum      e N : (name = value ,)*
  *   struct    { Name ; (field : D ,)* }   recursion: @k ; (the k-th enclosing struct, 0 = innermost)
  *   arrays    [N] D (fixed)   [] D (slice)   [.] D (dynamic)
+ *   map       m K D (key, value)
  *   pointer   * D   (to a host handle type: o Name ;)
  *   other     F (function pointer)  B (StringBuilder buffer)  v (void) */
 typedef struct DescBuf {
@@ -2262,6 +2392,11 @@ static void describe(DescBuf *C, const ec_Type *t, DescBuf *v, const ec_Type **s
         return;
     case TY_DYNARRAY:
         desc_puts(C, v, "[.]");
+        describe(C, t->elem, v, stack, depth);
+        return;
+    case TY_MAP:
+        desc_puts(C, v, "m");
+        describe(C, t->key, v, stack, depth);
         describe(C, t->elem, v, stack, depth);
         return;
     case TY_PTR:
@@ -2440,6 +2575,8 @@ static ec_Type *check_builtin_call(Checker *C, ec_Expr *e, ec_Builtin b, const c
         if (e->u.call.nargs == 2)
             check_expr_to(C, &args[1], ty(C, TY_STRING), "as the message of 'assert'");
         return set_type(e, ty(C, TY_VOID));
+    case BI_MAP_HAS: case BI_MAP_GET: case BI_MAP_REMOVE: case BI_MAP_CLEAR:
+        return check_map_call(C, e, b, name);
     case BI_ARRAY_PUSH:
         if (!check_args_count(C, e, name, 2, 2)) return set_type(e, err_ty(C));
         t = check_dynarr_arg(C, &args[0], name);
@@ -2603,7 +2740,7 @@ static ec_Type *check_member(Checker *C, ec_Expr *e) {
         }
         return set_type(e, err_ty(C));
     }
-    if ((is_array_like(t) || is_strlike(t)) && strcmp(name, "len") == 0) {
+    if ((is_array_like(t) || is_strlike(t) || t->kind == TY_MAP) && strcmp(name, "len") == 0) {
         e->u.member.field = -1;
         if (t->kind == TY_ARRAY) set_int_const(e, t->len);
         else if (t->kind == TY_STRING && e->u.member.x->cv.kind == CV_STR)
@@ -2612,7 +2749,7 @@ static ec_Type *check_member(Checker *C, ec_Expr *e) {
     }
     {
         TN n = tname(t);
-        if (is_array_like(t) || is_strlike(t))
+        if (is_array_like(t) || is_strlike(t) || t->kind == TY_MAP)
             error_at(C, e->u.member.name_span, "'%s' has no member named '%s' (only '.len')", n.s,
                      name);
         else
@@ -2623,7 +2760,13 @@ static ec_Type *check_member(Checker *C, ec_Expr *e) {
 
 static ec_Type *check_index(Checker *C, ec_Expr *e) {
     ec_Type *t = check_expr(C, &e->u.index.x);
-    int ok = check_index_arg(C, &e->u.index.idx, "an array index");
+    int ok;
+    if (t->kind == TY_MAP) {
+        if (!check_expr_to(C, &e->u.index.idx, t->key, "as a map key"))
+            return set_type(e, err_ty(C));
+        return set_type(e, t->elem);
+    }
+    ok = check_index_arg(C, &e->u.index.idx, "an array index");
     ec_Expr *idx = e->u.index.idx;
     if (is_err(t) || !ok) return set_type(e, err_ty(C));
     if (is_array_like(t) || is_strlike(t)) {
@@ -2656,6 +2799,10 @@ static ec_Type *check_slice(Checker *C, ec_Expr *e) {
     if (is_strlike(t)) return set_type(e, t);
     if (t->kind == TY_ARRAY) {
         int ro = 0;
+        if (in_map_entry(e->u.slice.x)) {
+            map_entry_error(C, e->span, "slice an array");
+            return set_type(e, err_ty(C));
+        }
         if (lvalue_info(e->u.slice.x, &ro)) mark_addr_taken(e->u.slice.x);
         return set_type(e, slice_of(C, t->elem, ro));
     }
@@ -3097,6 +3244,11 @@ static int check_init(Checker *C, ec_InitList *il, ec_Type *t, ec_Span sp) {
         }
         return ok;
     }
+    if (t->kind == TY_MAP) {
+        error_at(C, sp, "a map cannot be initialized with a brace list; add entries with "
+                        "m[key] = value");
+        return 0;
+    }
     {
         TN n = tname(t);
         if (il->count == 1 && il->items[0].desig == DESIG_NONE)
@@ -3169,8 +3321,9 @@ static void check_var_init(Checker *C, ec_VarDecl *v, ec_Sym *s) {
     if (te_var_const(v->te)) {
         s->is_const = 1;
         if (!v->init) error_at(C, v->name_span, "constant '%s' needs an initializer", v->name);
-        if (t->kind == TY_DYNARRAY) {
-            error_at(C, v->te->span, "const dynamic arrays are not supported yet");
+        if (t->kind == TY_DYNARRAY || t->kind == TY_MAP) {
+            error_at(C, v->te->span, "const %s are not supported yet",
+                     t->kind == TY_MAP ? "maps" : "dynamic arrays");
         }
         if (v->init && v->init->cv.kind != CV_NONE && is_scalar(t)) s->cv = v->init->cv;
     }
@@ -3375,11 +3528,12 @@ static void check_foreach(Checker *C, ec_Stmt *s) {
         if (it->kind == TY_ARRAY || it->kind == TY_DYNARRAY || it->kind == TY_SLICE) elem = it->elem;
         else if (it->kind == TY_STRING) elem = ty(C, TY_CHAR);
         else if (it->kind == TY_BYTES) elem = ty(C, TY_U8);
+        else if (it->kind == TY_MAP) elem = it->key;
         else {
             TN n = tname(it);
             error_at(C, s->u.foreach.iter->span,
                      "cannot iterate over '%s' (for-each needs an array, a dynamic array, a "
-                     "string or Bytes)",
+                     "map, a string or Bytes)",
                      n.s);
         }
     }
@@ -3387,8 +3541,9 @@ static void check_foreach(Checker *C, ec_Stmt *s) {
     if (!vt) vt = elem;
     else if (!is_err(elem) && !is_err(vt) && !implicit_ok(elem, vt)) {
         TN a = tname(elem), b = tname(vt);
-        error_at(C, v->te->span, "loop variable has type '%s' but the elements are '%s'%s", b.s,
-                 a.s, it->kind == TY_STRING ? " (iterating a string yields chars)" : "");
+        error_at(C, v->te->span, "loop variable has type '%s' but the %s are '%s'%s", b.s,
+                 it->kind == TY_MAP ? "keys" : "elements", a.s,
+                 it->kind == TY_STRING ? " (iterating a string yields chars)" : "");
         vt = err_ty(C);
     }
     sym = new_sym(C, SYM_VAR, v->name, v->name_span);

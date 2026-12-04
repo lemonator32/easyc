@@ -24,6 +24,7 @@ typedef enum ec_TypeKind {
     TY_PTR,        /* T *: 2 slots (object, slot offset) */
     TY_SLICE,      /* T[]: 3 slots (object, slot offset, length) */
     TY_FUNC,       /* function pointer: 1 slot */
+    TY_MAP,        /* V[K]: 1 slot, a reference to the map (docs/DEFERRED_FEATURES.md) */
     TY__BUILTIN_COUNT = TY_ENUM
 } ec_TypeKind;
 
@@ -41,8 +42,9 @@ struct ec_Type {
     ec_TypeKind kind;
     const char *name;     /* builtins, structs, enums */
     uint32_t    slots;    /* number of 8-byte value slots */
-    /* TY_ARRAY / TY_DYNARRAY / TY_PTR / TY_SLICE */
+    /* TY_ARRAY / TY_DYNARRAY / TY_PTR / TY_SLICE; TY_MAP: the value type */
     ec_Type    *elem;
+    ec_Type    *key;      /* TY_MAP */
     int         cnst;     /* TY_PTR / TY_SLICE: the elements are read-only */
     /* TY_FUNC */
     ec_Type   **fparams;
@@ -54,7 +56,7 @@ struct ec_Type {
     size_t      nfields;
     int         plain;    /* plain data: only numbers, bool, char, enums, and arrays and
                              structs of those (C-compatible layout, == defined) */
-    int         has_dyn;  /* contains dynamic arrays (zero value must allocate) */
+    int         has_dyn;  /* contains dynamic arrays or maps (zero value must allocate) */
     int         opaque;   /* host handle type: no values, only pointers (`File *`) */
     /* TY_ENUM */
     ec_Sym    **members;

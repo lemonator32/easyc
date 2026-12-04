@@ -168,6 +168,7 @@ struct ec_State {
     size_t       debug_frame;    /* frame and pc of the last instruction seen with a hook */
     uint32_t     debug_pc;
     EC_VEC(char) debug_buf;      /* ec_debug_local's strings */
+    uint64_t     hash_key[2];    /* SipHash key for map keys (vm/map.c), from ec_Config.hash_seed */
 };
 
 /* Should the next allocation point collect first? EC_GC_STRESS builds collect

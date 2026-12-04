@@ -431,6 +431,16 @@ static int parse_array_suffix(Parser *P, ec_TypeExpr *te) {
     } else if (accept(P, TK_DOTDOT)) {
         te->array = ARR_DYN;
         if (!expect(P, TK_RBRACKET, "after '[..'")) return 0;
+    } else if (at(P, TK_KW_CONST) ||
+               (is_builtin_type_kw(P->tok.kind) && P->next.kind != TK_LPAREN) ||
+               (at(P, TK_IDENT) && is_typename(P, &P->tok) && P->next.kind != TK_DOT &&
+                P->next.kind != TK_LPAREN)) {
+        /* `V name[K]`: a map. Type names are known before declarations are
+         * parsed, so a type here cannot be a constant size. */
+        te->array = ARR_MAP;
+        te->map_key = parse_type_base(P);
+        if (!te->map_key) return 0;
+        if (!expect(P, TK_RBRACKET, "after the map's key type")) return 0;
     } else {
         te->array = ARR_FIXED;
         te->array_len = parse_expr(P);
@@ -440,7 +450,9 @@ static int parse_array_suffix(Parser *P, ec_TypeExpr *te) {
     te->array_span = span_from(P, start);
     te->span.end = P->prev.span.end;
     if (at(P, TK_LBRACKET)) {
-        error_here(P, "arrays of arrays are not supported; use an array of structs");
+        error_here(P, te->array == ARR_MAP
+                          ? "a map's values cannot be arrays or maps; wrap them in a struct"
+                          : "arrays of arrays are not supported; use an array of structs");
         return 0;
     }
     return 1;

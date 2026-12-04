@@ -134,6 +134,8 @@ typedef struct Comp {
     EC_VEC(ec_Layout)    layouts;
     EC_VEC(ec_EnumInfo)  enums;
     EC_VEC(ec_CImage)    cimages;
+    EC_VEC(ec_MapInfo)   maps;
+    ec_PtrMap            map_of;    /* map ec_Type* -> maps index + 1 */
     EC_VEC(ec_Fmt)       fmts;
     ec_PtrMap            layout_of; /* ec_Type* -> index + 1 */
     ec_PtrMap            enum_of;   /* ec_Type* -> index + 1 */
@@ -371,7 +373,7 @@ static int64_t enum_zero(const ec_Type *t) {
 static int needs_init(const ec_Type *t) {
     size_t i;
     switch (t->kind) {
-    case TY_DYNARRAY: return 1;
+    case TY_DYNARRAY: case TY_MAP: return 1;
     case TY_ENUM: return enum_zero(t) != 0;
     case TY_ARRAY: return needs_init(t->elem);
     case TY_STRUCT:
@@ -385,6 +387,7 @@ static int needs_init(const ec_Type *t) {
 typedef EC_VEC(ec_LayoutSlot) SlotVec;
 
 static int32_t layout_index(Comp *C, const ec_Type *t);
+static int32_t map_index(Comp *C, const ec_Type *t);
 
 static void push_slot(Comp *C, SlotVec *out, uint32_t kind, uint32_t aux) {
     ec_LayoutSlot s;
@@ -406,6 +409,7 @@ static void flatten(Comp *C, const ec_Type *t, SlotVec *out) {
     case TY_F64: push_slot(C, out, LK_F64, 0); return;
     case TY_STRING: case TY_BYTES: push_slot(C, out, LK_STR, 0); return;
     case TY_DYNARRAY: push_slot(C, out, LK_DYN, (uint32_t)layout_index(C, t->elem)); return;
+    case TY_MAP: push_slot(C, out, LK_MAP, (uint32_t)map_index(C, t)); return;
     case TY_ENUM: push_slot(C, out, LK_ENUM, (uint32_t)(int32_t)enum_zero(t)); return;
     case TY_SBUF: push_slot(C, out, LK_REF, 0); return;
     case TY_PTR:
@@ -435,7 +439,8 @@ static void set_layout(Comp *C, int32_t at, SlotVec *slots) {
     for (i = 0; i < slots->count; i++) {
         const ec_LayoutSlot *s = &slots->items[i];
         if (ec_lk_is_ref(s->kind)) L.has_refs = 1;
-        if (s->kind == LK_DYN || (s->kind == LK_ENUM && s->aux != 0)) L.needs_init = 1;
+        if (s->kind == LK_DYN || s->kind == LK_MAP || (s->kind == LK_ENUM && s->aux != 0))
+            L.needs_init = 1;
     }
     EC_VEC_FREE(C->A, slots);
     if (!C->err) C->layouts.items[at] = L;
@@ -463,6 +468,36 @@ static int32_t layout_index(Comp *C, const ec_Type *t) {
     }
     flatten(C, t, &slots);
     set_layout(C, at, &slots);
+    return at;
+}
+
+/* The module's description of map type t: its entry layout (the key's
+ * slot, then the value's) and how keys compare and show. */
+static int32_t map_index(Comp *C, const ec_Type *t) {
+    void *v = ec_ptrmap_get(&C->map_of, t);
+    SlotVec slots = {NULL, 0, 0};
+    ec_MapInfo mi;
+    int32_t at, lay;
+    if (v) return (int32_t)((uintptr_t)v - 1);
+    if (C->err) return 0;
+    memset(&mi, 0, sizeof mi);
+    EC_VEC_PUSH(C->A, &C->maps, mi, &C->err);
+    if (C->err) return 0;
+    at = (int32_t)C->maps.count - 1;
+    /* Registered first: the value may be a struct holding a map of itself. */
+    if (ec_ptrmap_put(&C->map_of, t, (void *)(uintptr_t)(at + 1)) != 0) {
+        C->err = 1;
+        return 0;
+    }
+    lay = reserve_layout(C);
+    if (C->err) return 0;
+    flatten(C, t->key, &slots);
+    flatten(C, t->elem, &slots);
+    set_layout(C, lay, &slots);
+    mi.entry_layout = (uint32_t)lay;
+    mi.strkey = t->key->kind == TY_STRING || t->key->kind == TY_BYTES;
+    mi.keydesc = local_desc(C, t->key);
+    if (!C->err) C->maps.items[at] = mi;
     return at;
 }
 
@@ -844,6 +879,22 @@ static void addr_of(Comp *C, ec_Expr *e, Addr *a) {
             EMIT(C, OP_DIDX, a->offr, obj, idx, (int32_t)xt->elem->slots, sgn);
             return;
         }
+        if (xt->kind == TY_MAP) {
+            /* The entry's location, used at once: entries move when the map
+             * changes, so map element addresses never escape (the checker
+             * rejects &m[k]). */
+            int32_t m = expr_reg(C, e->u.index.x);
+            int32_t k = expr_reg(C, e->u.index.idx);
+            int32_t r = alloc_slots(C, 2);
+            set_pos(C, e);
+            EMIT(C, OP_MREF, r, m, k);
+            a->space = A_HEAP;
+            a->base = 0;
+            a->objr = r;
+            a->offr = r + 1;
+            a->own = 1;
+            return;
+        }
         if (xt->kind == TY_SLICE) {
             int32_t sl = expr_reg(C, e->u.index.x);
             idx = expr_reg(C, e->u.index.idx);
@@ -1068,12 +1119,55 @@ static void conv_into(Comp *C, ec_Expr *x, const ec_Type *to, int32_t dst) {
     if (to->kind == TY_ENUM) EMIT(C, OP_TOENUM, dst, dst, enum_index(C, to));
 }
 
+/* Is e storage inside a map's entry? (as in sema/check.c) */
+static int in_map_entry(const ec_Expr *e) {
+    switch (e->kind) {
+    case E_MEMBER: return !e->u.member.arrow && in_map_entry(e->u.member.x);
+    case E_INDEX:
+        if (e->u.index.x->type->kind == TY_MAP) return 1;
+        return e->u.index.x->type->kind == TY_ARRAY && in_map_entry(e->u.index.x);
+    default: return 0;
+    }
+}
+
 static void assign_into(Comp *C, ec_Expr *e, int32_t dst) {
     ec_Expr *lhs = e->u.assign.lhs, *rhs = e->u.assign.rhs;
     const ec_Type *t = e->type;
     uint32_t n = t->slots;
     Addr a;
 
+    if (e->u.assign.op == TK_ASSIGN && lhs->kind == E_INDEX &&
+        lhs->u.index.x->type->kind == TY_MAP) {
+        /* m[k] = v: insert or replace in one step. */
+        int32_t m = expr_reg(C, lhs->u.index.x);
+        int32_t k = expr_reg(C, lhs->u.index.idx);
+        int32_t r = alloc_slots(C, n);
+        expr_into(C, rhs, r);
+        set_pos(C, e);
+        EMIT(C, OP_MPUT, m, k, r);
+        if (dst >= 0) move(C, dst, r, n);
+        return;
+    }
+    if (in_map_entry(lhs)) {
+        /* Evaluate the right side before looking the entry up, so that it
+         * cannot change the map between the lookup and the store. */
+        int32_t r = alloc_slots(C, n);
+        int32_t cur;
+        expr_into(C, rhs, r);
+        addr_of(C, lhs, &a);
+        set_pos(C, e);
+        if (e->u.assign.op == TK_ASSIGN) {
+            store_addr(C, &a, r, n);
+            if (dst >= 0) move(C, dst, r, n);
+            return;
+        }
+        cur = alloc_slots(C, 1);
+        load_addr(C, &a, cur, 1);
+        emit_binop(C, e->u.assign.op, t, rhs->type, cur, cur, r);
+        store_addr(C, &a, cur, 1);
+        if (dst >= 0) move(C, dst, cur, 1);
+        return;
+    }
     addr_of(C, lhs, &a);
     if (e->u.assign.op == TK_ASSIGN) {
         /* Evaluating straight into the variable is only safe when the right
@@ -1173,6 +1267,7 @@ static void expr_into(Comp *C, ec_Expr *e, int32_t dst) {
             xt = e->u.member.x->type;
             if (xt->kind == TY_STRING || xt->kind == TY_BYTES) EMIT(C, OP_SLEN, dst, x);
             else if (xt->kind == TY_SLICE) EMIT(C, OP_MOV, dst, x + 2);
+            else if (xt->kind == TY_MAP) EMIT(C, OP_MLEN, dst, x);
             else EMIT(C, OP_DLEN, dst, x);
             return;
         }
@@ -1506,6 +1601,22 @@ static void builtin_into(Comp *C, ec_Expr *e, int32_t dst) {
         EMIT(C, OP_ACLR, obj);
         return;
     }
+    case BI_MAP_CLEAR: {
+        int32_t m = expr_reg(C, args[0]);
+        set_pos(C, e);
+        EMIT(C, OP_MCLR, m);
+        return;
+    }
+    case BI_MAP_HAS: case BI_MAP_REMOVE: case BI_MAP_GET: {
+        int32_t m = expr_reg(C, args[0]);
+        int32_t k = expr_reg(C, args[1]);
+        int32_t p = e->u.call.builtin == BI_MAP_GET ? expr_reg(C, args[2]) : -1;
+        if (dst < 0) dst = alloc_slots(C, 1);
+        set_pos(C, e);
+        if (p >= 0) EMIT(C, OP_MGET, dst, m, k, p);
+        else EMIT(C, e->u.call.builtin == BI_MAP_HAS ? OP_MHAS : OP_MREM, dst, m, k);
+        return;
+    }
     case BI_WRAPPING_ADD: case BI_WRAPPING_SUB: case BI_WRAPPING_MUL: {
         int32_t a = expr_reg(C, args[0]);
         int32_t b = expr_reg(C, args[1]);
@@ -1829,7 +1940,9 @@ static void foreach_stmt(Comp *C, ec_Stmt *s) {
     ec_Expr *it = s->u.foreach.iter;
     const ec_Type *itype = it->type;
     const ec_Type *vt = v->sym->type;
-    const ec_Type *et = itype->kind == TY_STRING || itype->kind == TY_BYTES ? NULL : itype->elem;
+    const ec_Type *et = itype->kind == TY_STRING || itype->kind == TY_BYTES ? NULL
+                        : itype->kind == TY_MAP                             ? itype->key
+                                                                            : itype->elem;
     int32_t mark = C->fs->top;
     int32_t var = alloc_slots(C, vt->slots);
     int32_t box = v->sym->boxed ? alloc_slots(C, 1) : -1;
@@ -1860,6 +1973,27 @@ static void foreach_stmt(Comp *C, ec_Stmt *s) {
         stmt(C, s->u.foreach.body);
         cont = here(C);
         EMIT(C, OP_ADD, i, i, one, K_I64);
+        EMIT(C, OP_JMP, top);
+        pop_loop(C, li, here(C), cont);
+        patch(C, jend, here(C));
+        C->fs->top = mark;
+        return;
+    }
+    if (itype->kind == TY_MAP) {
+        /* Keys in insertion order; MNEXT throws if keys were added or removed. */
+        int32_t m = alloc_slots(C, 1), st = alloc_slots(C, 2);
+        int32_t key = convert ? alloc_slots(C, 1) : var;
+        expr_into(C, it, m);
+        EMIT(C, OP_MITER, st, m);
+        top = here(C);
+        C->fs->pos = s->span.start;
+        jend = EMIT(C, OP_MNEXT, key, m, st, 0) + 3;
+        if (convert) EMIT(C, OP_CONV, var, key, kind_of(et), kind_of(vt));
+        if (box >= 0) new_box(C, vt, box, var);
+        add_local(C, v->sym);
+        li = push_loop(C, s);
+        stmt(C, s->u.foreach.body);
+        cont = here(C);
         EMIT(C, OP_JMP, top);
         pop_loop(C, li, here(C), cont);
         patch(C, jend, here(C));
@@ -2447,6 +2581,7 @@ static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int u
     ec_ptrmap_init(&C.fref_of, C.A);
     ec_ptrmap_init(&C.gmod_of, C.A);
     ec_ptrmap_init(&C.desc_of, C.A);
+    ec_ptrmap_init(&C.map_of, C.A);
     C.debug = S->debug_info;
 
     /* Its own functions come first in the function table. */
@@ -2487,6 +2622,9 @@ static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int u
     M->ncimages = (uint32_t)C.cimages.count;
     M->cimages = (ec_CImage *)ec_arena_dup(&M->arena, C.cimages.items,
                                            C.cimages.count * sizeof *C.cimages.items);
+    M->nmaps = (uint32_t)C.maps.count;
+    M->maps = (ec_MapInfo *)ec_arena_dup(&M->arena, C.maps.items,
+                                         C.maps.count * sizeof *C.maps.items);
     M->nfmts = (uint32_t)C.fmts.count;
     M->fmts = (ec_Fmt *)ec_arena_dup(&M->arena, C.fmts.items, C.fmts.count * sizeof *C.fmts.items);
     M->nfref = (uint32_t)C.fref.count;
@@ -2523,6 +2661,7 @@ static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int u
     EC_VEC_FREE(C.A, &C.layouts);
     EC_VEC_FREE(C.A, &C.enums);
     EC_VEC_FREE(C.A, &C.cimages);
+    EC_VEC_FREE(C.A, &C.maps);
     EC_VEC_FREE(C.A, &C.fmts);
     EC_VEC_FREE(C.A, &C.fref);
     EC_VEC_FREE(C.A, &C.gmods);
@@ -2531,6 +2670,7 @@ static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int u
     ec_ptrmap_free(&C.fref_of);
     ec_ptrmap_free(&C.gmod_of);
     ec_ptrmap_free(&C.desc_of);
+    ec_ptrmap_free(&C.map_of);
 
     ok = !C.err && !C.too_large;
     return ok ? 0 : -1;

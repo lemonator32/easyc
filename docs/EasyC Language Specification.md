@@ -44,7 +44,7 @@ Its semantics differ substantially from C: memory is garbage-collected, pointers
 ### 1.3 Open design questions
 
 - Are the proposed spellings that depart from C (`T name[..]` for dynamic arrays, `new`, `import`, `export`, the `a[i:j]` slice expression) the right ones, or should they be closer to C?
-- Should the first release include `any` and sum types for host-value exchange, or are typed native handles enough (section 11)?
+- ~~Should the first release include `any` and sum types for host-value exchange?~~ Settled: `any` is not planned, maps were added (3.6.1), and sum types stay deferred as a possible checked, tagged union (section 11, [`DEFERRED_FEATURES.md`](DEFERRED_FEATURES.md)).
 - Which audience and host application demonstrate a compelling reason to choose EasyC over Lua, Wren, Janet, or another embedding option? Example hosts and benchmarks exist (10.5), but this is still unvalidated.
 
 The syntax and semantics below are proposals that make these questions concrete. Examples illustrate a direction; they do not by themselves settle the final language.
@@ -85,20 +85,21 @@ const int *q = &x;             // pointer to read-only int
 int a[5];                      // fixed-size array
 int s[] = a;                   // slice (a checked view)
 int list[..];                  // dynamic array (growable)
+int ages[string];              // map from string to int (3.6.1)
 typedef int (*BinaryOp)(int, int);   // function pointer type
 BinaryOp op = add;
 ```
 
 Rules:
 
-- A declarator may contain `*` (pointer), one array suffix (`[N]`, `[]`, or `[..]`), or a function-pointer form `T (*name)(Params)`. Arrays of pointers (`int *a[4]`) are allowed. Pointers to arrays and arrays of arrays are not: use a struct.
+- A declarator may contain `*` (pointer), one array suffix (`[N]`, `[]`, `[..]`, or a map's `[K]`, where `K` names a type), or a function-pointer form `T (*name)(Params)`. Arrays of pointers (`int *a[4]`) are allowed. Pointers to arrays and maps, arrays of arrays, and maps of arrays or maps are not: use a struct.
 - Function pointer types are declared through `typedef` (5.3), which is the only place the `(*name)(...)` form is needed.
 - `const` follows C: `const int *p` is a pointer to a read-only `int`, and `int *const p` is a pointer that cannot be reseated.
-- Type names are resolved before parsing declarations, so `a * b;` is an expression statement unless `a` names a type.
+- Type names are resolved before parsing declarations, so `a * b;` is an expression statement unless `a` names a type, and `int a[N]` (an array of constant size `N`) and `int m[K]` (a map keyed by type `K`) cannot be confused.
 
 ### 3.3 Zero values and initialization
 
-Every variable is initialized. A declaration without an initializer gets the type's **zero value**: `0`, `0.0`, `false`, `'\0'`, `NULL`, `""`, zeroed arrays and structs, an empty dynamic array, and the enum member whose value is `0` (or the first member if none is `0`). Reading an uninitialized variable is therefore impossible. There are no implicit global variables.
+Every variable is initialized. A declaration without an initializer gets the type's **zero value**: `0`, `0.0`, `false`, `'\0'`, `NULL`, `""`, zeroed arrays and structs, an empty dynamic array or map, and the enum member whose value is `0` (or the first member if none is `0`). Reading an uninitialized variable is therefore impossible. There are no implicit global variables.
 
 ### 3.4 Conversions
 
@@ -150,6 +151,25 @@ int t = sum(a);        // 10
 - `new T[n]` allocates a zeroed, garbage-collected buffer of `n` elements and returns a slice (4.2).
 - Initializers use C-style braces and designators: `int a[3] = {1, 2, 3};`, `int xs[..] = {1, 2, 3};`.
 - Bounds checking is always on.
+
+#### 3.6.1 Maps
+
+`V name[K]` is a **map** from keys of type `K` to values of type `V`. Like a dynamic array it is a managed reference type: assignment and passing share the map, and the zero value is a new empty map. A function that returns a map uses a `typedef` (`typedef int Counts[string];`).
+
+```c
+int ages[string];
+ages["bob"] = 42;              // insert, or replace the value
+ages["bob"]++;                 // update in place
+int a = ages["bob"];           // throws an error if the key is missing
+if (map_has(ages, "ann")) { ... }
+for (string name : ages) print("%s %d", name, ages[name]);
+```
+
+- **Keys** may be integers, `char`, `bool`, enums, `string` and `Bytes`: the types whose `==` compares values and never fails. Floating-point keys are not allowed (NaN is not equal to itself, and `0.0 == -0.0` while their bits differ), and neither are structs or pointers.
+- **Reading a missing key throws an `error`**, as an index out of range does. `map_has(m, k)` tests for a key and `map_get(m, k, &v)` stores its value and returns whether it was present. `map_remove(m, k)` removes a key and returns whether it was present; `map_clear(m)` removes every key. `m.len` is the number of entries.
+- **Iteration** (`for (K k : m)`) visits keys in insertion order, the same on every platform and every run. Replacing a value keeps its key's position; removing a key and inserting it again moves it to the end. Adding or removing keys while a loop iterates over the map throws an `error` at the loop's next step; replacing values is allowed.
+- **No address of a map element can be taken**, because entries move when the map grows: `&m[k]`, `&m[k].field`, slicing an array inside an entry, and passing such an array as a slice are load-time errors. Reading, assigning and updating entries in place (`m[k].hp -= 1`) are allowed. To share an entry, store pointers in the map.
+- Maps have no `==`, no brace initializer, and no `const` form yet.
 
 ### 3.7 Strings
 
@@ -309,14 +329,14 @@ Operators and precedence follow C, with these differences:
 
 ### 6.2 Built-in functions
 
-These are ordinary functions known to the type checker, not macros: `print`, `to_string`, `parse_int`, `parse_double`, `assert(cond, msg)`, `array_push`, `array_pop`, `array_insert`, `array_remove`, `array_clear`, `arena_create`, `arena_reset`, `arena_destroy`, `to_bytes`, `from_bytes`, `copy(dst, src)` (copies `src.len` elements into a slice at least as long, with `memmove` semantics), and `sizeof(T)` for plain-data types. The standard library will add math, string, and I/O functions (I/O only when the host allows it).
+These are ordinary functions known to the type checker, not macros: `print`, `to_string`, `parse_int`, `parse_double`, `assert(cond, msg)`, `array_push`, `array_pop`, `array_insert`, `array_remove`, `array_clear`, `map_has`, `map_get`, `map_remove`, `map_clear`, `arena_create`, `arena_reset`, `arena_destroy`, `to_bytes`, `from_bytes`, `copy(dst, src)` (copies `src.len` elements into a slice at least as long, with `memmove` semantics), and `sizeof(T)` for plain-data types. The standard library will add math, string, and I/O functions (I/O only when the host allows it).
 
 ## 7. Statements
 
 C's `if`, `else`, `while`, `do/while`, `for`, `return`, `break`, `continue`, and blocks are unchanged, with these additions:
 
 - **`for` bindings are per-iteration.**
-- **`for (T x : expr)`** iterates over arrays, slices, dynamic arrays, and strings (as `char`).
+- **`for (T x : expr)`** iterates over arrays, slices, dynamic arrays, strings (as `char`), `Bytes` (as `byte`), and the keys of maps, in insertion order (3.6.1).
 - **Labels:** `outer: for (...) { ... break outer; }`. `continue label;` also works.
 - `defer` runs at block exit (4.3).
 
@@ -435,7 +455,7 @@ The collector is **non-moving mark-and-sweep**. Values on the value stack are ro
 
 When a run ends with an uncaught `error`, `ec_last_error` describes it exactly as a script would see it in `catch`: its message, its code (`-1` for errors raised by the runtime), and its trace, plus where it was raised. The same error is written to the configured error sink. Load errors are reported as diagnostics with file, line, and column.
 
-Hosts can set a memory limit, which covers everything the state allocates, and an instruction limit for each run. `ec_interrupt` stops a run from another thread or a signal handler. Exceeding a limit is **not catchable** by scripts (section 8). In yield mode, a run that uses up its instruction budget is suspended rather than stopped, and `ec_resume` continues it with a fresh budget.
+Hosts can set a memory limit, which covers everything the state allocates, and an instruction limit for each run. A map operation counts as one step, so map keys are hashed with a seeded hash that scripts cannot predict, keeping them from choosing keys that collide; hosts running untrusted scripts should set `ec_Config.hash_seed` from a random source. `ec_interrupt` stops a run from another thread or a signal handler. Exceeding a limit is **not catchable** by scripts (section 8). In yield mode, a run that uses up its instruction budget is suspended rather than stopped, and `ec_resume` continues it with a fresh budget.
 
 A script has no ambient authority: the language and its standard library have no file, network, process, clock, or environment access, so a script affects the world only through the natives its host registers. Checked operations, unforgeable handles, limits, and independent states contain a script, but they are not a complete security sandbox. Native functions run with the host's privileges and are the trust boundary. Memory and time spent inside natives are not counted against the limits. Hostile code needs operating-system isolation as well.
 
@@ -451,12 +471,12 @@ These were in earlier drafts or are common in other languages. They are excluded
 | --- | --- |
 | Macros (`define`, `name!(...)`) and `if const` | Deferred; no preprocessor |
 | Generics | Not initially |
-| Sum types, tuples, intersection types, `any` | Deferred; typed native handles cover host exchange for now |
+| `any` | No: it would move type errors to run time, and every need found has a typed answer ([`DEFERRED_FEATURES.md`](DEFERRED_FEATURES.md)) |
+| Sum types, tuples, intersection types | Deferred; use a struct with an enum tag. Sum types may return once, as a checked, tagged `union` |
 | Nullable-type syntax `T?`, `??`, `?.` | Dropped; pointers may be `NULL` and are checked |
 | Methods and `Type.method` syntax | Dropped; use functions with a name prefix (`Player_damage(&p, 5)`) |
-| Closures and anonymous functions | Deferred; function pointers only |
-| Built-in map type | Deferred; may return as a standard-library or host-registered type |
-| Unions | Deferred |
+| Closures and anonymous functions | Deferred; function pointers only. A callback takes an id and looks its data up in a map, as C's `void *user_data` does |
+| Unions | Deferred: the precise collector needs to know which slots hold references, so a union of references needs a runtime tag (see sum types) |
 | Pointer arithmetic, `alloc!`, `free!`, `resize!` | Dropped in favor of slices, `new`, and arenas |
 | Classes, inheritance, operator overloading, multiple inheritance | No |
 | Async/await | Later, if needed |

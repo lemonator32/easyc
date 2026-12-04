@@ -20,11 +20,13 @@ typedef enum ec_ObjKind {
     OBJ_DYN,    /* array of value slots: dynamic arrays, boxes, `new`, globals */
     OBJ_BUF,    /* growable byte buffer (StringBuilder) */
     OBJ_HANDLE, /* a host object (ec_push_handle): scripts hold it as `T *` */
-    OBJ_ARENA   /* an arena (`Arena *`): allocates from chunks, which are OBJ_DYN */
+    OBJ_ARENA,  /* an arena (`Arena *`): allocates from chunks, which are OBJ_DYN */
+    OBJ_MAP     /* a map (`V name[K]`): its entries are an OBJ_DYN */
 } ec_ObjKind;
 
-/* ec_Obj.chunk: whether an OBJ_DYN is an arena chunk (docs/ARENAS.md). */
-enum { EC_CHUNK_NONE, EC_CHUNK_LIVE, EC_CHUNK_DEAD };
+/* ec_Obj.chunk: whether an OBJ_DYN is an arena chunk (docs/ARENAS.md), or
+ * a map's former entries (EC_CHUNK_MOVED: the map was compacted or cleared). */
+enum { EC_CHUNK_NONE, EC_CHUNK_LIVE, EC_CHUNK_DEAD, EC_CHUNK_MOVED };
 
 typedef struct ec_Obj {
     struct ec_Obj *next;
@@ -39,6 +41,7 @@ typedef struct ec_Obj {
 typedef struct ec_String {
     ec_Obj   obj;
     uint32_t len;
+    uint32_t hash; /* as a map key (vm/map.c), with the top bit set; 0 until needed */
 } ec_String;
 
 #define EC_STR_DATA(s) ((char *)((s) + 1))
@@ -119,6 +122,58 @@ void         ec_arena_obj_destroy(ec_State *S, ec_ArenaObj *a);
 
 /* The error for an access through a pointer or slice into a dead chunk. */
 #define EC_ARENA_GONE "arena memory was used after arena_reset or arena_destroy"
+
+/* A map (docs/DEFERRED_FEATURES.md). Entries are kept in insertion order in
+ * `ents`, an ordinary OBJ_DYN whose elements are the key's slot followed by
+ * the value's slots, so the collector traces them like any array. Removed
+ * entries are zeroed and flagged; they are dropped when the entries are
+ * compacted, which happens when the array is full and half of it is
+ * removed entries. Compacting and clearing move the entries to a new
+ * object and empty the old one, so a stale entry address fails its length
+ * check instead of reaching another entry.
+ *
+ * `index` is an open-addressing table of entry numbers + 1 (0: empty;
+ * UINT32_MAX: a removed entry) with at least twice as many slots as `ents`
+ * has room for. Keys are hashed with
+ * SipHash-1-3 under the state's secret seed, so a script cannot choose keys
+ * that collide. */
+struct ec_MapInfo;
+
+typedef struct ec_Map {
+    ec_Obj                   obj;
+    const struct ec_MapInfo *info;
+    const ec_Layout         *elay;    /* one entry */
+    ec_Dyn                  *ents;
+    uint32_t                *hashes;  /* per entry: its hash; EC_MAP_REMOVED once removed */
+    uint32_t                 hcap;
+    uint32_t                *index;
+    uint32_t                 icap;    /* 0 or a power of two */
+    uint32_t                 count;   /* live entries */
+    uint32_t                 version; /* changes to the set of keys, checked by for loops */
+} ec_Map;
+
+#define EC_MAP_REMOVED 0x80000000u
+
+/* The error for an entry address used after its map moved its entries. */
+#define EC_MAP_MOVED "the map changed while one of its entries was being updated"
+
+/* A new empty map. NULL on out of memory. */
+ec_Map *ec_map_new(ec_State *S, const struct ec_MapInfo *info, const ec_Layout *elay);
+/* The entry number of `key`, or -1. */
+int64_t ec_map_find(ec_State *S, const ec_Map *m, ec_Value key);
+/* The entry of `key`, added (with a zero-bit value) if missing; *added
+ * says which. Returns the entry number, -1 on out of memory, -2 if the map
+ * would be too large. */
+int64_t ec_map_put(ec_State *S, ec_Map *m, ec_Value key, int *added);
+/* Remove `key`; returns whether it was present. */
+int     ec_map_remove(ec_State *S, ec_Map *m, ec_Value key);
+/* Remove every entry. Returns -1 on out of memory (nothing changes). */
+int     ec_map_clear(ec_State *S, ec_Map *m);
+/* The first live entry at or after `pos`, or the number of entries. */
+static inline uint32_t ec_map_next(const ec_Map *m, uint32_t pos) {
+    while (pos < m->ents->len && (m->hashes[pos] & EC_MAP_REMOVED)) pos++;
+    return pos;
+}
 
 /* The open handle of type `tid` to `ptr`, created if there is none. NULL on
  * out of memory. */

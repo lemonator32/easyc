@@ -88,6 +88,14 @@ typedef struct ec_CImage {
     ec_CImageField *fields;
 } ec_CImage;
 
+/* A map type (docs/DEFERRED_FEATURES.md): its entries' layout and how its
+ * keys are compared and shown. */
+typedef struct ec_MapInfo {
+    uint32_t    entry_layout; /* the key's slot, then the value's slots */
+    uint32_t    strkey;       /* keys are strings or Bytes, compared by content */
+    const char *keydesc;      /* the key type's descriptor (vm/show.c), for messages */
+} ec_MapInfo;
+
 /* Where a module is in running its global initializers (vm/vm.c). */
 enum { EC_INIT_NONE, EC_INIT_QUEUED, EC_INIT_RUNNING, EC_INIT_DONE };
 
@@ -126,6 +134,8 @@ struct ec_Module {
     uint32_t          nenums;
     ec_CImage        *cimages;
     uint32_t          ncimages;
+    ec_MapInfo       *maps;
+    uint32_t          nmaps;
     ec_Fmt           *fmts;
     uint32_t          nfmts;
 

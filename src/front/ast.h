@@ -32,7 +32,7 @@ typedef struct ec_Const {
 
 /* ---- types as written --------------------------------------------------------- */
 
-typedef enum ec_ArraySuffix { ARR_NONE = 0, ARR_FIXED, ARR_SLICE, ARR_DYN } ec_ArraySuffix;
+typedef enum ec_ArraySuffix { ARR_NONE = 0, ARR_FIXED, ARR_SLICE, ARR_DYN, ARR_MAP } ec_ArraySuffix;
 
 typedef struct ec_TypeExpr {
     ec_Span        span;
@@ -45,6 +45,7 @@ typedef struct ec_TypeExpr {
     ec_Span        ptr_span;
     ec_ArraySuffix array;
     ec_Expr       *array_len;  /* ARR_FIXED */
+    struct ec_TypeExpr *map_key; /* ARR_MAP: the key type of `V name[K]` */
     ec_Span        array_span;
     int            is_funcptr; /* typedef R (*Name)(...): this TypeExpr is R */
     struct ec_TypeExpr **fparams; /* is_funcptr: parameter types */
@@ -98,6 +99,7 @@ typedef enum ec_Builtin {
     BI_FORMAT, BI_COPY, BI_ABS, BI_MIN, BI_MAX, BI_CLAMP,
     BI_SB_APPENDF,
     BI_TO_BYTES, BI_FROM_BYTES, /* docs/SERIALIZATION.md */
+    BI_MAP_HAS, BI_MAP_GET, BI_MAP_REMOVE, BI_MAP_CLEAR, /* docs/DEFERRED_FEATURES.md */
     BI_REPL_SHOW,   /* __repl_show(e): "TYPE\nVALUE" (REPL layers only, api/session.c) */
     BI_REPL_TYPEOF, /* __repl_typeof(e): the type name of e, not evaluated (REPL layers only) */
     BI_NATIVE, /* a library function implemented in C (vm/stdlib.c) */

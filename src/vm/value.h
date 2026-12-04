@@ -48,11 +48,12 @@ typedef enum ec_LayoutKind {
     LK_STR,  /* ec_String * (traced) */
     LK_DYN,  /* dynamic array reference (traced); aux = element layout index */
     LK_ENUM, /* enum; aux = zero value (int32 bits) */
-    LK_REF   /* other heap reference: pointer/slice object, builder buffer (traced) */
+    LK_REF,  /* other heap reference: pointer/slice object, builder buffer (traced) */
+    LK_MAP   /* map reference (traced); aux = index into the module's maps */
 } ec_LayoutKind;
 
 static inline int ec_lk_is_ref(uint32_t k) {
-    return k == LK_STR || k == LK_DYN || k == LK_REF;
+    return k == LK_STR || k == LK_DYN || k == LK_REF || k == LK_MAP;
 }
 
 typedef struct ec_LayoutSlot {

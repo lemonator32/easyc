@@ -166,6 +166,48 @@ static ec_State *new_with_sink(Sink *out, uint64_t max_instructions) {
     return ec_new(&cfg);
 }
 
+/* Map order is insertion order, whatever the hash seed. */
+EC_TEST(api_hash_seed) {
+    static const char src[] = "int main() {\n"
+                              "    int m[string];\n"
+                              "    for (int i = 0; i < 50; i++) m[format(\"k%d\", i * 7 % 50)] = i;\n"
+                              "    for (int i = 0; i < 50; i += 3) map_remove(m, format(\"k%d\", i));\n"
+                              "    for (string k : m) print(\"%s=%d\", k, m[k]);\n"
+                              "    return m.len;\n"
+                              "}\n";
+    static const uint64_t seeds[] = {0, 1, 0xdeadbeefcafef00dull};
+    char first[sizeof ((Sink *)0)->buf];
+    size_t i;
+    first[0] = '\0';
+    for (i = 0; i < sizeof seeds / sizeof seeds[0]; i++) {
+        Sink out;
+        ec_Config cfg;
+        ec_State *S;
+        ec_Module *m = NULL;
+        int code = 0;
+        ec_config_init(&cfg);
+        EC_CHECK_EQ_U(cfg.hash_seed, 0);
+        memset(&out, 0, sizeof out);
+        cfg.out = sink_write;
+        cfg.io_ud = &out;
+        cfg.hash_seed = seeds[i];
+        S = ec_new(&cfg);
+        EC_CHECK(S != NULL);
+        if (!S) return;
+        EC_CHECK_EQ_I(ec_load(S, "seed.ec", src, strlen(src), &m), EC_OK);
+        EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+        EC_CHECK_EQ_I(code, 33);
+        if (i == 0) {
+            memcpy(first, out.buf, out.len + 1);
+            EC_CHECK(strncmp(first, "k0=0\nk7=1\n", 10) != 0); /* k0 was removed */
+            EC_CHECK(strncmp(first, "k7=1\nk14=2\n", 11) == 0);
+        } else {
+            EC_CHECK_STR(out.buf, first);
+        }
+        ec_free(S);
+    }
+}
+
 EC_TEST(api_run_main) {
     const char *src = "int counter = 40;\n"
                       "int main() {\n"
@@ -1157,6 +1199,17 @@ EC_TEST(api_session_layers) {
     EVAL_IS(sess, "to_bytes((uint16)258)", "<02 01> : Bytes");
     EVAL_IS(sess, "Bytes nothing;", "");
     EVAL_IS(sess, "nothing", "<> : Bytes");
+    /* Maps show their entries in insertion order. */
+    EVAL_IS(sess, "int ages[string];", "");
+    EVAL_IS(sess, "ages", "{} : int[string]");
+    EC_CHECK_EQ_I(eval(sess, "ages[\"bob\"] = 42; ages[\"ann\"] = 7;").st, EC_OK);
+    EVAL_IS(sess, "ages", "{\"bob\": 42, \"ann\": 7} : int[string]");
+    EVAL_IS(sess, "enum Side { LEFT, RIGHT };", "");
+    EVAL_IS(sess, "bool sides[Side];", "");
+    EC_CHECK_EQ_I(eval(sess, "sides[RIGHT] = true;").st, EC_OK);
+    EVAL_IS(sess, "sides", "{RIGHT: true} : bool[Side]");
+    EVAL_IS(sess, "ages[\"ann\"]", "7 : int");
+    EC_CHECK_EQ_I(eval(sess, "ages[\"zed\"]").st, EC_ERR_RUNTIME);
     /* Arenas, and arena memory after a reset. */
     EVAL_IS(sess, "Arena *ar = arena_create(0);", "");
     EVAL_IS(sess, "ar", "<Arena> : Arena *");

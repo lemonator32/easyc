@@ -103,6 +103,13 @@ typedef struct ec_Config {
     /* Compile tables of local variables, so that a debug hook can inspect
      * them (ec_debug_local). Costs memory per loaded function. */
     int                debug_info;
+    /* Seed for hashing map keys. Map order never depends on it (maps keep
+     * insertion order); it keeps scripts from choosing keys that collide,
+     * which would make map operations slow while the instruction budget
+     * counts them as one step each. With 0, the state derives a seed from
+     * addresses, which may be predictable (always under WebAssembly): hosts
+     * that run untrusted scripts should set it from a random source. */
+    uint64_t           hash_seed;
     /* New fields are appended here. */
 } ec_Config;
 

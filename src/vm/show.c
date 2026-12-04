@@ -146,14 +146,19 @@ static uint32_t skip(const char **d) {
     if (!c) return 0;
     switch (c) {
     case '{': return skip_struct(d);
-    case 'e':
-        while (**d && **d != ':') (*d)++;
-        if (**d) (*d)++;
-        while (**d && ((**d >= 'a' && **d <= 'z') || (**d >= 'A' && **d <= 'Z') ||
-                       (**d >= '0' && **d <= '9') || **d == '_' || **d == '=' || **d == ',' ||
-                       **d == '-'))
-            (*d)++;
+    case 'e': {
+        /* e N : (name = value ,){N}: exactly N members, so that another
+         * descriptor may follow (a map's value after its key). */
+        uint32_t n, i;
+        (*d)++;
+        n = read_uint(d);
+        if (**d == ':') (*d)++;
+        for (i = 0; i < n && **d; i++) {
+            while (**d && **d != ',') (*d)++;
+            if (**d) (*d)++;
+        }
         return 1;
+    }
     case '@': case 'o':
         while (**d && **d != ';') (*d)++;
         if (**d) (*d)++;
@@ -179,6 +184,11 @@ static uint32_t skip(const char **d) {
         (*d)++;
         skip(d);
         return 2;
+    case 'm':
+        (*d)++;
+        skip(d);
+        skip(d);
+        return 1;
     default:
         (*d)++;
         return 1;
@@ -394,6 +404,42 @@ static void show(Show *sh, const char **d, const ec_Value *v, int depth) {
         }
         return;
     }
+    case 'm': {
+        /* {key: value, ...} in insertion order */
+        const ec_Map *m = (const ec_Map *)v->ref;
+        const char *kd, *vd;
+        uint32_t e, shown = 0;
+        (*d)++;
+        kd = *d;
+        skip(d);
+        vd = *d;
+        skip(d);
+        if (!m || !m->ents) {
+            outs(sh, "{}");
+            return;
+        }
+        if (depth >= SHOW_MAX_DEPTH) {
+            outs(sh, "{...}");
+            return;
+        }
+        outs(sh, "{");
+        for (e = ec_map_next(m, 0); e < m->ents->len && !sh->full && !sh->err;
+             e = ec_map_next(m, e + 1)) {
+            const ec_Value *ent = m->ents->data + (size_t)e * m->ents->esz;
+            const char *k = kd, *val = vd;
+            if (shown) outs(sh, ", ");
+            if (shown == SHOW_MAX_ELEMS) {
+                outs(sh, "...");
+                break;
+            }
+            show(sh, &k, ent, depth + 1);
+            outs(sh, ": ");
+            show(sh, &val, ent + 1, depth + 1);
+            shown++;
+        }
+        outs(sh, "}");
+        return;
+    }
     case '*': {
         const ec_Obj *obj = (const ec_Obj *)v[0].ref;
         const char *elem;
@@ -442,4 +488,29 @@ int ec_show_value(ec_State *S, const char *desc, const ec_Value *v) {
     desc = nl + 1;
     show(&sh, &desc, v, 0);
     return sh.err ? -1 : 0;
+}
+
+void ec_show_short(ec_State *S, const char *desc, const ec_Value *v, char *buf, size_t n) {
+    Show sh;
+    const char *nl = strchr(desc, '\n');
+    size_t start = S->scratch.count, len;
+    if (!n) return;
+    buf[0] = '\0';
+    memset(&sh, 0, sizeof sh);
+    sh.S = S;
+    desc = nl ? nl + 1 : desc;
+    show(&sh, &desc, v, SHOW_MAX_DEPTH - 1);
+    len = S->scratch.count - start;
+    if (len >= n) {
+        /* Cut at a character boundary and mark the cut. */
+        len = n > 4 ? n - 4 : 0;
+        while (len > 0 && ((unsigned char)S->scratch.items[start + len] & 0xC0) == 0x80) len--;
+        memcpy(buf, S->scratch.items + start, len);
+        memcpy(buf + len, "...", n > 4 ? 4 : 1);
+        if (n <= 4) buf[0] = '\0';
+    } else {
+        memcpy(buf, S->scratch.items + start, len);
+        buf[len] = '\0';
+    }
+    S->scratch.count = start;
 }

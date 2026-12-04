@@ -16,6 +16,7 @@ own; see [`EMBEDDING.md`](EMBEDDING.md).
 - [Assertions](#assertions): `assert`
 - [Numbers](#numbers): `abs`, `min`, `max`, `clamp`, `wrapping_add`, `wrapping_sub`, `wrapping_mul`, math functions, `M_PI`, `M_E`
 - [Dynamic arrays and slices](#dynamic-arrays-and-slices): `array_push`, `array_pop`, `array_insert`, `array_remove`, `array_clear`, `copy`
+- [Maps](#maps): `map_has`, `map_get`, `map_remove`, `map_clear`
 - [Strings](#strings): `string_find`, `string_contains`, `string_starts_with`, `string_ends_with`, `string_compare`, `string_trim`, `string_to_upper`, `string_to_lower`, `string_replace`, `string_repeat`, `string_split`, `string_join`
 - [Parsing](#parsing): `parse_int`, `parse_double`
 - [StringBuilder](#stringbuilder): `sb_append`, `sb_append_char`, `sb_appendf`, `sb_len`, `sb_to_string`, `sb_clear`
@@ -188,6 +189,33 @@ with C's `memmove`.
 ```c
 int a[5] = {1, 2, 3, 4, 5};
 copy(a[1:], a[0:4]);     // a is {1, 1, 2, 3, 4}
+```
+
+## Maps
+
+These functions take a map (`V name[K]`, see the
+[guide](GUIDE.md#maps)). A key argument must convert to the map's key type.
+
+| Function | Effect |
+| --- | --- |
+| `bool map_has(m, key)` *(built-in)* | whether `key` is in the map |
+| `bool map_get(m, key, V *out)` *(built-in)* | stores the value of `key` in `*out` and returns `true`, or returns `false` and leaves `*out` unchanged |
+| `bool map_remove(m, key)` *(built-in)* | removes `key`; returns whether it was there |
+| `void map_clear(m)` *(built-in)* | removes every key |
+
+`m[key]` reads a value and is an error if the key is missing; `m[key] = v`
+adds or replaces it. `m.len` is the number of keys, and `for (K k : m)` visits
+them in the order they were added. Adding or removing keys while such a loop
+runs is an error.
+
+```c
+int stock[string];
+stock["bolt"] = 4;
+stock["nut"] = 10;
+stock["bolt"] += 2;              // 6
+int n;
+bool found = map_get(stock, "washer", &n);   // false; n unchanged
+map_remove(stock, "nut");        // true
 ```
 
 ## Strings

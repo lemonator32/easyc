@@ -1,6 +1,6 @@
 # Benchmarks
 
-Six small programs, each aimed at one part of the interpreter:
+Seven small programs, each aimed at one part of the interpreter:
 
 | Benchmark | Measures |
 | --- | --- |
@@ -10,6 +10,7 @@ Six small programs, each aimed at one part of the interpreter:
 | `nbody` | floating point and struct fields in a slice (5 bodies, 200,000 steps) |
 | `sort` | function-pointer calls and swaps (quicksort of 300,000 ints) |
 | `strings` | string concatenation, comparison, `StringBuilder` and the collector |
+| `maps` | maps with integer keys (insert, look up, update, remove, iterate) and string keys (counting words) |
 
 ```sh
 cmake --preset linux-gcc-release && cmake --build --preset linux-gcc-release
@@ -34,7 +35,7 @@ Measured on a 12th Gen Intel Core i7-1260P (WSL2, 2 cores), with GCC 13.3 at `-O
 | strings | 0.238 s | 0.221 s | 1.07× |
 | **geomean** | | | **1.77×** |
 
-"Before" is the interpreter as of the editor-support commit. The changes are below; the geometric means are cumulative.
+`maps` was added later and is not in this table. "Before" is the interpreter as of the editor-support commit. The changes are below; the geometric means are cumulative.
 
 1. **Inline fast paths** for `int`, `long` and `double` arithmetic and comparisons: 1.03×.
 2. **Fewer instructions** (1.34×):
@@ -65,9 +66,35 @@ python3 bench/run.py --runs 5 alloc/new alloc/arena
 The arena is 2.1 times faster (see [`ARENAS.md`](../docs/ARENAS.md)). These
 two are not in the default set, which `run.py` takes from `bench/*.ec`.
 
+## Maps
+
+`lookup/linear.ec` and `lookup/map.ec` look up 1,000 names, 200 times, among
+500 items: once by linear search over an array of structs, as scripts had to
+before maps, and once through a map from name to item:
+
+```sh
+python3 bench/run.py --runs 5 lookup/linear lookup/map
+```
+
+| Benchmark | Time |
+| --- | --- |
+| `lookup/linear` | 1.390 s |
+| `lookup/map` | 0.014 s |
+
+The map is about 100 times faster here; the gap grows with the number of
+items. Like the arena pair, these two are not in the default set.
+
+Adding maps cost the other benchmarks about 2.5% (geometric mean, measured
+against the previous commit, best of 7 alternating runs), up to 7–10% on
+`nbody`. They run no map code: their bytecode is unchanged. The cost is in
+how GCC lays out the interpreter loop, which is sensitive to any code added
+to it. Keeping the map instructions in a separate function and
+zero-initializing maps outside the inlined `zinit` recovered most of an
+initial 14–21%. See [`DEFERRED_FEATURES.md`](../docs/DEFERRED_FEATURES.md).
+
 ## Comparison with other languages
 
-[`compare/`](compare) has the same six programs in Lua, Wren and Janet. `compare/build.py` downloads pinned releases (checked against SHA-256 hashes) and compiles each interpreter with the same compiler and flags as EasyC's release build. `compare/run.py` runs all four and checks every output against the EasyC original:
+[`compare/`](compare) has the same programs in Lua, Wren and Janet. `compare/build.py` downloads pinned releases (checked against SHA-256 hashes) and compiles each interpreter with the same compiler and flags as EasyC's release build. `compare/run.py` runs all four and checks every output against the EasyC original:
 
 ```sh
 cmake --preset linux-gcc-release && cmake --build --preset linux-gcc-release
@@ -87,13 +114,29 @@ Measured as above (i7-1260P, WSL2, GCC 13.3 at `-O3 -DNDEBUG` for all four), bes
 | strings | 0.226 s | 0.303 s | 0.495 s | 0.384 s | 1.34 | 2.20 | 1.70 |
 | **geomean** | | | | | **0.95** | **2.26** | **1.26** |
 
+`maps` was added after this table was measured, and is left out of its
+geometric means. Measured the same way:
+
+| Benchmark | EasyC | Lua | Wren | Janet | Lua / EasyC | Wren / EasyC | Janet / EasyC |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| maps | 0.393 s | 0.186 s | 0.656 s | 0.342 s | 0.47 | 1.67 | 0.87 |
+
+Lua is about twice as fast on maps, by design more than by accident. EasyC
+hashes keys with SipHash under a secret seed, so that a script cannot choose
+keys that collide (see [`EMBEDDING.md`](../docs/EMBEDDING.md#isolation-and-capabilities)).
+Lua hashes an integer key almost unchanged, so keys read in order (as here)
+are also neighbours in memory; a seeded hash scatters them, and each lookup
+in a large map misses the cache. String keys cost less than they did: a
+string caches its hash after its first use as a key. The Janet ratio moved
+between 0.87 and 1.05 over repeated runs.
+
 On these programs, EasyC is about as fast as Lua (Lua is 5–8% faster overall), and faster than Janet and Wren. Repeating the whole run moves single benchmarks by up to 10% (`sieve` measured 1.00 for Lua once and 1.10 the next time), while the geometric means stay within 3%. Read differences of less than 10% on one benchmark as a tie. EasyC does more work per operation than the others: its integer arithmetic is checked for overflow and its arrays for bounds, where Lua wraps integers silently and Wren and Janet compute with doubles.
 
 The clearest gap is `loops`, where Lua takes half EasyC's time. The inner loop is integer arithmetic on a `long` accumulator, which in EasyC is checked for overflow at every step. That loop is the place to look next.
 
 How to read these numbers:
 
-- They come from six small programs on one machine. They say nothing about start-up cost, memory use, or calls between C and the script, which matter as much for an embedded language; the next section measures the last two.
+- They come from seven small programs on one machine. They say nothing about start-up cost, memory use, or calls between C and the script, which matter as much for an embedded language; the next section measures the last two.
 - Each port is written the way that language is usually written, rather than translated line by line: Lua and Janet use tables for the n-body records, and Wren a class with accessors. Lua's arrays start at 1, so its ports shift their indexes. Wren and Janet numbers are doubles, so `sort` splits the 32-bit multiply of its random number generator to stay exact. Wren 0.4.0 has no number formatting, so `nbody` formats with a small helper, and Wren and Lua have no string builder, so `strings` collects a list of parts.
 - Wren's core has no stand-alone interpreter, so `compare/wren_run.c` is a minimal host that runs a file. Lua and Janet use their own interpreters.
 - Wren is the one surprise. Its own published benchmarks show it close to Lua, and here it is about twice as slow, with the default build options (NaN tagging and computed gotos both on). That is unexplained, so treat Wren's numbers with more caution than the others.

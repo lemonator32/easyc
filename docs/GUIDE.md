@@ -262,6 +262,64 @@ int main() {
 bound can be left out (`a[2:]`, `a[:3]`). `new int[n]` allocates a zeroed
 slice of `n` elements.
 
+### Maps
+
+`V name[K]` declares a **map** from keys of type `K` to values of type `V`:
+`int counts[string]` maps strings to ints. Keys can be integers, `char`,
+`bool`, enums, `string` or `Bytes`.
+
+```c
+struct Player { string name; int hp; };
+
+int main() {
+    int counts[string];
+    string words[] = string_split("the cat saw the dog and the cat", " ");
+    for (string w : words) {
+        if (!map_has(counts, w)) counts[w] = 0;
+        counts[w]++;
+    }
+    for (string w : counts) print("%s %d", w, counts[w]);
+
+    Player players[int];
+    players[7] = Player{ .name = "ann", .hp = 10 };
+    players[7].hp -= 3;                  // updates the entry in place
+    print("%s has %d hp", players[7].name, players[7].hp);
+
+    int hp;
+    if (!map_get(counts, "bird", &hp)) print("no bird");
+    try {
+        print("%d", counts["bird"]);
+    } catch (error e) {
+        print("caught: %s", e.message);
+    }
+    return 0;
+}
+```
+
+```text
+the 3
+cat 2
+saw 1
+dog 1
+and 1
+ann has 7 hp
+no bird
+caught: key "bird" is not in the map
+```
+
+- `m[k] = v` adds a key or replaces its value. Reading a key that is not in
+  the map is an error, so check first with `map_has`, or use `map_get`, which
+  returns `false` instead.
+- `for (K k : m)` visits the keys in the order they were added. Adding or
+  removing keys inside that loop is an error; changing values is fine.
+- `map_remove(m, k)` and `map_clear(m)` remove keys, and `m.len` counts them.
+- Like a dynamic array, a map is shared, not copied, when you assign it or
+  pass it to a function. A function that returns one needs a `typedef`
+  (`typedef int Counts[string];`).
+- Entries move as a map grows, so you cannot take the address of one
+  (`&players[7]` is a load-time error). Store pointers in the map
+  (`Player *players[int]`) when you need to share entries.
+
 ## Strings
 
 A `string` is immutable UTF-8 text. `+` joins strings, `==` and `<` compare
@@ -510,6 +568,43 @@ int main() {
 ```
 
 Function pointers do not capture variables: EasyC has no closures.
+
+When a callback needs data of its own, do what C APIs do with a
+`void *user_data` argument: pass an id, and keep the data in a map keyed by
+it. Here `add_button` stands in for a native function of the host, which
+would call `clicked` with the button's id whenever it is clicked:
+
+```c
+struct Button { string label; int clicks; };
+Button buttons[int];
+
+typedef void (*Handler)(int id);
+
+// Stands in for a host native that stores the handler and calls it with the
+// id when the button is clicked.
+int next_id = 100;
+int add_button(Handler h) { next_id++; return next_id; }
+
+void clicked(int id) {
+    buttons[id].clicks++;
+    print("%s clicked %d times", buttons[id].label, buttons[id].clicks);
+}
+
+int main() {
+    for (int i = 0; i < 3; i++) {
+        int id = add_button(clicked);
+        buttons[id] = Button{ .label = format("button %d", i) };
+    }
+    clicked(102);
+    clicked(102);
+    return 0;
+}
+```
+
+```text
+button 1 clicked 1 times
+button 1 clicked 2 times
+```
 
 ## Programs in several files
 
