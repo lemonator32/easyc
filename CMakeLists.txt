@@ -501,10 +501,37 @@ if(EC_BUILD_TESTS)
         set_tests_properties(cli/disasm-no-function PROPERTIES
             PASS_REGULAR_EXPRESSION "error: no function 'nope' in '[^']*hello\\.ec'")
 
+        # Editors: diagnostics as JSON, and unsaved buffers on standard input.
+        add_test(NAME cli/check-json COMMAND easyc_cli check --json ${PROJECT_SOURCE_DIR}/tests/cli/type_error.ec)
+        set_tests_properties(cli/check-json PROPERTIES PASS_REGULAR_EXPRESSION
+            "^\\{\"file\":\"[^\"]*type_error\\.ec\",\"ok\":false,\"diagnostics\":\\[\\{\"severity\":\"error\",\"file\":\"[^\"]*type_error\\.ec\",\"line\":3,\"col\":13,\"endLine\":3,\"endCol\":14,\"message\":\"cannot convert 'string' to 'int'")
+        add_test(NAME cli/check-stdin
+            COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:easyc_cli>
+                    "-DARGS=check|--json|--name=${PROJECT_SOURCE_DIR}/tests/cli/buffer.ec|-"
+                    "-DEMULATOR=${EC_EMULATOR_ARG}"
+                    -DINPUT=${PROJECT_SOURCE_DIR}/tests/cli/imports.ec
+                    -P ${PROJECT_SOURCE_DIR}/tests/cli/run_with_input.cmake)
+        set_tests_properties(cli/check-stdin PROPERTIES PASS_REGULAR_EXPRESSION
+            "buffer\\.ec\".*cannot find imported file 'greeting'.*exit: 65")
+        add_test(NAME cli/json-only-check COMMAND easyc_cli run --json ${PROJECT_SOURCE_DIR}/tests/cli/hello.ec)
+        set_tests_properties(cli/json-only-check PROPERTIES PASS_REGULAR_EXPRESSION "only supported by check")
+
         add_test(NAME cli/instruction-limit
             COMMAND easyc_cli run --max-instructions=1000 ${PROJECT_SOURCE_DIR}/tests/cli/forever.ec)
         set_tests_properties(cli/instruction-limit PROPERTIES
             PASS_REGULAR_EXPRESSION "instruction limit exceeded")
+    endif()
+
+    # The VS Code extension: grammar and diagnostics, against this easyc.
+    if(EC_BUILD_CLI AND NOT EC_WASM AND NOT CMAKE_CROSSCOMPILING)
+        find_program(EC_NODE_EXECUTABLE NAMES node nodejs)
+        mark_as_advanced(EC_NODE_EXECUTABLE)
+        if(EC_NODE_EXECUTABLE)
+            add_test(NAME editors/vscode
+                COMMAND ${EC_NODE_EXECUTABLE} ${PROJECT_SOURCE_DIR}/editors/vscode/test/extension.test.mjs
+                        $<TARGET_FILE:easyc_cli>)
+            set_tests_properties(editors/vscode PROPERTIES TIMEOUT 120)
+        endif()
     endif()
 
     # Install into a scratch prefix and build a separate project against it.

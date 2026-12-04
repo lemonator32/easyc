@@ -8,7 +8,7 @@
 
 EasyC is aimed first at **scripting and extending native applications**: a statically typed, C-inspired language that C developers can embed without learning a radically different syntax such as Lua's. It is also meant for education and tinkering. The runtime and C API are designed together as first-class parts of the project; resource limits and host-provided functionality are part of that direction. EasyC is not meant to replace C, Go, or Rust.
 
-> **Project status:** EasyC is in early development. Milestones 1–4 are in place, and milestone 5 has begun with modules, the REPL, command-line polish, packaging and a WebAssembly build: the interpreter type-checks and runs programs with functions, primitive types, structs, enums, strings, fixed and dynamic arrays, slices, checked pointers, function pointers, `new`, `defer`, `try`/`catch`/`throw`, `goto`, and a basic standard library (math, strings, `StringBuilder`, parsing), with garbage collection and compile-time and runtime errors with source positions. Applications can embed the interpreter through the C API: register native functions, plain-data structs, handle and resource types, and constants; load scripts from strings or files; call exported script functions and receive callbacks; keep script values alive with references; exchange values; bound memory and instructions (with resumable yielding); and receive errors (see [`docs/EMBEDDING.md`](docs/EMBEDDING.md) and [`examples/robot`](examples/robot)). Programs can span several files with `import` and `export` (each file loads once per state, circular imports are allowed, and imports are found next to the importing file or through search paths, `easyc -I DIR`). `easyc repl` evaluates declarations, statements and expressions interactively, showing each expression's value and type, and the same sessions are available to embedding hosts. `easyc disasm` shows the compiled bytecode. Builds install with a CMake package (`find_package(easyc)`) and pkg-config files, and the Emscripten build produces an npm package with a JavaScript API for browsers and Node (see [`wasm/README.md`](wasm/README.md)) and a browser playground. Arenas are not implemented yet. The specification is a draft proposal, and claims about usability, performance, and advantages over other embeddable languages remain unvalidated until they are measured.
+> **Project status:** EasyC is in early development. Milestones 1–4 are in place, and milestone 5 has begun with modules, the REPL, command-line polish, packaging and a WebAssembly build: the interpreter type-checks and runs programs with functions, primitive types, structs, enums, strings, fixed and dynamic arrays, slices, checked pointers, function pointers, `new`, `defer`, `try`/`catch`/`throw`, `goto`, and a basic standard library (math, strings, `StringBuilder`, parsing), with garbage collection and compile-time and runtime errors with source positions. Applications can embed the interpreter through the C API: register native functions, plain-data structs, handle and resource types, and constants; load scripts from strings or files; call exported script functions and receive callbacks; keep script values alive with references; exchange values; bound memory and instructions (with resumable yielding); and receive errors (see [`docs/EMBEDDING.md`](docs/EMBEDDING.md) and [`examples/robot`](examples/robot)). Programs can span several files with `import` and `export` (each file loads once per state, circular imports are allowed, and imports are found next to the importing file or through search paths, `easyc -I DIR`). `easyc repl` evaluates declarations, statements and expressions interactively, showing each expression's value and type, and the same sessions are available to embedding hosts. `easyc disasm` shows the compiled bytecode. Builds install with a CMake package (`find_package(easyc)`) and pkg-config files, and the Emscripten build produces an npm package with a JavaScript API for browsers and Node (see [`wasm/README.md`](wasm/README.md)) and a browser playground. A VS Code extension highlights EasyC and shows `easyc check` problems as you type. Arenas are not implemented yet. The specification is a draft proposal, and claims about usability, performance, and advantages over other embeddable languages remain unvalidated until they are measured.
 
 ## What is kept from C, and what is different
 
@@ -157,6 +157,8 @@ The command-line tool runs (`easyc file.ec`), checks (`easyc check`) and disasse
 | `--no-io` | no file access (imports fail) and `print` output discarded; errors still go to stderr |
 | `--gc-stress` | collect garbage before every allocation (slow; for finding GC bugs) |
 | `--color`, `--no-color` | force or disable colored diagnostics (default: only on a terminal) |
+| `--json` | `check` only: write diagnostics to standard output as one line of JSON (for editors) |
+| `-` as the file, `--name=PATH` | read the program from standard input; `PATH` names it in diagnostics, and imports are found next to it |
 
 Programs also see `HOST_LINUX`, `HOST_MACOS`, `HOST_WINDOWS` and `HOST_WASM`, of which exactly one is `true`.
 
@@ -192,6 +194,10 @@ The same build makes a playground: a static page in `build/wasm-emscripten/playg
 python3 -m http.server -d build/wasm-emscripten/playground 8000   # then open http://localhost:8000
 ```
 
+### Editor support
+
+[`editors/vscode`](editors/vscode) is a Visual Studio Code extension. It provides highlighting, and shows problems from `easyc check` as you type. Its TextMate grammar (`syntaxes/easyc.tmLanguage.json`) also works in other editors that read TextMate grammars, and `easyc check --json` gives any editor machine-readable diagnostics.
+
 CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as errors and runs the test suite on each.
 
 ## Repository layout
@@ -205,6 +211,7 @@ CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as err
 │   └── host/           # optional desktop helpers: file loading, stdio
 ├── cli/                # the easyc command-line tool
 ├── cmake/              # CMake package and pkg-config templates
+├── editors/vscode/     # VS Code extension: grammar, diagnostics
 ├── examples/robot/     # a small application embedding EasyC
 ├── wasm/               # npm package (C bindings, JavaScript API), playground/, tests
 ├── tests/

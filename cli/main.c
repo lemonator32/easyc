@@ -35,6 +35,8 @@ typedef struct Options {
     int         color; /* -1 = auto */
     int         no_io;
     int         gc_stress;
+    int         json;      /* check: diagnostics as JSON on stdout */
+    const char *name;      /* --name: the file name of source read from stdin */
 } Options;
 
 static void usage(FILE *f) {
@@ -53,7 +55,10 @@ static void usage(FILE *f) {
           "  --gc-stress             collect garbage at every allocation (slow; debugging)\n"
           "  --mem-limit=SIZE        cap interpreter memory (e.g. 64M; suffixes K, M, G)\n"
           "  --max-instructions=N    cap executed instructions\n"
-          "  --color, --no-color     force or disable colored diagnostics\n",
+          "  --color, --no-color     force or disable colored diagnostics\n"
+          "  --json                  check: write diagnostics to stdout as JSON\n"
+          "  --name=PATH             with file '-' (standard input): the file's name in\n"
+          "                          diagnostics; imports are found next to it\n",
           f);
 }
 
@@ -102,6 +107,8 @@ static int parse_options(int argc, char **argv, Options *o) {
     o->ndefines = 0;
     o->no_io = 0;
     o->gc_stress = 0;
+    o->json = 0;
+    o->name = NULL;
 
     for (i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -150,6 +157,14 @@ static int parse_options(int argc, char **argv, Options *o) {
             o->color = 1;
         } else if (strcmp(a, "--no-color") == 0) {
             o->color = 0;
+        } else if (strcmp(a, "--json") == 0) {
+            o->json = 1;
+        } else if (strncmp(a, "--name=", 7) == 0) {
+            if (!a[7]) {
+                fputs("easyc: --name needs a path\n", stderr);
+                return -1;
+            }
+            o->name = a + 7;
         } else if (strcmp(a, "--") == 0) {
             if (i + 1 < argc) o->file = argv[i + 1];
             return i + 2;
@@ -395,6 +410,77 @@ static ec_State *new_state(const Options *opts) {
     return S;
 }
 
+/* ---- --json ---------------------------------------------------------------------------- */
+
+static void json_string(FILE *f, const char *s) {
+    fputc('"', f);
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') fprintf(f, "\\%c", c);
+        else if (c == '\n') fputs("\\n", f);
+        else if (c == '\t') fputs("\\t", f);
+        else if (c == '\r') fputs("\\r", f);
+        else if (c < 0x20) fprintf(f, "\\u%04x", c);
+        else fputc(c, f);
+    }
+    fputc('"', f);
+}
+
+/* {"file": ..., "ok": bool, "diagnostics": [{"severity", "file", "line", "col",
+ * "endLine", "endCol", "message"}]} on one line. Positions are 1-based and
+ * columns count Unicode code points; 0 means unknown, and endLine 0 a point. */
+static void print_json(ec_State *S, const char *file, int ok) {
+    static const char *const sev[] = {"error", "warning", "note"};
+    size_t n = 0, i;
+    const ec_Diagnostic *d = ec_diagnostics(S, &n);
+    fputs("{\"file\":", stdout);
+    json_string(stdout, file);
+    printf(",\"ok\":%s,\"diagnostics\":[", ok ? "true" : "false");
+    for (i = 0; i < n; i++) {
+        printf("%s{\"severity\":\"%s\",\"file\":", i ? "," : "",
+               (unsigned)d[i].severity < 3 ? sev[d[i].severity] : "error");
+        if (d[i].file) json_string(stdout, d[i].file);
+        else json_string(stdout, file);
+        printf(",\"line\":%u,\"col\":%u,\"endLine\":%u,\"endCol\":%u,\"message\":",
+               (unsigned)d[i].line, (unsigned)d[i].col, (unsigned)d[i].end_line,
+               (unsigned)d[i].end_col);
+        json_string(stdout, d[i].message);
+        fputc('}', stdout);
+    }
+    fputs("]}\n", stdout);
+    ec_clear_diagnostics(S);
+}
+
+/* Read all of standard input. */
+static int read_stdin(char **data, size_t *len) {
+    size_t cap = 4096, n = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return -1;
+    for (;;) {
+        size_t got;
+        if (n == cap) {
+            char *nb;
+            cap *= 2;
+            nb = (char *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                return -1;
+            }
+            buf = nb;
+        }
+        got = fread(buf + n, 1, cap - n, stdin);
+        n += got;
+        if (got == 0) break;
+    }
+    if (ferror(stdin)) {
+        free(buf);
+        return -1;
+    }
+    *data = buf;
+    *len = n;
+    return 0;
+}
+
 enum { MODE_CHECK, MODE_RUN, MODE_DISASM };
 
 static int cmd_load(int argc, char **argv, int mode) {
@@ -421,10 +507,41 @@ static int cmd_load(int argc, char **argv, int mode) {
         fputs("easyc: disasm takes a file and at most one function name\n", stderr);
         return EXIT_USAGE;
     }
+    if (o.json && mode != MODE_CHECK) {
+        fputs("easyc: --json is only supported by check\n", stderr);
+        return EXIT_USAGE;
+    }
 
-    if (ec_host_read_file(o.file, &src, &len) != 0) {
-        fprintf(stderr, "easyc: cannot read '%s': %s\n", o.file, strerror(errno));
-        return EXIT_NOINPUT;
+    if (strcmp(o.file, "-") == 0) {
+        /* An editor's unsaved buffer: the source comes from stdin, named by --name. */
+        if (read_stdin(&src, &len) != 0) {
+            fputs("easyc: cannot read standard input\n", stderr);
+            return EXIT_NOINPUT;
+        }
+        o.file = o.name ? o.name : "<stdin>";
+    } else {
+        if (o.name) {
+            fputs("easyc: --name is only used with '-' (standard input)\n", stderr);
+            return EXIT_USAGE;
+        }
+        if (ec_host_read_file(o.file, &src, &len) != 0) {
+            if (o.json) {
+                /* Still a JSON answer, so editors need no second parser. */
+                fputs("{\"file\":", stdout);
+                json_string(stdout, o.file);
+                fputs(",\"ok\":false,\"diagnostics\":[{\"severity\":\"error\",\"file\":", stdout);
+                json_string(stdout, o.file);
+                fputs(",\"line\":0,\"col\":0,\"endLine\":0,\"endCol\":0,\"message\":", stdout);
+                {
+                    char msg[512];
+                    snprintf(msg, sizeof msg, "cannot read '%s': %s", o.file, strerror(errno));
+                    json_string(stdout, msg);
+                }
+                fputs("}]}\n", stdout);
+            }
+            fprintf(stderr, "easyc: cannot read '%s': %s\n", o.file, strerror(errno));
+            return EXIT_NOINPUT;
+        }
     }
 
     S = new_state(&o);
@@ -436,7 +553,8 @@ static int cmd_load(int argc, char **argv, int mode) {
     color = o.color >= 0 ? o.color : ec_term_stderr_color();
 
     st = ec_load(S, o.file, src, len, &m);
-    print_diagnostics(S, o.file, src, len, color);
+    if (o.json) print_json(S, o.file, st == EC_OK);
+    else print_diagnostics(S, o.file, src, len, color);
 
     if (st != EC_OK) {
         rc = (st == EC_ERR_LOAD) ? EXIT_DATAERR : EXIT_SOFTWARE;

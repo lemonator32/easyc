@@ -1,0 +1,64 @@
+{
+  "name": "easyc",
+  "displayName": "EasyC",
+  "description": "EasyC language support: highlighting, brackets and comments, and diagnostics from easyc check",
+  "version": "0.1.0",
+  "publisher": "easyc",
+  "license": "MIT",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages", "Linters"],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "languages": [
+      {
+        "id": "easyc",
+        "aliases": ["EasyC", "easyc"],
+        "extensions": [".ec"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      { "language": "easyc", "scopeName": "source.easyc", "path": "./syntaxes/easyc.tmLanguage.json" }
+    ],
+    "commands": [
+      { "command": "easyc.run", "title": "Run File", "category": "EasyC" }
+    ],
+    "menus": {
+      "commandPalette": [{ "command": "easyc.run", "when": "editorLangId == easyc" }]
+    },
+    "configuration": {
+      "title": "EasyC",
+      "properties": {
+        "easyc.executablePath": {
+          "type": "string",
+          "default": "easyc",
+          "description": "The easyc command-line tool used to check and run files."
+        },
+        "easyc.includePaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Directories searched for imports (easyc -I). Relative paths are relative to the workspace folder."
+        },
+        "easyc.defines": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Constants declared for scripts, as NAME or NAME=VALUE (easyc -D)."
+        },
+        "easyc.check.on": {
+          "type": "string",
+          "enum": ["type", "save"],
+          "default": "type",
+          "description": "Check while typing, or only when a file is opened or saved."
+        },
+        "easyc.check.delayMs": {
+          "type": "number",
+          "default": 300,
+          "description": "How long to wait after typing stops before checking."
+        }
+      }
+    }
+  }
+}
