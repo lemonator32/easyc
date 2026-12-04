@@ -8,7 +8,7 @@
 
 EasyC is aimed first at **scripting and extending native applications**: a statically typed, C-inspired language that C developers can embed without learning a radically different syntax such as Lua's. It is also meant for education and tinkering. The runtime and C API are designed together as first-class parts of the project; resource limits and host-provided functionality are part of that direction. EasyC is not meant to replace C, Go, or Rust.
 
-> **Project status:** EasyC is in early development. Milestones 1–4 are in place, and milestone 5 has begun with modules, the REPL and command-line polish: the interpreter type-checks and runs programs with functions, primitive types, structs, enums, strings, fixed and dynamic arrays, slices, checked pointers, function pointers, `new`, `defer`, `try`/`catch`/`throw`, `goto`, and a basic standard library (math, strings, `StringBuilder`, parsing), with garbage collection and compile-time and runtime errors with source positions. Applications can embed the interpreter through the C API: register native functions, plain-data structs, handle and resource types, and constants; load scripts from strings or files; call exported script functions and receive callbacks; keep script values alive with references; exchange values; bound memory and instructions (with resumable yielding); and receive errors (see [`docs/EMBEDDING.md`](docs/EMBEDDING.md) and [`examples/robot`](examples/robot)). Programs can span several files with `import` and `export` (each file loads once per state, circular imports are allowed, and imports are found next to the importing file or through search paths, `easyc -I DIR`). `easyc repl` evaluates declarations, statements and expressions interactively, showing each expression's value and type, and the same sessions are available to embedding hosts. `easyc disasm` shows the compiled bytecode. Arenas are not implemented yet. The specification is a draft proposal, and claims about usability, performance, and advantages over other embeddable languages remain unvalidated until they are measured.
+> **Project status:** EasyC is in early development. Milestones 1–4 are in place, and milestone 5 has begun with modules, the REPL, command-line polish and packaging: the interpreter type-checks and runs programs with functions, primitive types, structs, enums, strings, fixed and dynamic arrays, slices, checked pointers, function pointers, `new`, `defer`, `try`/`catch`/`throw`, `goto`, and a basic standard library (math, strings, `StringBuilder`, parsing), with garbage collection and compile-time and runtime errors with source positions. Applications can embed the interpreter through the C API: register native functions, plain-data structs, handle and resource types, and constants; load scripts from strings or files; call exported script functions and receive callbacks; keep script values alive with references; exchange values; bound memory and instructions (with resumable yielding); and receive errors (see [`docs/EMBEDDING.md`](docs/EMBEDDING.md) and [`examples/robot`](examples/robot)). Programs can span several files with `import` and `export` (each file loads once per state, circular imports are allowed, and imports are found next to the importing file or through search paths, `easyc -I DIR`). `easyc repl` evaluates declarations, statements and expressions interactively, showing each expression's value and type, and the same sessions are available to embedding hosts. `easyc disasm` shows the compiled bytecode. Builds install with a CMake package (`find_package(easyc)`) and pkg-config files. Arenas are not implemented yet. The specification is a draft proposal, and claims about usability, performance, and advantages over other embeddable languages remain unvalidated until they are measured.
 
 ## What is kept from C, and what is different
 
@@ -160,6 +160,22 @@ The command-line tool runs (`easyc file.ec`), checks (`easyc check`) and disasse
 
 Programs also see `HOST_LINUX`, `HOST_MACOS`, `HOST_WINDOWS` and `HOST_WASM`, of which exactly one is `true`.
 
+### Installing and linking
+
+`cmake --install build/<preset> --prefix <dir>` installs `easyc.h`, the static and shared libraries, the `easyc` tool, a CMake package and pkg-config files. `cpack` in a build directory packs the same tree into an archive (`.tar.gz`, or `.zip` on Windows); the tree is relocatable. Configure with `-DCMAKE_BUILD_TYPE=Release` for release builds and `-DEC_BUILD_SHARED=OFF` to install only the static library.
+
+```cmake
+find_package(easyc 0.1 REQUIRED)
+target_link_libraries(app PRIVATE easyc::easyc)   # or easyc::static / easyc::shared
+```
+
+```sh
+cc app.c $(pkg-config --cflags --libs easyc)          # shared library
+cc app.c $(pkg-config --cflags --libs easyc-static)   # static library
+```
+
+A project that includes EasyC with `add_subdirectory` or `FetchContent` gets the same `easyc::` targets. The `package/install-and-consume` test installs each build and compiles a separate program against it in all of these ways.
+
 CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as errors and runs the test suite on each.
 
 ## Repository layout
@@ -172,11 +188,13 @@ CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as err
 │   ├── api/            # implementation of easyc.h
 │   └── host/           # optional desktop helpers: file loading, stdio
 ├── cli/                # the easyc command-line tool
+├── cmake/              # CMake package and pkg-config templates
 ├── examples/robot/     # a small application embedding EasyC
 ├── tests/
 │   ├── unit/           # internal unit tests
 │   ├── api/            # public API tests
 │   ├── runner/         # golden-test runner
+│   ├── package/        # builds a program against an installed EasyC
 │   └── lang/           # golden .ec tests
 ├── .github/workflows/ # CI matrix: every preset, warnings as errors
 ├── docs/

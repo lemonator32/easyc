@@ -1,0 +1,34 @@
+# CMake package configuration for EasyC.
+#
+#   find_package(easyc 0.1 REQUIRED)
+#   target_link_libraries(app PRIVATE easyc::easyc)
+#
+# Targets:
+#   easyc::static  the static library (defines EC_STATIC for its users)
+#   easyc::shared  the shared library, if it was built
+#   easyc::easyc   the shared library if it was built, otherwise the static one
+#
+# Components "static" and "shared" can be required:
+#   find_package(easyc REQUIRED COMPONENTS shared)
+
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/easycTargets.cmake")
+
+set(easyc_static_FOUND TRUE)
+if(TARGET easyc::shared)
+    set(easyc_shared_FOUND TRUE)
+else()
+    set(easyc_shared_FOUND FALSE)
+endif()
+
+if(NOT TARGET easyc::easyc)
+    add_library(easyc::easyc INTERFACE IMPORTED)
+    if(TARGET easyc::shared)
+        set_target_properties(easyc::easyc PROPERTIES INTERFACE_LINK_LIBRARIES easyc::shared)
+    else()
+        set_target_properties(easyc::easyc PROPERTIES INTERFACE_LINK_LIBRARIES easyc::static)
+    endif()
+endif()
+
+check_required_components(easyc)

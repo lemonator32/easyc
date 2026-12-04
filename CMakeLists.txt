@@ -47,10 +47,13 @@ else()
         $<$<BOOL:${EC_WERROR}>:-Werror>)
 endif()
 
+set(EC_SANITIZE_FLAGS "")   # also passed to the package test's consumer
 if(EC_SANITIZE)
     if(MSVC)
+        set(EC_SANITIZE_FLAGS /fsanitize=address)
         add_compile_options(/fsanitize=address)
     else()
+        set(EC_SANITIZE_FLAGS "-fsanitize=${EC_SANITIZE}")
         add_compile_options(-fsanitize=${EC_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all)
         add_link_options(-fsanitize=${EC_SANITIZE})
     endif()
@@ -153,14 +156,125 @@ endif()
 
 # ---- install -----------------------------------------------------------------------
 
+# Installs the header, the libraries with a CMake package (find_package(easyc)
+# gives easyc::static, easyc::shared and easyc::easyc), pkg-config files
+# (easyc.pc, easyc-static.pc), the CLI and the documentation. The install tree
+# is relocatable, so `cpack` archives of it work wherever they are unpacked.
+
 include(GNUInstallDirs)
-install(FILES include/easyc.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS easyc_static)
+include(CMakePackageConfigHelpers)
+
+set(EC_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/easyc)
+set(EC_PKGCONFIG_DIR ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+
+# easyc::easyc is the library an application should normally link: the
+# shared one when it is built. Mirror the installed package in the build tree.
+add_library(easyc_default INTERFACE)
 if(EC_BUILD_SHARED)
-    install(TARGETS easyc_shared)
+    target_link_libraries(easyc_default INTERFACE easyc_shared)
+else()
+    target_link_libraries(easyc_default INTERFACE easyc_static)
 endif()
+add_library(easyc::easyc ALIAS easyc_default)
+
+set_target_properties(easyc_static PROPERTIES EXPORT_NAME static)
+set(EC_INSTALL_LIBS easyc_static)
+if(EC_BUILD_SHARED)
+    set_target_properties(easyc_shared PROPERTIES EXPORT_NAME shared)
+    list(APPEND EC_INSTALL_LIBS easyc_shared)
+endif()
+
+install(FILES include/easyc.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT dev)
+install(TARGETS ${EC_INSTALL_LIBS}
+    EXPORT easycTargets
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT lib
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT lib NAMELINK_COMPONENT dev
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT dev
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT easycTargets
+    NAMESPACE easyc::
+    DESTINATION ${EC_CMAKE_DIR}
+    COMPONENT dev)
+
+configure_package_config_file(cmake/easycConfig.cmake.in
+    ${PROJECT_BINARY_DIR}/easycConfig.cmake
+    INSTALL_DESTINATION ${EC_CMAKE_DIR})
+# 0.x releases may break compatibility between minor versions.
+if(PROJECT_VERSION_MAJOR EQUAL 0)
+    set(EC_COMPAT SameMinorVersion)
+else()
+    set(EC_COMPAT SameMajorVersion)
+endif()
+write_basic_package_version_file(${PROJECT_BINARY_DIR}/easycConfigVersion.cmake
+    COMPATIBILITY ${EC_COMPAT})
+install(FILES
+    ${PROJECT_BINARY_DIR}/easycConfig.cmake
+    ${PROJECT_BINARY_DIR}/easycConfigVersion.cmake
+    DESTINATION ${EC_CMAKE_DIR}
+    COMPONENT dev)
+
+# pkg-config. The prefix is found from the .pc file's own location
+# (${pcfiledir}) when the install directories are relative, so it stays valid
+# if the tree is moved.
+if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" OR IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+    set(EC_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+    set(EC_PC_LIBDIR "${CMAKE_INSTALL_FULL_LIBDIR}")
+    set(EC_PC_INCLUDEDIR "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
+else()
+    file(RELATIVE_PATH EC_PC_UP "/prefix/${EC_PKGCONFIG_DIR}" "/prefix")
+    string(REGEX REPLACE "/$" "" EC_PC_UP "${EC_PC_UP}")
+    set(EC_PC_PREFIX "\${pcfiledir}/${EC_PC_UP}")
+    set(EC_PC_LIBDIR "\${prefix}/${CMAKE_INSTALL_LIBDIR}")
+    set(EC_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+endif()
+set(EC_PC_LIBS_PRIVATE "")
+if(EC_HAVE_LIBM)
+    set(EC_PC_LIBS_PRIVATE " -lm")
+endif()
+get_target_property(EC_STATIC_NAME easyc_static OUTPUT_NAME)
+set(EC_PC_STATIC_FILE
+    "${CMAKE_STATIC_LIBRARY_PREFIX}${EC_STATIC_NAME}${CMAKE_STATIC_LIBRARY_SUFFIX}")
+if(EC_BUILD_SHARED)
+    set(EC_PC_LIBNAME easyc)
+    set(EC_PC_CFLAGS "")
+    set(EC_PC_LIBS_EXTRA "")
+else()
+    # Only the static library is installed: its dependencies are needed
+    # even without `pkg-config --static`.
+    set(EC_PC_LIBNAME ${EC_STATIC_NAME})
+    set(EC_PC_CFLAGS " -DEC_STATIC")
+    set(EC_PC_LIBS_EXTRA "${EC_PC_LIBS_PRIVATE}")
+endif()
+configure_file(cmake/easyc.pc.in ${PROJECT_BINARY_DIR}/easyc.pc @ONLY)
+configure_file(cmake/easyc-static.pc.in ${PROJECT_BINARY_DIR}/easyc-static.pc @ONLY)
+install(FILES ${PROJECT_BINARY_DIR}/easyc.pc ${PROJECT_BINARY_DIR}/easyc-static.pc
+    DESTINATION ${EC_PKGCONFIG_DIR}
+    COMPONENT dev)
+
 if(EC_BUILD_CLI)
-    install(TARGETS easyc_cli)
+    install(TARGETS easyc_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT cli)
+endif()
+install(FILES LICENSE README.md docs/EMBEDDING.md
+    DESTINATION ${CMAKE_INSTALL_DOCDIR}
+    COMPONENT dev)
+
+# Release archives: `cpack` in a build directory (Release builds recommended).
+# Not when EasyC is a subproject, where packaging is the parent's business.
+if(PROJECT_IS_TOP_LEVEL)
+    set(CPACK_PACKAGE_NAME easyc)
+    set(CPACK_PACKAGE_VENDOR "EasyC")
+    set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "${PROJECT_DESCRIPTION}")
+    set(CPACK_RESOURCE_FILE_LICENSE ${PROJECT_SOURCE_DIR}/LICENSE)
+    set(CPACK_PACKAGE_FILE_NAME
+        "easyc-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
+    if(WIN32)
+        set(CPACK_GENERATOR ZIP)
+    else()
+        set(CPACK_GENERATOR TGZ)
+    endif()
+    set(CPACK_SOURCE_GENERATOR TGZ)
+    set(CPACK_SOURCE_IGNORE_FILES "/\\\\.git/" "/build/" "/out/" "CMakeUserPresets\\\\.json")
+    include(CPack)
 endif()
 
 # ---- tests -------------------------------------------------------------------------
@@ -316,6 +430,32 @@ if(EC_BUILD_TESTS)
             COMMAND easyc_cli run --max-instructions=1000 ${PROJECT_SOURCE_DIR}/tests/cli/forever.ec)
         set_tests_properties(cli/instruction-limit PROPERTIES
             PASS_REGULAR_EXPRESSION "instruction limit exceeded")
+    endif()
+
+    # Install into a scratch prefix and build a separate project against it.
+    if(NOT EC_WASM AND NOT CMAKE_CROSSCOMPILING)
+        set(EC_TEST_PKG_CONFIG "")
+        if(NOT MSVC)
+            find_program(EC_PKG_CONFIG_EXECUTABLE NAMES pkgconf pkg-config)
+            mark_as_advanced(EC_PKG_CONFIG_EXECUTABLE)
+            if(EC_PKG_CONFIG_EXECUTABLE)
+                set(EC_TEST_PKG_CONFIG ${EC_PKG_CONFIG_EXECUTABLE})
+            endif()
+        endif()
+        add_test(NAME package/install-and-consume
+            COMMAND ${CMAKE_COMMAND}
+                    -DBUILD_DIR=${PROJECT_BINARY_DIR}
+                    -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
+                    -DWORK_DIR=${PROJECT_BINARY_DIR}/package-test
+                    -DGENERATOR=${CMAKE_GENERATOR}
+                    -DC_COMPILER=${CMAKE_C_COMPILER}
+                    -DCONFIG=$<CONFIG>
+                    -DPKG_CONFIG=${EC_TEST_PKG_CONFIG}
+                    "-DSANITIZE_FLAGS=${EC_SANITIZE_FLAGS}"
+                    -P ${PROJECT_SOURCE_DIR}/tests/package/run_package_test.cmake)
+        set_tests_properties(package/install-and-consume PROPERTIES
+            PASS_REGULAR_EXPRESSION "package test passed"
+            TIMEOUT 300)
     endif()
 
     if(EC_BUILD_EXAMPLES)

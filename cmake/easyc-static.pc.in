@@ -1,0 +1,9 @@
+prefix=@EC_PC_PREFIX@
+libdir=@EC_PC_LIBDIR@
+includedir=@EC_PC_INCLUDEDIR@
+
+Name: easyc-static
+Description: @PROJECT_DESCRIPTION@ (static library)
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir} -DEC_STATIC
+Libs: ${libdir}/@EC_PC_STATIC_FILE@@EC_PC_LIBS_PRIVATE@

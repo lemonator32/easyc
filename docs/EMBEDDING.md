@@ -6,6 +6,28 @@ tool is itself just a client of that header. This guide covers what the API
 supports today (milestone 4). A complete example application lives in
 [`examples/robot`](../examples/robot).
 
+## Linking
+
+Install EasyC (`cmake --install`, see the README) and link it with CMake or
+pkg-config:
+
+```cmake
+find_package(easyc 0.1 REQUIRED)                  # COMPONENTS static/shared to require one
+target_link_libraries(app PRIVATE easyc::easyc)   # the shared library if installed, else the static one
+```
+
+```sh
+cc app.c $(pkg-config --cflags --libs easyc)          # or easyc-static
+```
+
+Code that links the static library must be compiled with `EC_STATIC`
+defined. `easyc::static` and `easyc-static.pc` define it for you. Without it,
+Windows builds expect the DLL's `__declspec(dllimport)` symbols. With
+`add_subdirectory` or `FetchContent`, the same `easyc::` targets exist
+without installing. The library's only dependency is the C math library
+(`-lm` where it is separate). `0.x` versions are compatible only within
+the same minor version, and the package version file enforces that.
+
 ## States
 
 Everything happens inside an `ec_State`. States are independent: they share
