@@ -1,0 +1,82 @@
+name: Site
+
+# Builds the browser playground and the language docs, and publishes both to
+# GitHub Pages:
+#   /            landing page
+#   /playground  the WASM playground
+#   /docs        the Markdown docs in docs/, rendered by MkDocs
+# In the repository's settings, Pages must use "GitHub Actions" as its source.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - uses: mymindstorm/setup-emsdk@v14
+
+      - name: Configure
+        run: cmake --preset wasm-emscripten -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build --preset wasm-emscripten --target easyc_playground
+
+      # The JavaScript API and playground tests, under Node.
+      - name: Test
+        run: ctest --preset wasm-emscripten -R '^wasm/'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Build docs
+        run: |
+          pip install mkdocs mkdocs-material
+          mkdocs build --strict --site-dir _site/docs
+
+      - name: Assemble site
+        run: |
+          cp -r build/wasm-emscripten/playground _site/playground
+          cat > _site/index.html <<'EOF'
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>EasyC</title>
+          <h1>EasyC</h1>
+          <ul>
+            <li><a href="playground/">Playground</a></li>
+            <li><a href="docs/">Documentation</a></li>
+          </ul>
+          EOF
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
