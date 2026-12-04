@@ -75,7 +75,38 @@ The clearest gap is `loops`, where Lua takes half EasyC's time. The inner loop i
 
 How to read these numbers:
 
-- They come from six small programs on one machine. They say nothing about start-up cost, memory use, or calls between C and the script, which matter as much for an embedded language.
+- They come from six small programs on one machine. They say nothing about start-up cost, memory use, or calls between C and the script, which matter as much for an embedded language; the next section measures the last two.
 - Each port is written the way that language is usually written, rather than translated line by line: Lua and Janet use tables for the n-body records, and Wren a class with accessors. Lua's arrays start at 1, so its ports shift their indexes. Wren and Janet numbers are doubles, so `sort` splits the 32-bit multiply of its random number generator to stay exact. Wren 0.4.0 has no number formatting, so `nbody` formats with a small helper, and Wren and Lua have no string builder, so `strings` collects a list of parts.
 - Wren's core has no stand-alone interpreter, so `compare/wren_run.c` is a minimal host that runs a file. Lua and Janet use their own interpreters.
 - Wren is the one surprise. Its own published benchmarks show it close to Lua, and here it is about twice as slow, with the default build options (NaN tagging and computed gotos both on). That is unexplained, so treat Wren's numbers with more caution than the others.
+
+## Embedding: host code and calls between C and scripts
+
+[`compare/embed/`](compare/embed) has the same small application written against each library's C API. Each host registers two native functions (`log_line` and `host_add`), loads a script, calls its `score` function once successfully and once so that it fails, and reports the error. Then it times a million calls from C into a script function (`inc`) and a million calls from the script into a native function (a script loop calling `host_add`). `build.py` builds the hosts with the interpreters, and `run.py` checks every host's output:
+
+```sh
+python3 bench/compare/build.py
+python3 bench/compare/embed/run.py --runs 5 --list-api
+```
+
+Same machine and compiler flags as above, best of 5 runs:
+
+| Host | Lines | API functions | Setup | C → script call | Script → C call |
+| --- | --- | --- | --- | --- | --- |
+| EasyC | 67 | 13 | 160 µs | 93.5 ns | 37.1 ns |
+| Lua 5.4.9 | 64 | 14 | 146 µs | 36.7 ns | 29.3 ns |
+| Wren 0.4.0 | 90 | 15 | 648 µs | 31.5 ns | 41.2 ns |
+| Janet 1.43.1 | 80 | 21 | 1878 µs | 31.1 ns | 20.4 ns |
+
+*Lines* counts the host's non-blank, non-comment lines, without the helpers all hosts share (`common.h`: a file reader and a timer). *API functions* counts the distinct library functions and macros the host uses. *Setup* is creating the interpreter, registering the natives and loading the script; the Lua host also opens Lua's standard libraries, as most hosts do.
+
+**Integration effort is similar.** The EasyC and Lua hosts are about the same size; the Wren and Janet hosts are longer. What differs is what a host has to know:
+
+- **EasyC:** natives are declared with an EasyC prototype (`"int host_add(int a, int b)"`), so the checker rejects scripts that call them wrongly before anything runs, and argument types are checked on calls from C. A host reads the script file itself, or configures a `read_file` callback.
+- **Lua:** the shortest path to a working host, and `luaL_dofile` loads files. Natives check their own argument types (`luaL_checkinteger`), at run time.
+- **Wren:** natives must be `foreign` methods of a class, bound by a callback that matches class names and signature strings; script functions are called through handles to the class and to each method signature; and errors arrive only through a callback, so the host keeps the last message itself.
+- **Janet:** the host must protect values it keeps between calls from the garbage collector itself (`janet_gcroot` for the environment and for the fiber it reuses); forgetting that is a use-after-free that does not show up in a short test. Natives check their own arity and types.
+
+**Calls from scripts into C now cost about the same as elsewhere.** Writing this comparison found two avoidable costs in EasyC, both fixed. Every native call formatted the name of its result type for an error message that is only needed when the native returns a wrong value. And every `ec_call` heap-allocated two small buffers for the arguments and result; small calls now use the stack. Before those fixes, the EasyC host measured 127.1 ns per call into the script and 68.4 ns per call into C.
+
+**Calls from C into scripts are still 2.5–3 times slower than in the others.** `ec_call` finds the function by name and parses its signature string on every call. Lua looks up a global by name too (`lua_getglobal`), but its strings are interned and the lookup is a hash probe. Wren and Janet hand the host a handle to a function, resolved once. A comparable EasyC API (look up an exported function once, then call it with the signature already parsed) is the obvious next step for hosts that call scripts often, such as one call per frame or per event.

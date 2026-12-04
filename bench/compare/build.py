@@ -123,6 +123,23 @@ def main():
     compile_exe(args.cc, os.path.join(bin_dir, "janet"), [janet_c, shell_c],
                 ["-I" + dl_dir, "-lm", "-lpthread", "-ldl", "-lrt"])
 
+    # The embedding comparison hosts (embed/): each library compiled into its host.
+    embed = os.path.join(HERE, "embed")
+    lua_lib = [f for f in lua_src if not f.endswith("lua.c")]
+    compile_exe(args.cc, os.path.join(bin_dir, "lua_host"), lua_lib + [os.path.join(embed, "lua_host.c")],
+                ["-I" + lua, "-DLUA_USE_LINUX", "-lm", "-ldl"])
+    compile_exe(args.cc, os.path.join(bin_dir, "wren_host"),
+                wren_src + [os.path.join(embed, "wren_host.c")],
+                ["-I" + os.path.join(wren, d) for d in ("include", "vm", "optional")] + ["-lm"])
+    compile_exe(args.cc, os.path.join(bin_dir, "janet_host"), [janet_c, os.path.join(embed, "janet_host.c")],
+                ["-I" + dl_dir, "-lm", "-lpthread", "-ldl", "-lrt"])
+    easyc_lib = os.path.join(ROOT, "build", "linux-gcc-release", "lib", "libeasyc.a")
+    if os.path.exists(easyc_lib):
+        compile_exe(args.cc, os.path.join(bin_dir, "easyc_host"), [os.path.join(embed, "easyc_host.c")],
+                    ["-I" + os.path.join(ROOT, "include"), "-DEC_STATIC", easyc_lib, "-lm"])
+    else:
+        print("skipped easyc_host: build the linux-gcc-release preset first")
+
     with open(os.path.join(args.out, "versions.txt"), "w", encoding="utf-8") as f:
         cc_version = subprocess.run([args.cc, "--version"], capture_output=True, text=True).stdout
         f.write(f"compiler: {cc_version.splitlines()[0]}\nflags: {' '.join(FLAGS)}\n")
