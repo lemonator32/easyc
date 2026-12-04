@@ -590,9 +590,16 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
             int rc;
             GC_CHECK();
             /* inserting at index len (the end) is allowed */
-            if (check_index(REG(1), A(2), (uint64_t)d->len + 1, &i, &E, "array_insert on an array")
-                != 0)
+            if (check_index(REG(1), A(2), (uint64_t)d->len + 1, &i, &E, "array_insert") != 0) {
+                char sv[32];
+                if (A(2)) snprintf(sv, sizeof sv, "%lld", (long long)REG(1).i);
+                else snprintf(sv, sizeof sv, "%llu", (unsigned long long)REG(1).u);
+                set_err(&E, EC_ERR_RUNTIME,
+                        "index %s is out of range for array_insert on an array of length %llu "
+                        "(positions 0 to %llu are allowed)",
+                        sv, (unsigned long long)d->len, (unsigned long long)d->len);
                 FAIL();
+            }
             rc = ec_dyn_reserve(S, d, 1);
             if (rc == -2) {
                 set_err(&E, EC_ERR_RUNTIME, "dynamic array is too long");
