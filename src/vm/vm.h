@@ -15,11 +15,12 @@ typedef struct ec_Frame {
     size_t           base; /* index of slot 0 in the value stack */
 } ec_Frame;
 
-/* Run function `func` of module `m` with no arguments. On success the first
- * `nresults` result slots are copied to `results` (may be NULL). Uncaught
- * errors are reported to the diagnostics list and the error sink. */
-ec_Status ec_vm_run(ec_State *S, ec_Module *m, uint32_t func, ec_Value *results,
-                    uint32_t nresults);
+/* Run function `func` of module `m`. The `nargs` argument slots are copied
+ * into the new frame. On success the first `nresults` result slots are
+ * copied to `results` (may be NULL). Uncaught errors are reported to the
+ * diagnostics list and the error sink. */
+ec_Status ec_vm_run(ec_State *S, ec_Module *m, uint32_t func, const ec_Value *args,
+                    uint32_t nargs, ec_Value *results, uint32_t nresults);
 
 void ec_vm_free(ec_State *S);
 

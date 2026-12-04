@@ -17,7 +17,12 @@ typedef enum ec_TypeKind {
     TY_F32, TY_F64,
     TY_CHAR, TY_STRING,
     TY_UNTYPED_INT, TY_UNTYPED_FLOAT, /* constants before they meet a type */
+    TY_NULL,       /* the NULL literal before it meets a pointer type */
+    TY_SBUF,       /* internal: StringBuilder's byte buffer reference */
     TY_ENUM, TY_STRUCT, TY_ARRAY, TY_DYNARRAY,
+    TY_PTR,        /* T *: 2 slots (object, slot offset) */
+    TY_SLICE,      /* T[]: 3 slots (object, slot offset, length) */
+    TY_FUNC,       /* function pointer: 1 slot */
     TY__BUILTIN_COUNT = TY_ENUM
 } ec_TypeKind;
 
@@ -35,13 +40,19 @@ struct ec_Type {
     ec_TypeKind kind;
     const char *name;     /* builtins, structs, enums */
     uint32_t    slots;    /* number of 8-byte value slots */
-    /* TY_ARRAY / TY_DYNARRAY */
+    /* TY_ARRAY / TY_DYNARRAY / TY_PTR / TY_SLICE */
     ec_Type    *elem;
+    int         cnst;     /* TY_PTR / TY_SLICE: the elements are read-only */
+    /* TY_FUNC */
+    ec_Type   **fparams;
+    size_t      nfparams;
+    ec_Type    *ret;
     uint32_t    len;      /* TY_ARRAY */
     /* TY_STRUCT */
     ec_Field   *fields;
     size_t      nfields;
-    int         plain;    /* plain data: no strings or dynamic arrays inside */
+    int         plain;    /* plain data: only numbers, bool, char, enums, and arrays and
+                             structs of those (C-compatible layout, == defined) */
     int         has_dyn;  /* contains dynamic arrays (zero value must allocate) */
     /* TY_ENUM */
     ec_Sym    **members;
@@ -62,6 +73,8 @@ struct ec_Sym {
     ec_Type    *type;     /* variable/member type; function return type */
     int         is_global;
     int         is_const; /* read-only variable */
+    int         boxed;    /* local whose address is taken: lives in a heap box */
+    ec_Type    *fntype;   /* SYM_FUNC: its function pointer type (built on demand) */
     ec_Const    cv;       /* compile-time value of constants and enum members */
     const struct ec_Decl *decl;
     int         state;    /* globals: 0 = unresolved, 1 = in progress, 2 = done */
@@ -70,6 +83,7 @@ struct ec_Sym {
     size_t      nparams;
     /* SYM_BUILTIN */
     ec_Builtin  builtin;
+    int         native;   /* BI_NATIVE: index into the library function table */
     /* compiler */
     int32_t     slot;     /* local frame slot or global slot */
     int32_t     index;    /* function index */

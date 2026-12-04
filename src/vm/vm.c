@@ -3,8 +3,16 @@
  *
  * Calls between EasyC functions push an ec_Frame and continue in the same
  * dispatch loop, so script recursion never grows the C stack (plan 4.1).
- * Every check that can fail (bounds, overflow, conversions, NULL-like empty
- * operations) raises an EasyC error instead of invoking undefined behavior.
+ * Every check that can fail (bounds, overflow, conversions, NULL pointers)
+ * raises an EasyC error instead of invoking undefined behavior. Errors unwind
+ * through each function's handler table (catch blocks and pending defers);
+ * instruction-limit, interrupt and memory errors cannot be caught.
+ *
+ * Garbage is collected only at the start of instructions that allocate
+ * (GC_CHECK), when every live reference is in a frame slot, a global or the
+ * heap. If an allocation fails, the instruction is retried once after a full
+ * collection; instructions that allocate must therefore not change visible
+ * state before their last allocation can fail.
  */
 #include "vm/vm.h"
 
@@ -12,6 +20,7 @@
 #include "compile/opcodes.h"
 #include "core/ckd.h"
 #include "front/lexer.h"
+#include "vm/stdlib.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -339,6 +348,41 @@ void ec_vm_free(ec_State *S) {
     S->stack_cap = S->frames_cap = S->nframes = 0;
 }
 
+/* ---- heap helpers --------------------------------------------------------------------- */
+
+/* Fill in the zero value of layout L at d (already zeroed bits): empty
+ * dynamic arrays and non-zero enum defaults. Returns -1 on OOM. */
+static int zinit(ec_State *S, const ec_Module *M, const ec_Layout *L, ec_Value *d) {
+    uint32_t i;
+    for (i = 0; i < L->nslots; i++) {
+        if (L->slots[i].kind == LK_DYN) {
+            const ec_Layout *el = &M->layouts[L->slots[i].aux];
+            ec_Dyn *o = ec_dyn_new(S, el->nslots, el);
+            if (!o) return -1;
+            d[i].ref = o;
+        } else if (L->slots[i].kind == LK_ENUM) {
+            d[i].i = (int32_t)L->slots[i].aux;
+        }
+    }
+    return 0;
+}
+
+/* The slots a pointer {obj, off} designates, or NULL with E set. */
+static ec_Value *deref(const ec_Value *p, uint32_t n, ErrInfo *E) {
+    ec_Dyn *d = (ec_Dyn *)p[0].ref;
+    uint64_t off = (uint64_t)p[1].i;
+    if (!d) {
+        set_err(E, EC_ERR_RUNTIME, "null pointer dereference");
+        return NULL;
+    }
+    if (off + n > (uint64_t)d->len * d->esz) {
+        set_err(E, EC_ERR_RUNTIME, "pointer refers to an element that no longer exists (the "
+                                   "dynamic array shrank)");
+        return NULL;
+    }
+    return &d->data[off];
+}
+
 /* ---- error reporting ----------------------------------------------------------------- */
 
 static void frame_pos(const ec_Frame *f, uint32_t pc, uint32_t *line, uint32_t *col) {
@@ -355,25 +399,22 @@ static void write_err(ec_State *S, const char *s, size_t n) {
     if (S->err && n) S->err(S->io_ud, s, n);
 }
 
-/* Report an uncaught error: a diagnostic for the host, plus the message and a
- * stack trace on the error sink. `pc` is the faulting instruction of the
- * innermost frame. */
-static void report(ec_State *S, const ErrInfo *E, uint32_t pc) {
-    char line[700];
-    size_t i;
-    uint32_t l = 0, c = 0;
-    const char *file = "?";
-    int n;
+static int scratch_add(ec_State *S, const char *s, size_t n) {
+    int err = 0;
+    EC_VEC_RESERVE(&S->alloc, &S->scratch, S->scratch.count + n, &err);
+    if (err) return -1;
+    memcpy(S->scratch.items + S->scratch.count, s, n);
+    S->scratch.count += n;
+    return 0;
+}
 
-    if (S->nframes) {
-        const ec_Frame *top = &S->frames[S->nframes - 1];
-        frame_pos(top, pc, &l, &c);
-        file = top->mod->file;
-    }
-    ec_diag_add(&S->diags, EC_SEV_ERROR, file, l, c, 0, 0, "%s", E->msg);
-    n = snprintf(line, sizeof line, "%s:%u:%u: error: %s\n", file, (unsigned)l, (unsigned)c,
-                 E->msg);
-    write_err(S, line, n < 0 ? 0 : ((size_t)n < sizeof line ? (size_t)n : sizeof line - 1));
+/* Append "    at fn (file:L:C)\n" for every active frame of this run to
+ * S->scratch (long traces are abbreviated). `pc` is the innermost frame's. */
+static int build_trace(ec_State *S, uint32_t pc) {
+    char line[400];
+    size_t i;
+    uint32_t l, c;
+    int n;
     for (i = S->nframes; i-- > 0;) {
         const ec_Frame *f = &S->frames[i];
         uint32_t fpc = (i + 1 == S->nframes) ? pc : (f->pc ? f->pc - 1 : 0);
@@ -381,26 +422,91 @@ static void report(ec_State *S, const ErrInfo *E, uint32_t pc) {
             if (i == S->nframes - 21) {
                 n = snprintf(line, sizeof line, "    ... %u more frames ...\n",
                              (unsigned)(S->nframes - 31));
-                write_err(S, line, n < 0 ? 0 : (size_t)n);
+                if (scratch_add(S, line, n < 0 ? 0 : (size_t)n) != 0) return -1;
             }
             continue;
         }
         frame_pos(f, fpc, &l, &c);
         n = snprintf(line, sizeof line, "    at %s (%s:%u:%u)\n", f->fn->name, f->mod->file,
                      (unsigned)l, (unsigned)c);
-        write_err(S, line, n < 0 ? 0 : ((size_t)n < sizeof line ? (size_t)n : sizeof line - 1));
+        if (n < 0) n = 0;
+        if ((size_t)n >= sizeof line) n = (int)sizeof line - 1;
+        if (scratch_add(S, line, (size_t)n) != 0) return -1;
     }
+    return 0;
+}
+
+/* Report an uncaught error: a diagnostic for the host, plus the message and
+ * the trace on the error sink. */
+static void report(ec_State *S, const char *file, uint32_t l, uint32_t c, const char *msg,
+                   size_t msglen, const char *trace, size_t tracelen) {
+    char head[700];
+    int n;
+    if (msglen > 500) msglen = 500;
+    ec_diag_add(&S->diags, EC_SEV_ERROR, file, l, c, 0, 0, "%.*s", (int)msglen, msg);
+    n = snprintf(head, sizeof head, "%s:%u:%u: error: %.*s\n", file, (unsigned)l, (unsigned)c,
+                 (int)msglen, msg);
+    write_err(S, head, n < 0 ? 0 : ((size_t)n < sizeof head ? (size_t)n : sizeof head - 1));
+    write_err(S, trace, tracelen);
+}
+
+/* The origin "file:L:C" of a thrown error, from the first line of its trace
+ * ("    at fn (file:L:C)"). The error may have been rethrown since, so the
+ * trace is the only reliable record of where it was raised. */
+static int trace_origin(const char *t, size_t n, char *file, size_t fn, uint32_t *l,
+                        uint32_t *c) {
+    size_t e = 0, open, i, colon2, colon1;
+    unsigned long lv = 0, cv = 0;
+    while (e < n && t[e] != '\n') e++;
+    if (e == 0 || t[e - 1] != ')') return 0;
+    open = e - 1;
+    while (open > 0 && t[open] != '(') open--;
+    if (t[open] != '(') return 0;
+    colon2 = e - 1;
+    while (colon2 > open && t[colon2] != ':') colon2--;
+    colon1 = colon2 ? colon2 - 1 : 0;
+    while (colon1 > open && t[colon1] != ':') colon1--;
+    if (colon1 <= open + 1 || colon2 <= colon1 + 1) return 0;
+    for (i = colon1 + 1; i < colon2; i++) {
+        if (t[i] < '0' || t[i] > '9') return 0;
+        lv = lv * 10 + (unsigned long)(t[i] - '0');
+        if (lv > 0xFFFFFFFFul) return 0;
+    }
+    for (i = colon2 + 1; i < e - 1; i++) {
+        if (t[i] < '0' || t[i] > '9') return 0;
+        cv = cv * 10 + (unsigned long)(t[i] - '0');
+        if (cv > 0xFFFFFFFFul) return 0;
+    }
+    if (colon1 - open - 1 >= fn) return 0;
+    memcpy(file, t + open + 1, colon1 - open - 1);
+    file[colon1 - open - 1] = '\0';
+    *l = (uint32_t)lv;
+    *c = (uint32_t)cv;
+    return 1;
+}
+
+static const ec_Handler *find_handler(const ec_Func *fn, uint32_t pc) {
+    const ec_Handler *best = NULL;
+    uint32_t i;
+    for (i = 0; i < fn->nhandlers; i++) {
+        const ec_Handler *h = &fn->handlers[i];
+        if (pc >= h->start && pc < h->end && (!best || h->depth > best->depth)) best = h;
+    }
+    return best;
 }
 
 /* ---- the interpreter ------------------------------------------------------------------- */
 
-ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
-                    uint32_t nresults) {
+ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *args,
+                    uint32_t nargs, ec_Value *results, uint32_t nresults) {
     ErrInfo E;
     ec_Frame *fr;
     const ec_Func *fn;
     const int32_t *code;
     ec_Value *R;
+    ec_Value errv[3];
+    const char *ofile = "?";
+    uint32_t oline = 0, ocol = 0;
     uint32_t pc = 0;
     size_t entry_depth = S->nframes;
     size_t base0 = entry_depth ? S->frames[entry_depth - 1].base +
@@ -408,11 +514,12 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
                                : 0;
     uint64_t budget = S->instruction_limit;
     int limited = budget != 0;
+    int gc_tried = 0;
 
     E.status = EC_OK;
     E.msg[0] = '\0';
     fn = &M->funcs[func];
-    if (ensure_stack(S, base0 + fn->frame_size + 1) != 0) return EC_ERR_MEMORY;
+    if (ensure_stack(S, base0 + fn->frame_size + nargs + 1) != 0) return EC_ERR_MEMORY;
     fr = push_frame(S);
     if (!fr) return EC_ERR_MEMORY;
     fr->mod = M;
@@ -421,6 +528,7 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
     fr->base = base0;
     code = fn->code;
     R = S->stack + fr->base;
+    if (nargs) memcpy(R, args, nargs * sizeof *R);
 
 #define A(i) code[pc + 1 + (i)]
 #define REG(i) R[A(i)]
@@ -437,9 +545,19 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
             FAIL();                                                                         \
         }                                                                                   \
     } while (0)
+#define GC_CHECK()                                                                          \
+    do {                                                                                    \
+        gc_tried = 0;                                                                       \
+        if (EC_GC_DUE(S)) {                                                                 \
+            gc_tried = S->gc_force;                                                         \
+            ec_gc_collect(S);                                                               \
+        }                                                                                   \
+    } while (0)
 
     for (;;) {
-        int32_t op = code[pc];
+        int32_t op;
+    next_instr:
+        op = code[pc];
         switch (op) {
         case OP_NOP:
             break;
@@ -453,27 +571,16 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
             REG(0).u = (uint64_t)(uint32_t)A(1) | ((uint64_t)(uint32_t)A(2) << 32);
             break;
         case OP_LOADS:
-            REG(0).ref = M->strings[A(1)];
+            REG(0).ref = fr->mod->strings[A(1)];
             break;
         case OP_ZERO:
             memset(&R[A(0)], 0, (size_t)A(1) * sizeof *R);
             break;
         case OP_ZINIT: {
             const ec_Layout *L = &fr->mod->layouts[A(1)];
-            uint32_t i;
-            ec_Value *d = &R[A(0)];
-            memset(d, 0, L->nslots * sizeof *d);
-            for (i = 0; i < L->nslots; i++) {
-                if (L->slots[i].kind == LK_DYN) {
-                    ec_Dyn *o = ec_dyn_new(S, L->slots[i].aux);
-                    if (!o) goto oom;
-                    R = S->stack + fr->base;
-                    d = &R[A(0)];
-                    d[i].ref = o;
-                } else if (L->slots[i].kind == LK_ENUM) {
-                    d[i].i = (int32_t)L->slots[i].aux;
-                }
-            }
+            GC_CHECK();
+            memset(&REG(0), 0, L->nslots * sizeof *R);
+            if (zinit(S, fr->mod, L, &REG(0)) != 0) goto oom;
             break;
         }
         case OP_GLD:
@@ -499,14 +606,17 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
             ec_Dyn *d = (ec_Dyn *)(ld ? REG(1) : REG(0)).ref;
             int32_t cofs = ld ? A(2) : A(1), offr = ld ? A(3) : A(2), n = A(4);
             uint64_t off = (uint64_t)cofs + (offr >= 0 ? (uint64_t)R[offr].i : 0);
-            uint64_t total = d ? (uint64_t)d->len * d->esz : 0;
-            if (off + (uint64_t)n > total) {
-                set_err(&E, EC_ERR_RUNTIME, "index is out of range (the dynamic array changed "
-                                            "size)");
+            if (!d) {
+                set_err(&E, EC_ERR_RUNTIME, "null pointer dereference");
                 FAIL();
             }
-            if (ld) memcpy(&REG(0), &d->data[off], (size_t)n * sizeof *R);
-            else memcpy(&d->data[off], &REG(3), (size_t)n * sizeof *R);
+            if (off + (uint64_t)n > (uint64_t)d->len * d->esz) {
+                set_err(&E, EC_ERR_RUNTIME, "index is out of range (the dynamic array "
+                                            "changed size)");
+                FAIL();
+            }
+            if (ld) memmove(&REG(0), &d->data[off], (size_t)n * sizeof *R);
+            else memmove(&d->data[off], &REG(3), (size_t)n * sizeof *R);
             break;
         }
         case OP_IDX: {
@@ -522,6 +632,13 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
             if (check_index(REG(2), A(4), d ? d->len : 0, &i, &E, "a dynamic array") != 0)
                 FAIL();
             REG(0).i = i * A(3);
+            break;
+        }
+        case OP_SIDXS: {
+            const ec_Value *sv = &REG(1);
+            int64_t i;
+            if (check_index(REG(2), A(4), (uint64_t)sv[2].i, &i, &E, "a slice") != 0) FAIL();
+            REG(0).i = sv[1].i + i * A(3);
             break;
         }
         case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD: {
@@ -562,6 +679,34 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
                 }
                 r.i = -a.i;
             }
+            REG(0) = r;
+            break;
+        }
+        case OP_ABS: {
+            int k = A(2);
+            ec_Value a = REG(1), r;
+            if (k == K_F64) r.f64 = fabs(a.f64);
+            else if (k == K_F32) {
+                r.u = 0;
+                r.f32 = fabsf(a.f32);
+            } else if (!ec_kind_is_signed(k) || a.i >= 0) {
+                r = a;
+            } else {
+                if (a.i == INT64_MIN || !fits_signed(k, -a.i)) {
+                    char sa[32];
+                    val_str(a, k, sa, sizeof sa);
+                    set_err(&E, EC_ERR_RUNTIME, "integer overflow: abs(%s) does not fit in '%s'",
+                            sa, ec_kind_name(k));
+                    FAIL();
+                }
+                r.i = -a.i;
+            }
+            REG(0) = r;
+            break;
+        }
+        case OP_MIN: case OP_MAX: {
+            int c = compare(A(3), REG(1), REG(2));
+            ec_Value r = op == OP_MIN ? (c == 1 ? REG(2) : REG(1)) : (c == -1 ? REG(2) : REG(1));
             REG(0) = r;
             break;
         }
@@ -637,11 +782,20 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
                 continue;
             }
             break;
-        case OP_CALL: {
-            const ec_Func *callee = &fr->mod->funcs[A(0)];
+        case OP_CALL: case OP_CALLI: {
+            const ec_Func *callee;
             size_t nbase = fr->base + (size_t)A(1);
-            const ec_Module *mod = fr->mod;
+            if (op == OP_CALL) {
+                callee = &fr->mod->funcs[A(0)];
+            } else {
+                callee = (const ec_Func *)REG(0).ref;
+                if (!callee) {
+                    set_err(&E, EC_ERR_RUNTIME, "call through a NULL function pointer");
+                    FAIL();
+                }
+            }
             TICK();
+            GC_CHECK();
             if (S->nframes - entry_depth >= MAX_FRAMES) {
                 set_err(&E, EC_ERR_RUNTIME, "stack overflow (recursion is too deep)");
                 FAIL();
@@ -653,7 +807,7 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
                 fr = &S->frames[S->nframes - 1];
                 goto oom;
             }
-            fr->mod = mod;
+            fr->mod = callee->mod;
             fr->fn = callee;
             fr->pc = 0;
             fr->base = nbase;
@@ -683,8 +837,10 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
         }
         case OP_CONCAT: {
             int too_long;
-            ec_String *s = ec_str_concat(S, (const ec_String *)REG(1).ref,
-                                         (const ec_String *)REG(2).ref, &too_long);
+            ec_String *s;
+            GC_CHECK();
+            s = ec_str_concat(S, (const ec_String *)REG(1).ref, (const ec_String *)REG(2).ref,
+                              &too_long);
             if (!s && too_long) {
                 set_err(&E, EC_ERR_RUNTIME, "string is too long");
                 FAIL();
@@ -707,6 +863,7 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
             const ec_String *s = (const ec_String *)REG(1).ref;
             int64_t lo = REG(2).i, hi = REG(3).i, len = ec_str_len(s);
             ec_String *r;
+            GC_CHECK();
             if (lo < 0 || hi < lo || hi > len) {
                 set_err(&E, EC_ERR_RUNTIME, "slice [%lld:%lld] is out of range for a string of "
                                             "length %lld",
@@ -739,7 +896,10 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
             break;
         }
         case OP_NEWDYN: {
-            ec_Dyn *d = ec_dyn_new(S, (uint32_t)A(1));
+            const ec_Layout *L = &fr->mod->layouts[A(1)];
+            ec_Dyn *d;
+            GC_CHECK();
+            d = ec_dyn_new(S, L->nslots, L);
             if (!d) goto oom;
             REG(0).ref = d;
             break;
@@ -751,7 +911,9 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
         }
         case OP_APUSH: {
             ec_Dyn *d = (ec_Dyn *)REG(0).ref;
-            int rc = ec_dyn_reserve(S, d, 1);
+            int rc;
+            GC_CHECK();
+            rc = ec_dyn_reserve(S, d, 1);
             if (rc == -2) {
                 set_err(&E, EC_ERR_RUNTIME, "dynamic array is too long");
                 FAIL();
@@ -768,13 +930,14 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
                 FAIL();
             }
             d->len--;
-            memcpy(&REG(0), &d->data[(size_t)d->len * d->esz], d->esz * sizeof *R);
+            memmove(&REG(0), &d->data[(size_t)d->len * d->esz], d->esz * sizeof *R);
             break;
         }
         case OP_AINS: {
             ec_Dyn *d = (ec_Dyn *)REG(0).ref;
             int64_t i;
             int rc;
+            GC_CHECK();
             /* inserting at index len (the end) is allowed */
             if (check_index(REG(1), A(2), (uint64_t)d->len + 1, &i, &E, "array_insert on an array")
                 != 0)
@@ -805,19 +968,53 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
             break;
         case OP_PRINT: {
             const ec_Fmt *f = &fr->mod->fmts[A(0)];
+            GC_CHECK();
             S->scratch.count = 0;
             if (ec_format_print(S, f, &REG(1)) != 0) goto oom;
-            {
-                char nl = '\n';
-                int err = 0;
-                EC_VEC_PUSH(&S->alloc, &S->scratch, nl, &err);
-                if (err) goto oom;
-            }
+            if (scratch_add(S, "\n", 1) != 0) goto oom;
             if (S->out) S->out(S->io_ud, S->scratch.items, S->scratch.count);
+            break;
+        }
+        case OP_FMT: {
+            const ec_Fmt *f = &fr->mod->fmts[A(1)];
+            ec_String *s;
+            GC_CHECK();
+            S->scratch.count = 0;
+            if (ec_format_print(S, f, &REG(2)) != 0) goto oom;
+            s = S->scratch.count ? ec_str_new(S, S->scratch.items, S->scratch.count) : NULL;
+            if (S->scratch.count && !s) goto oom;
+            REG(0).ref = s;
+            break;
+        }
+        case OP_SBFMT: {
+            const ec_Fmt *f = &fr->mod->fmts[A(1)];
+            ec_Value *slot;
+            ec_Buf *b;
+            int rc;
+            GC_CHECK();
+            slot = deref(&REG(0), 1, &E);
+            if (!slot) FAIL();
+            S->scratch.count = 0;
+            if (ec_format_print(S, f, &REG(2)) != 0) goto oom;
+            b = (ec_Buf *)slot->ref;
+            if (!b) {
+                b = ec_buf_new(S);
+                if (!b) goto oom;
+            }
+            rc = ec_buf_reserve(S, b, S->scratch.count);
+            if (rc == -2) {
+                set_err(&E, EC_ERR_RUNTIME, "StringBuilder text is too long");
+                FAIL();
+            }
+            if (rc) goto oom;
+            memcpy(b->data + b->len, S->scratch.items, S->scratch.count);
+            b->len += (uint32_t)S->scratch.count;
+            slot->ref = b;
             break;
         }
         case OP_TOSTR: {
             ec_String *s;
+            GC_CHECK();
             S->scratch.count = 0;
             if (A(2) == K_STR) {
                 REG(0) = REG(1);
@@ -841,6 +1038,133 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
                 FAIL();
             }
             break;
+        case OP_MKPTR: {
+            int32_t objr = A(1), offr = A(3);
+            void *obj = objr < 0 ? (void *)fr->mod->gobj : R[objr].ref;
+            int64_t off = (int64_t)A(2) + (offr >= 0 ? R[offr].i : 0);
+            if (!obj) {
+                set_err(&E, EC_ERR_RUNTIME, "null pointer dereference");
+                FAIL();
+            }
+            REG(0).ref = obj;
+            R[A(0) + 1].i = off;
+            break;
+        }
+        case OP_NEWBOX: {
+            const ec_Layout *L = &fr->mod->layouts[A(1)];
+            ec_Dyn *b;
+            int too_big;
+            GC_CHECK();
+            b = ec_dyn_new_len(S, L->nslots, L, 1, &too_big);
+            if (!b) goto oom;
+            if (L->needs_init && zinit(S, fr->mod, L, b->data) != 0) goto oom;
+            REG(0).ref = b;
+            break;
+        }
+        case OP_NEWARR: {
+            const ec_Layout *L = &fr->mod->layouts[A(1)];
+            ec_Value nv = REG(2);
+            ec_Dyn *b;
+            int too_big;
+            uint32_t i;
+            GC_CHECK();
+            if (A(3) && nv.i < 0) {
+                set_err(&E, EC_ERR_RUNTIME, "new: element count %lld is negative",
+                        (long long)nv.i);
+                FAIL();
+            }
+            b = ec_dyn_new_len(S, L->nslots, L, nv.u, &too_big);
+            if (!b && too_big) {
+                set_err(&E, EC_ERR_RUNTIME, "new: %llu elements is too many",
+                        (unsigned long long)nv.u);
+                FAIL();
+            }
+            if (!b) goto oom;
+            if (L->needs_init) {
+                for (i = 0; i < b->len; i++)
+                    if (zinit(S, fr->mod, L, b->data + (size_t)i * b->esz) != 0) goto oom;
+            }
+            REG(0).ref = b;
+            R[A(0) + 1].i = 0;
+            R[A(0) + 2].i = (int64_t)b->len;
+            break;
+        }
+        case OP_SUBSL: {
+            ec_Value *sv = &REG(0);
+            int64_t len = sv[2].i;
+            int64_t lo = A(1) >= 0 ? R[A(1)].i : 0;
+            int64_t hi = A(2) >= 0 ? R[A(2)].i : len;
+            if (lo < 0 || hi < lo || hi > len) {
+                set_err(&E, EC_ERR_RUNTIME, "slice [%lld:%lld] is out of range for length %lld",
+                        (long long)lo, (long long)hi, (long long)len);
+                FAIL();
+            }
+            sv[1].i += lo * A(3);
+            sv[2].i = hi - lo;
+            break;
+        }
+        case OP_DSLICE: {
+            ec_Dyn *d = (ec_Dyn *)REG(1).ref;
+            REG(0).ref = d;
+            R[A(0) + 1].i = 0;
+            R[A(0) + 2].i = d ? (int64_t)d->len : 0;
+            break;
+        }
+        case OP_LOADF:
+            REG(0).ref = (void *)&fr->mod->funcs[A(1)];
+            break;
+        case OP_COPY: {
+            const ec_Value *dv = &REG(0), *sv = &REG(1);
+            int64_t n = sv[2].i, esz = A(2);
+            ec_Dyn *dd = (ec_Dyn *)dv[0].ref, *sd = (ec_Dyn *)sv[0].ref;
+            if (n > dv[2].i) {
+                set_err(&E, EC_ERR_RUNTIME, "copy: the destination has %lld elements but the "
+                                            "source has %lld",
+                        (long long)dv[2].i, (long long)n);
+                FAIL();
+            }
+            if (n == 0) break;
+            if ((uint64_t)(dv[1].i + n * esz) > (uint64_t)dd->len * dd->esz ||
+                (uint64_t)(sv[1].i + n * esz) > (uint64_t)sd->len * sd->esz) {
+                set_err(&E, EC_ERR_RUNTIME, "copy: element no longer exists (the dynamic array "
+                                            "changed size)");
+                FAIL();
+            }
+            memmove(&dd->data[dv[1].i], &sd->data[sv[1].i], (size_t)(n * esz) * sizeof *R);
+            break;
+        }
+        case OP_NATIVE: {
+            char msg[sizeof E.msg];
+            ec_Value dummy;
+            int rc;
+            GC_CHECK();
+            msg[0] = '\0';
+            rc = ec_natives[A(0)].fn(S, &REG(1), A(2) >= 0 ? &REG(2) : &dummy, msg, sizeof msg);
+            if (rc == EC_NATIVE_OOM) goto oom;
+            if (rc != 0) {
+                set_err(&E, EC_ERR_RUNTIME, "%s", msg);
+                FAIL();
+            }
+            break;
+        }
+        case OP_THROW: {
+            const ec_Value *ev = &REG(0);
+            GC_CHECK();
+            errv[0] = ev[0];
+            errv[1] = ev[1];
+            errv[2] = ev[2];
+            frame_pos(fr, pc, &oline, &ocol);
+            ofile = fr->mod->file;
+            if (!ec_str_len((const ec_String *)errv[2].ref)) {
+                ec_String *t;
+                S->scratch.count = 0;
+                if (build_trace(S, pc) != 0) goto oom;
+                t = ec_str_new(S, S->scratch.items, S->scratch.count);
+                if (!t) goto oom;
+                errv[2].ref = t;
+            }
+            goto unwind;
+        }
         default:
             set_err(&E, EC_ERR_RUNTIME, "internal error: bad opcode %d", (int)op);
             FAIL();
@@ -849,13 +1173,72 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
     }
 
 oom:
+    if (!gc_tried) {
+        /* Collect everything collectable, then retry the instruction. */
+        S->gc_force = 1;
+        goto next_instr;
+    }
     set_err(&E, EC_ERR_MEMORY, "out of memory (memory limit exceeded)");
 fail:
-    report(S, &E, pc);
+    frame_pos(fr, pc, &oline, &ocol);
+    ofile = fr->mod->file;
+    if (E.status == EC_ERR_RUNTIME) {
+        /* A catchable error: build its value (message, code -1, trace). */
+        ec_String *msg = ec_str_new(S, E.msg, strlen(E.msg)), *tr = NULL;
+        if (msg) {
+            errv[0].ref = msg; /* in case building the trace collects nothing; no GC here */
+            S->scratch.count = 0;
+            if (build_trace(S, pc) == 0) tr = ec_str_new(S, S->scratch.items, S->scratch.count);
+        }
+        if (!msg || !tr) {
+            set_err(&E, EC_ERR_MEMORY, "out of memory (memory limit exceeded)");
+            goto uncatchable;
+        }
+        errv[0].ref = msg;
+        errv[1].i = -1;
+        errv[2].ref = tr;
+        goto unwind;
+    }
+uncatchable:
+    S->scratch.count = 0;
+    if (build_trace(S, pc) != 0) S->scratch.count = 0;
+    report(S, ofile, oline, ocol, E.msg, strlen(E.msg), S->scratch.items, S->scratch.count);
     S->nframes = entry_depth;
     return E.status;
+
+unwind : {
+    uint32_t spc = pc;
+    for (;;) {
+        const ec_Handler *h = find_handler(fr->fn, spc);
+        if (h) {
+            R = S->stack + fr->base;
+            R[h->slot] = errv[0];
+            R[h->slot + 1] = errv[1];
+            R[h->slot + 2] = errv[2];
+            code = fr->fn->code;
+            pc = h->target;
+            goto next_instr;
+        }
+        if (S->nframes - 1 == entry_depth) break;
+        S->nframes--;
+        fr = &S->frames[S->nframes - 1];
+        spc = fr->pc ? fr->pc - 1 : 0;
+    }
+    {
+        const ec_String *m = (const ec_String *)errv[0].ref;
+        const ec_String *t = (const ec_String *)errv[2].ref;
+        char tfile[260];
+        if (trace_origin(ec_str_data(t), ec_str_len(t), tfile, sizeof tfile, &oline, &ocol))
+            ofile = tfile;
+        report(S, ofile, oline, ocol, ec_str_data(m), ec_str_len(m), ec_str_data(t),
+               ec_str_len(t));
+    }
+    S->nframes = entry_depth;
+    return EC_ERR_RUNTIME;
+}
 #undef A
 #undef REG
 #undef FAIL
 #undef TICK
+#undef GC_CHECK
 }

@@ -5,12 +5,22 @@
 
 #include <string.h>
 
-static void link_obj(ec_State *S, ec_Obj *o, ec_ObjKind kind) {
-    o->kind = (uint8_t)kind;
-    o->marked = 0;
-    o->pinned = 0;
-    o->next = S->objects;
-    S->objects = o;
+static size_t obj_size(const ec_Obj *o) {
+    switch (o->kind) {
+    case OBJ_STRING: return sizeof(ec_String) + ((const ec_String *)o)->len;
+    case OBJ_DYN: return sizeof(ec_Dyn);
+    default: return sizeof(ec_Buf);
+    }
+}
+
+/* Register a new object, or free it if it cannot be tracked. */
+static void *track(ec_State *S, ec_Obj *o, ec_ObjKind kind, size_t bytes) {
+    if (ec_gc_track(S, o, kind) != 0) {
+        ec_mem_free(&S->alloc, o, bytes);
+        return NULL;
+    }
+    ec_gc_account(S, (long long)bytes);
+    return o;
 }
 
 ec_String *ec_str_new(ec_State *S, const char *data, size_t len) {
@@ -18,10 +28,9 @@ ec_String *ec_str_new(ec_State *S, const char *data, size_t len) {
     if (len > EC_MAX_STRING_LEN) return NULL;
     s = (ec_String *)ec_mem_alloc(&S->alloc, sizeof *s + len);
     if (!s) return NULL;
-    link_obj(S, &s->obj, OBJ_STRING);
     s->len = (uint32_t)len;
     if (len) memcpy(EC_STR_DATA(s), data, len);
-    return s;
+    return (ec_String *)track(S, &s->obj, OBJ_STRING, sizeof *s + len);
 }
 
 ec_String *ec_str_concat(ec_State *S, const ec_String *a, const ec_String *b, int *too_long) {
@@ -36,11 +45,10 @@ ec_String *ec_str_concat(ec_State *S, const ec_String *a, const ec_String *b, in
     }
     s = (ec_String *)ec_mem_alloc(&S->alloc, sizeof *s + la + lb);
     if (!s) return NULL;
-    link_obj(S, &s->obj, OBJ_STRING);
     s->len = (uint32_t)(la + lb);
     memcpy(EC_STR_DATA(s), ec_str_data(a), la);
     memcpy(EC_STR_DATA(s) + la, ec_str_data(b), lb);
-    return s;
+    return (ec_String *)track(S, &s->obj, OBJ_STRING, sizeof *s + la + lb);
 }
 
 int ec_str_cmp(const ec_String *a, const ec_String *b) {
@@ -55,14 +63,47 @@ int ec_str_eq(const ec_String *a, const ec_String *b) {
     return a == b || (la == ec_str_len(b) && memcmp(ec_str_data(a), ec_str_data(b), la) == 0);
 }
 
-ec_Dyn *ec_dyn_new(ec_State *S, uint32_t esz) {
+ec_Dyn *ec_dyn_new(ec_State *S, uint32_t esz, const ec_Layout *lay) {
     ec_Dyn *d = (ec_Dyn *)ec_mem_alloc(&S->alloc, sizeof *d);
     if (!d) return NULL;
-    link_obj(S, &d->obj, OBJ_DYN);
     d->esz = esz ? esz : 1;
     d->len = 0;
     d->cap = 0;
+    d->lay = lay && lay->has_refs ? lay : NULL;
     d->data = NULL;
+    return (ec_Dyn *)track(S, &d->obj, OBJ_DYN, sizeof *d);
+}
+
+ec_Dyn *ec_dyn_new_len(ec_State *S, uint32_t esz, const ec_Layout *lay, uint64_t len,
+                       int *too_big) {
+    ec_Dyn *d;
+    size_t bytes;
+    *too_big = 0;
+    if (esz == 0) esz = 1;
+    if (len > EC_MAX_DYN_LEN || ec_ckd_mul_size(&bytes, (size_t)len, (size_t)esz * sizeof(ec_Value))) {
+        *too_big = 1;
+        return NULL;
+    }
+    d = (ec_Dyn *)ec_mem_alloc(&S->alloc, sizeof *d);
+    if (!d) return NULL;
+    d->esz = esz;
+    d->len = (uint32_t)len;
+    d->cap = (uint32_t)len;
+    d->lay = lay && lay->has_refs ? lay : NULL;
+    d->data = NULL;
+    if (bytes) {
+        d->data = (ec_Value *)ec_mem_alloc(&S->alloc, bytes);
+        if (!d->data) {
+            ec_mem_free(&S->alloc, d, sizeof *d);
+            return NULL;
+        }
+        memset(d->data, 0, bytes);
+    }
+    if (!track(S, &d->obj, OBJ_DYN, sizeof *d)) {
+        ec_mem_free(&S->alloc, d->data, bytes);
+        return NULL;
+    }
+    ec_gc_account(S, (long long)bytes);
     return d;
 }
 
@@ -81,22 +122,47 @@ int ec_dyn_reserve(ec_State *S, ec_Dyn *d, uint32_t extra) {
     if (!nd) return -1;
     d->data = nd;
     d->cap = (uint32_t)ncap;
+    ec_gc_account(S, (long long)(new_bytes - old_bytes));
     return 0;
 }
 
-void ec_heap_free_all(ec_State *S) {
-    ec_Obj *o = S->objects;
-    while (o) {
-        ec_Obj *next = o->next;
-        if (o->kind == OBJ_STRING) {
-            ec_String *s = (ec_String *)o;
-            ec_mem_free(&S->alloc, s, sizeof *s + s->len);
-        } else {
-            ec_Dyn *d = (ec_Dyn *)o;
-            ec_mem_free(&S->alloc, d->data, (size_t)d->cap * d->esz * sizeof(ec_Value));
-            ec_mem_free(&S->alloc, d, sizeof *d);
-        }
-        o = next;
+ec_Buf *ec_buf_new(ec_State *S) {
+    ec_Buf *b = (ec_Buf *)ec_mem_alloc(&S->alloc, sizeof *b);
+    if (!b) return NULL;
+    b->len = b->cap = 0;
+    b->data = NULL;
+    return (ec_Buf *)track(S, &b->obj, OBJ_BUF, sizeof *b);
+}
+
+int ec_buf_reserve(ec_State *S, ec_Buf *b, size_t extra) {
+    size_t need = (size_t)b->len + extra, ncap;
+    char *nd;
+    if (need <= b->cap) return 0;
+    if (extra > EC_MAX_STRING_LEN || need > EC_MAX_STRING_LEN) return -2;
+    ncap = b->cap ? (size_t)b->cap * 2 : 32;
+    while (ncap < need) ncap *= 2;
+    if (ncap > EC_MAX_STRING_LEN) ncap = EC_MAX_STRING_LEN;
+    nd = (char *)ec_mem_realloc(&S->alloc, b->data, b->cap, ncap);
+    if (!nd) return -1;
+    ec_gc_account(S, (long long)(ncap - b->cap));
+    b->data = nd;
+    b->cap = (uint32_t)ncap;
+    return 0;
+}
+
+/* Free one object and everything it owns (used by the sweeper too). */
+void ec_obj_free(ec_State *S, ec_Obj *o);
+void ec_obj_free(ec_State *S, ec_Obj *o) {
+    size_t extra = 0;
+    if (o->kind == OBJ_DYN) {
+        ec_Dyn *d = (ec_Dyn *)o;
+        extra = (size_t)d->cap * d->esz * sizeof(ec_Value);
+        ec_mem_free(&S->alloc, d->data, extra);
+    } else if (o->kind == OBJ_BUF) {
+        ec_Buf *b = (ec_Buf *)o;
+        extra = b->cap;
+        ec_mem_free(&S->alloc, b->data, extra);
     }
-    S->objects = NULL;
+    ec_gc_account(S, -(long long)(obj_size(o) + extra));
+    ec_mem_free(&S->alloc, o, obj_size(o));
 }

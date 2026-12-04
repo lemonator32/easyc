@@ -49,7 +49,7 @@
     X(SIDX, 4)     /* d s idx sgn */                                                       \
     X(SUBSTR, 4)   /* d s lo hi (signed 64-bit bounds) */                                                     \
     X(SNEXT, 4)    /* c s pos target: decode next code point or jump when done */          \
-    X(NEWDYN, 2)   /* d esz */                                                             \
+    X(NEWDYN, 2)   /* d lay: empty dynamic array; lay = element layout */                  \
     X(DLEN, 2)     /* d obj */                                                             \
     X(APUSH, 2)    /* obj s */                                                             \
     X(APOP, 2)     /* d obj */                                                             \
@@ -58,7 +58,22 @@
     X(ACLR, 1)     /* obj */                                                               \
     X(PRINT, 3)    /* fmt base nargs */                                                    \
     X(TOSTR, 3)    /* d s k */                                                             \
-    X(ASSERT, 3)   /* c msg hasmsg */
+    X(ASSERT, 3)   /* c msg hasmsg */                                                      \
+    X(MKPTR, 4)    /* d objr base offr: pointer {R[objr] (-1: globals), base + R[offr]} */ \
+    X(NEWBOX, 2)   /* d lay: new heap object holding one zero value of layout lay */      \
+    X(NEWARR, 4)   /* d lay n sgn: slice over n new zero-valued elements */                \
+    X(SIDXS, 5)    /* offr s idx esz sgn: bounds-check slice s; offr = s.off + idx*esz */  \
+    X(SUBSL, 4)    /* d lo hi esz: narrow slice d to [lo:hi] (signed regs, -1 = absent) */ \
+    X(DSLICE, 2)   /* d obj: slice over a whole dynamic array */                           \
+    X(LOADF, 2)    /* d func: function pointer */                                          \
+    X(CALLI, 2)    /* f base: call through the function pointer in R[f] */                \
+    X(THROW, 1)    /* r: raise the error value R[r..r+2] */                                \
+    X(NATIVE, 3)   /* fn base d: library function; args at base, result at d (-1 none) */  \
+    X(COPY, 3)     /* d s esz: copy slice s into slice d */                                \
+    X(FMT, 4)      /* d fmt base nargs: format into a new string */                        \
+    X(SBFMT, 4)    /* p fmt base nargs: append formatted text to the StringBuilder *p */   \
+    X(ABS, 3)      /* d a k (checked) */                                                   \
+    X(MIN, 4) X(MAX, 4) /* d a b k */
 
 typedef enum ec_Op {
 #define X(name, n) OP_##name,

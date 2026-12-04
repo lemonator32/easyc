@@ -6,8 +6,20 @@
  * them and released at the end of each statement.
  *
  * Values of composite types (structs, fixed arrays) occupy consecutive slots.
- * An lvalue is described by an Addr: a frame, global or heap (dynamic array)
- * location plus an optional register holding a bounds-checked dynamic offset.
+ * An lvalue is described by an Addr: a frame, global or heap location plus
+ * an optional register holding a bounds-checked dynamic offset. Locals whose
+ * address is taken ("boxed" by the checker) live in a one-element heap
+ * object; their frame slot holds the reference.
+ *
+ * defer, try and goto (spec 7) are compiled with a stack of scopes:
+ *  - every braced block is a scope that collects the defers seen so far;
+ *  - each defer opens a handler region that covers the rest of its block;
+ *    when an error is raised there, the block's landing pad runs that defer
+ *    and rethrows (so the earlier defers run too);
+ *  - a try statement opens a region whose target is its catch block;
+ *  - leaving scopes early (return, break, continue, goto) emits copies of
+ *    the pending defers inline, innermost first, with the regions of the
+ *    scopes being left suspended while the copies run.
  */
 #include "compile/compile.h"
 
@@ -16,6 +28,7 @@
 #include "core/ptrmap.h"
 #include "core/vec.h"
 #include "sema/types.h"
+#include "vm/stdlib.h"
 
 #include <string.h>
 
@@ -40,6 +53,7 @@ typedef struct Addr {
     int32_t base; /* frame slot, global slot, or constant offset into the heap object */
     int32_t offr; /* register with an extra slot offset, or -1 */
     int32_t objr; /* A_HEAP: register holding the ec_Dyn */
+    int     own;  /* offr is a temporary that may be updated in place */
 } Addr;
 
 typedef EC_VEC(int32_t) PatchList;
@@ -48,15 +62,52 @@ typedef struct LoopCtx {
     const ec_Stmt *stmt;
     PatchList      breaks;
     PatchList      conts;
+    size_t         scope_depth; /* scopes open when the loop began */
 } LoopCtx;
 
+enum { SC_BLOCK, SC_TRY };
+
+typedef struct Scope {
+    int            kind;
+    const ec_Stmt *block;  /* SC_BLOCK */
+    int32_t        eslot;  /* SC_BLOCK: error slots for the landing pads, or -1 */
+    size_t         first;  /* SC_BLOCK: its defers are defers[first .. first + n) */
+    size_t         n;
+    int32_t        region; /* SC_TRY */
+} Scope;
+
+typedef struct DeferEnt {
+    ec_Stmt *body;
+    int32_t  region;
+} DeferEnt;
+
+/* A handler region: pc intervals that share one target. */
+typedef struct Region {
+    int32_t  open;   /* start of the current interval, or -1 when suspended */
+    int32_t  target;
+    int32_t  slot;
+    uint32_t depth;
+} Region;
+
+typedef struct GotoPatch {
+    int32_t        at;
+    const ec_Stmt *target;
+} GotoPatch;
+
 typedef struct FuncState {
-    EC_VEC(int32_t)  code;
-    EC_VEC(uint32_t) lines;
-    EC_VEC(uint32_t) cols;
-    EC_VEC(LoopCtx)  loops;
-    int32_t          top, max;
-    ec_Pos           pos;
+    EC_VEC(int32_t)    code;
+    EC_VEC(uint32_t)   lines;
+    EC_VEC(uint32_t)   cols;
+    EC_VEC(LoopCtx)    loops;
+    EC_VEC(Scope)      scopes;
+    EC_VEC(DeferEnt)   defers;
+    EC_VEC(Region)     regions;
+    EC_VEC(ec_Handler) handlers; /* target holds a region index until finish_func */
+    EC_VEC(GotoPatch)  gotos;
+    ec_PtrMap          labels;   /* labeled ec_Stmt* -> pc + 1 */
+    uint32_t           nregions_made;
+    int32_t            top, max;
+    ec_Pos             pos;
 } FuncState;
 
 typedef struct Comp {
@@ -113,6 +164,49 @@ static void patch_all(Comp *C, PatchList *l, int32_t target) {
 
 static void set_pos(Comp *C, const ec_Expr *e) {
     if (e) C->fs->pos = e->span.start;
+}
+
+/* ---- handler regions ------------------------------------------------------- */
+
+static int32_t region_new(Comp *C, int32_t slot) {
+    FuncState *fs = C->fs;
+    Region r;
+    r.open = here(C);
+    r.target = -1;
+    r.slot = slot;
+    r.depth = ++fs->nregions_made;
+    EC_VEC_PUSH(C->A, &fs->regions, r, &C->err);
+    return C->err ? -1 : (int32_t)fs->regions.count - 1;
+}
+
+/* Close the region's current interval. Returns 1 if it was open. */
+static int region_suspend(Comp *C, int32_t ri) {
+    FuncState *fs = C->fs;
+    Region *r;
+    if (C->err || ri < 0) return 0;
+    r = &fs->regions.items[ri];
+    if (r->open < 0) return 0;
+    if (here(C) > r->open) {
+        ec_Handler h;
+        h.start = (uint32_t)r->open;
+        h.end = (uint32_t)here(C);
+        h.target = (uint32_t)ri;
+        h.slot = (uint32_t)r->slot;
+        h.depth = r->depth;
+        EC_VEC_PUSH(C->A, &fs->handlers, h, &C->err);
+    }
+    r->open = -1;
+    return 1;
+}
+
+static void region_resume(Comp *C, int32_t ri) {
+    if (C->err || ri < 0) return;
+    C->fs->regions.items[ri].open = here(C);
+}
+
+static void region_set_target(Comp *C, int32_t ri) {
+    if (C->err || ri < 0) return;
+    C->fs->regions.items[ri].target = here(C);
 }
 
 /* ---- registers ------------------------------------------------------------- */
@@ -180,10 +274,17 @@ static int needs_init(const ec_Type *t) {
 
 typedef EC_VEC(ec_LayoutSlot) SlotVec;
 
-static void flatten(Comp *C, const ec_Type *t, SlotVec *out) {
+static int32_t layout_index(Comp *C, const ec_Type *t);
+
+static void push_slot(Comp *C, SlotVec *out, uint32_t kind, uint32_t aux) {
     ec_LayoutSlot s;
+    s.kind = kind;
+    s.aux = aux;
+    EC_VEC_PUSH(C->A, out, s, &C->err);
+}
+
+static void flatten(Comp *C, const ec_Type *t, SlotVec *out) {
     size_t i;
-    s.aux = 0;
     switch (t->kind) {
     case TY_STRUCT:
         for (i = 0; i < t->nfields; i++) flatten(C, t->fields[i].type, out);
@@ -191,30 +292,68 @@ static void flatten(Comp *C, const ec_Type *t, SlotVec *out) {
     case TY_ARRAY:
         for (i = 0; i < t->len && !C->err; i++) flatten(C, t->elem, out);
         return;
-    case TY_F32: s.kind = LK_F32; break;
-    case TY_F64: s.kind = LK_F64; break;
-    case TY_STRING: s.kind = LK_STR; break;
-    case TY_DYNARRAY: s.kind = LK_DYN; s.aux = t->elem->slots; break;
-    case TY_ENUM: s.kind = LK_ENUM; s.aux = (uint32_t)(int32_t)enum_zero(t); break;
-    default: s.kind = LK_INT; break;
+    case TY_F32: push_slot(C, out, LK_F32, 0); return;
+    case TY_F64: push_slot(C, out, LK_F64, 0); return;
+    case TY_STRING: push_slot(C, out, LK_STR, 0); return;
+    case TY_DYNARRAY: push_slot(C, out, LK_DYN, (uint32_t)layout_index(C, t->elem)); return;
+    case TY_ENUM: push_slot(C, out, LK_ENUM, (uint32_t)(int32_t)enum_zero(t)); return;
+    case TY_SBUF: push_slot(C, out, LK_REF, 0); return;
+    case TY_PTR:
+        push_slot(C, out, LK_REF, 0);
+        push_slot(C, out, LK_INT, 0);
+        return;
+    case TY_SLICE:
+        push_slot(C, out, LK_REF, 0);
+        push_slot(C, out, LK_INT, 0);
+        push_slot(C, out, LK_INT, 0);
+        return;
+    default: /* numbers, bool, char, function pointers (not heap objects) */
+        push_slot(C, out, LK_INT, 0);
+        return;
     }
-    EC_VEC_PUSH(C->A, out, s, &C->err);
+}
+
+/* Add a layout built from `slots` (consumed) at index `at`. */
+static void set_layout(Comp *C, int32_t at, SlotVec *slots) {
+    ec_Layout L;
+    size_t i;
+    memset(&L, 0, sizeof L);
+    L.nslots = (uint32_t)slots->count;
+    L.slots = (ec_LayoutSlot *)ec_arena_dup(&C->M->arena, slots->items,
+                                            slots->count * sizeof *slots->items);
+    if (!L.slots && L.nslots) C->err = 1;
+    for (i = 0; i < slots->count; i++) {
+        const ec_LayoutSlot *s = &slots->items[i];
+        if (ec_lk_is_ref(s->kind)) L.has_refs = 1;
+        if (s->kind == LK_DYN || (s->kind == LK_ENUM && s->aux != 0)) L.needs_init = 1;
+    }
+    EC_VEC_FREE(C->A, slots);
+    if (!C->err) C->layouts.items[at] = L;
+}
+
+static int32_t reserve_layout(Comp *C) {
+    ec_Layout L;
+    memset(&L, 0, sizeof L);
+    EC_VEC_PUSH(C->A, &C->layouts, L, &C->err);
+    return C->err ? 0 : (int32_t)C->layouts.count - 1;
 }
 
 static int32_t layout_index(Comp *C, const ec_Type *t) {
     void *v = ec_ptrmap_get(&C->layout_of, t);
     SlotVec slots = {NULL, 0, 0};
-    ec_Layout L;
+    int32_t at;
     if (v) return (int32_t)((uintptr_t)v - 1);
+    if (C->err) return 0;
+    /* Reserve the index first: a struct may hold a dynamic array of itself. */
+    at = reserve_layout(C);
+    if (C->err) return 0;
+    if (ec_ptrmap_put(&C->layout_of, t, (void *)(uintptr_t)(at + 1)) != 0) {
+        C->err = 1;
+        return 0;
+    }
     flatten(C, t, &slots);
-    L.nslots = (uint32_t)slots.count;
-    L.slots = (ec_LayoutSlot *)ec_arena_dup(&C->M->arena, slots.items,
-                                            slots.count * sizeof *slots.items);
-    EC_VEC_FREE(C->A, &slots);
-    if (!L.slots && L.nslots) C->err = 1;
-    EC_VEC_PUSH(C->A, &C->layouts, L, &C->err);
-    if (ec_ptrmap_put(&C->layout_of, t, (void *)(uintptr_t)C->layouts.count) != 0) C->err = 1;
-    return (int32_t)C->layouts.count - 1;
+    set_layout(C, at, &slots);
+    return at;
 }
 
 static int32_t enum_index(Comp *C, const ec_Type *t) {
@@ -298,6 +437,35 @@ static void zero_into(Comp *C, const ec_Type *t, int32_t dst) {
     }
 }
 
+static void trap(Comp *C, const char *msg) {
+    EMIT(C, OP_TRAP, string_index(C, msg, strlen(msg)));
+}
+
+/* Make sure a->offr can be updated in place. */
+static void own_offset(Comp *C, Addr *a) {
+    if (a->offr >= 0 && !a->own) {
+        int32_t r = alloc_slots(C, 1);
+        EMIT(C, OP_MOV, r, a->offr);
+        a->offr = r;
+    }
+    a->own = 1;
+}
+
+/* dst (2 slots) = a pointer to the location a. */
+static void make_ptr(Comp *C, const Addr *a, int32_t dst) {
+    switch (a->space) {
+    case A_HEAP: EMIT(C, OP_MKPTR, dst, a->objr, a->base, a->offr); break;
+    case A_GLOBAL: EMIT(C, OP_MKPTR, dst, -1, a->base, a->offr); break;
+    default: trap(C, "internal error: address of a value that is not on the heap"); break;
+    }
+}
+
+/* box = a new heap box holding the value of type t in slots v (or zero, v < 0). */
+static void new_box(Comp *C, const ec_Type *t, int32_t box, int32_t v) {
+    EMIT(C, OP_NEWBOX, box, layout_index(C, t));
+    if (v >= 0) EMIT(C, OP_STH, box, 0, -1, v, (int32_t)t->slots);
+}
+
 static void load_addr(Comp *C, const Addr *a, int32_t dst, uint32_t n) {
     switch (a->space) {
     case A_FRAME:
@@ -373,10 +541,17 @@ static int is_const_scalar(const ec_Expr *e) {
 static void addr_of(Comp *C, ec_Expr *e, Addr *a) {
     a->offr = -1;
     a->objr = -1;
+    a->own = 0;
     switch (e->kind) {
     case E_IDENT: {
         ec_Sym *s = e->u.ident.sym;
         if (s && s->kind == SYM_VAR && !is_const_scalar(e)) {
+            if (s->boxed && !s->is_global) {
+                a->space = A_HEAP;
+                a->objr = s->slot;
+                a->base = 0;
+                return;
+            }
             a->space = s->is_global ? A_GLOBAL : A_FRAME;
             a->base = s->slot;
             return;
@@ -386,8 +561,27 @@ static void addr_of(Comp *C, ec_Expr *e, Addr *a) {
     case E_MEMBER:
         if (e->u.member.field >= 0) {
             const ec_Type *st = e->u.member.x->type;
+            if (e->u.member.arrow) {
+                int32_t p = expr_reg(C, e->u.member.x);
+                st = st->elem;
+                a->space = A_HEAP;
+                a->objr = p;
+                a->offr = p + 1;
+                a->base = (int32_t)st->fields[e->u.member.field].offset;
+                return;
+            }
             addr_of(C, e->u.member.x, a);
             a->base += (int32_t)st->fields[e->u.member.field].offset;
+            return;
+        }
+        break;
+    case E_UNARY:
+        if (e->u.unary.op == TK_STAR) {
+            int32_t p = expr_reg(C, e->u.unary.x);
+            a->space = A_HEAP;
+            a->objr = p;
+            a->offr = p + 1;
+            a->base = 0;
             return;
         }
         break;
@@ -401,8 +595,10 @@ static void addr_of(Comp *C, ec_Expr *e, Addr *a) {
             set_pos(C, e);
             if (a->offr < 0) {
                 a->offr = alloc_slots(C, 1);
+                a->own = 1;
                 EMIT(C, OP_IDX, a->offr, idx, (int32_t)xt->len, (int32_t)xt->elem->slots, sgn, 0);
             } else {
+                own_offset(C, a);
                 EMIT(C, OP_IDX, a->offr, idx, (int32_t)xt->len, (int32_t)xt->elem->slots, sgn, 1);
             }
             return;
@@ -415,7 +611,20 @@ static void addr_of(Comp *C, ec_Expr *e, Addr *a) {
             a->base = 0;
             a->objr = obj;
             a->offr = alloc_slots(C, 1);
+            a->own = 1;
             EMIT(C, OP_DIDX, a->offr, obj, idx, (int32_t)xt->elem->slots, sgn);
+            return;
+        }
+        if (xt->kind == TY_SLICE) {
+            int32_t sl = expr_reg(C, e->u.index.x);
+            idx = expr_reg(C, e->u.index.idx);
+            set_pos(C, e);
+            a->space = A_HEAP;
+            a->base = 0;
+            a->objr = sl;
+            a->offr = alloc_slots(C, 1);
+            a->own = 1;
+            EMIT(C, OP_SIDXS, a->offr, sl, idx, (int32_t)xt->elem->slots, sgn);
             return;
         }
         break;
@@ -438,6 +647,7 @@ static int32_t expr_reg(Comp *C, ec_Expr *e) {
         addr_of(C, e, &a);
         if (a.space == A_FRAME && a.offr < 0) return a.base;
         r = alloc_slots(C, e->type->slots);
+        set_pos(C, e);
         load_addr(C, &a, r, e->type->slots);
         return r;
     }
@@ -449,10 +659,26 @@ static int32_t expr_reg(Comp *C, ec_Expr *e) {
 static void init_into(Comp *C, const ec_InitList *il, const ec_Type *t, int32_t dst) {
     size_t i;
     if (t->kind == TY_DYNARRAY) {
-        EMIT(C, OP_NEWDYN, dst, (int32_t)t->elem->slots);
+        EMIT(C, OP_NEWDYN, dst, layout_index(C, t->elem));
         for (i = 0; i < il->count; i++) {
             int32_t r = expr_reg(C, il->items[i].value);
             EMIT(C, OP_APUSH, dst, r);
+        }
+        return;
+    }
+    if (t->kind == TY_SLICE) {
+        /* A slice initializer allocates a new array for its elements. */
+        uint32_t esz = t->elem->slots;
+        int32_t cnt = alloc_slots(C, 1);
+        load_int(C, cnt, (int64_t)il->count);
+        EMIT(C, OP_NEWARR, dst, layout_index(C, t->elem), cnt, 1);
+        for (i = 0; i < il->count; i++) {
+            const ec_InitItem *it = &il->items[i];
+            int32_t mark = C->fs->top;
+            int32_t v = alloc_slots(C, esz);
+            expr_into(C, it->value, v);
+            EMIT(C, OP_STH, dst, (int32_t)(it->slot * (int64_t)esz), -1, v, (int32_t)esz);
+            C->fs->top = mark;
         }
         return;
     }
@@ -494,7 +720,8 @@ static void emit_binop(Comp *C, ec_TokKind tok, const ec_Type *t, const ec_Type 
     ec_Op op = arith_op(tok);
     if (t->kind == TY_STRING && op == OP_ADD) {
         EMIT(C, OP_CONCAT, d, a, b);
-    } else if (t->kind == TY_STRUCT && (op == OP_EQ || op == OP_NE)) {
+    } else if ((t->kind == TY_STRUCT || t->kind == TY_PTR || t->kind == TY_FUNC) &&
+               (op == OP_EQ || op == OP_NE)) {
         EMIT(C, op == OP_EQ ? OP_EQN : OP_NEN, d, a, b, layout_index(C, t));
     } else if (op == OP_SHL || op == OP_SHR) {
         EMIT(C, op, d, a, b, kind_of(t), kind_of(rt));
@@ -529,10 +756,61 @@ static void binary_into(Comp *C, ec_Expr *e, int32_t dst) {
     emit_binop(C, op, e->u.binary.optype, r->type, dst, a, b);
 }
 
+/* Signed 64-bit register holding the slice bound e, or -1 if absent. */
+static int32_t bound_reg(Comp *C, ec_Expr *e) {
+    int32_t r;
+    if (!e) return -1;
+    r = expr_reg(C, e);
+    if (!ec_ty_is_signed(e->type)) {
+        int32_t t = alloc_slots(C, 1);
+        EMIT(C, OP_CONV, t, r, kind_of(e->type), K_I64);
+        r = t;
+    }
+    return r;
+}
+
+/* dst (3 slots) = a slice over the whole fixed-size array x. An array that
+ * is not stored on the heap (a temporary) is copied into a new box. */
+static void array_slice(Comp *C, ec_Expr *x, int32_t dst) {
+    const ec_Type *t = x->type;
+    Addr a;
+    addr_of(C, x, &a);
+    set_pos(C, x);
+    if (a.space == A_FRAME) {
+        int32_t v = a.base;
+        if (a.offr >= 0) {
+            v = alloc_slots(C, t->slots);
+            load_addr(C, &a, v, t->slots);
+        }
+        new_box(C, t, dst, v);
+        load_int(C, dst + 1, 0);
+    } else {
+        make_ptr(C, &a, dst);
+    }
+    load_int(C, dst + 2, (int64_t)t->len);
+}
+
 static void conv_into(Comp *C, ec_Expr *x, const ec_Type *to, int32_t dst) {
     const ec_Type *from = x->type;
     int fk = kind_of(from), tk = kind_of(to);
     int32_t r;
+    if (from->kind == TY_NULL) {
+        EMIT(C, OP_ZERO, dst, (int32_t)to->slots);
+        return;
+    }
+    if (to->kind == TY_SLICE && from->kind == TY_ARRAY) {
+        array_slice(C, x, dst);
+        return;
+    }
+    if (to->kind == TY_SLICE && from->kind == TY_DYNARRAY) {
+        r = expr_reg(C, x);
+        EMIT(C, OP_DSLICE, dst, r);
+        return;
+    }
+    if (to->kind == TY_SLICE || to->kind == TY_PTR || to->kind == TY_FUNC) {
+        expr_into(C, x, dst); /* only constness changes */
+        return;
+    }
     if (fk == tk) {
         if (to->kind == TY_ENUM && from->kind != TY_ENUM) {
             r = expr_reg(C, x);
@@ -629,11 +907,16 @@ static void expr_into(Comp *C, ec_Expr *e, int32_t dst) {
     switch (e->kind) {
     case E_IDENT: case E_MEMBER: case E_INDEX: {
         const ec_Type *xt;
+        if (e->kind == E_IDENT && e->u.ident.sym && e->u.ident.sym->kind == SYM_FUNC) {
+            EMIT(C, OP_LOADF, dst, e->u.ident.sym->index);
+            return;
+        }
         if (e->kind == E_MEMBER && e->u.member.field < 0) {
             int32_t x = expr_reg(C, e->u.member.x);
             set_pos(C, e);
             xt = e->u.member.x->type;
             if (xt->kind == TY_STRING) EMIT(C, OP_SLEN, dst, x);
+            else if (xt->kind == TY_SLICE) EMIT(C, OP_MOV, dst, x + 2);
             else EMIT(C, OP_DLEN, dst, x);
             return;
         }
@@ -653,40 +936,59 @@ static void expr_into(Comp *C, ec_Expr *e, int32_t dst) {
         return;
     }
     case E_SLICE: {
+        const ec_Type *xt = e->u.slice.x->type;
+        int32_t lo, hi;
+        if (xt->kind != TY_STRING) {
+            /* Build the whole slice in dst, then narrow it. Bounds are
+             * evaluated after the operand, left to right. */
+            int32_t full = alloc_slots(C, 3);
+            if (xt->kind == TY_ARRAY) array_slice(C, e->u.slice.x, full);
+            else if (xt->kind == TY_DYNARRAY) EMIT(C, OP_DSLICE, full, expr_reg(C, e->u.slice.x));
+            else expr_into(C, e->u.slice.x, full);
+            lo = bound_reg(C, e->u.slice.lo);
+            hi = bound_reg(C, e->u.slice.hi);
+            set_pos(C, e);
+            if (lo >= 0 || hi >= 0) EMIT(C, OP_SUBSL, full, lo, hi, (int32_t)xt->elem->slots);
+            move(C, dst, full, 3);
+            return;
+        }
         /* SUBSTR takes signed 64-bit bounds; unsigned bounds are converted
          * (with a range check) first. */
-        int32_t str = expr_reg(C, e->u.slice.x);
-        int32_t lo, hi;
-        if (e->u.slice.lo) {
-            lo = expr_reg(C, e->u.slice.lo);
-            if (!ec_ty_is_signed(e->u.slice.lo->type)) {
-                int32_t t = alloc_slots(C, 1);
-                EMIT(C, OP_CONV, t, lo, kind_of(e->u.slice.lo->type), K_I64);
-                lo = t;
+        {
+            int32_t str = expr_reg(C, e->u.slice.x);
+            lo = bound_reg(C, e->u.slice.lo);
+            if (lo < 0) {
+                lo = alloc_slots(C, 1);
+                load_int(C, lo, 0);
             }
-        } else {
-            lo = alloc_slots(C, 1);
-            load_int(C, lo, 0);
-        }
-        if (e->u.slice.hi) {
-            hi = expr_reg(C, e->u.slice.hi);
-            if (!ec_ty_is_signed(e->u.slice.hi->type)) {
-                int32_t t = alloc_slots(C, 1);
-                EMIT(C, OP_CONV, t, hi, kind_of(e->u.slice.hi->type), K_I64);
-                hi = t;
+            hi = bound_reg(C, e->u.slice.hi);
+            if (hi < 0) {
+                hi = alloc_slots(C, 1);
+                EMIT(C, OP_SLEN, hi, str);
             }
-        } else {
-            hi = alloc_slots(C, 1);
-            EMIT(C, OP_SLEN, hi, str);
+            set_pos(C, e);
+            EMIT(C, OP_SUBSTR, dst, str, lo, hi);
         }
-        set_pos(C, e);
-        EMIT(C, OP_SUBSTR, dst, str, lo, hi);
         return;
     }
     case E_UNARY: {
         int32_t x;
         if (e->u.unary.op == TK_PLUS) {
             expr_into(C, e->u.unary.x, dst);
+            return;
+        }
+        if (e->u.unary.op == TK_AMP) {
+            Addr a;
+            addr_of(C, e->u.unary.x, &a);
+            set_pos(C, e);
+            make_ptr(C, &a, dst);
+            return;
+        }
+        if (e->u.unary.op == TK_STAR) {
+            Addr a;
+            addr_of(C, e, &a);
+            set_pos(C, e);
+            load_addr(C, &a, dst, e->type->slots);
             return;
         }
         x = expr_reg(C, e->u.unary.x);
@@ -707,6 +1009,28 @@ static void expr_into(Comp *C, ec_Expr *e, int32_t dst) {
     case E_CONV: conv_into(C, e->u.conv.x, e->type, dst); return;
     case E_COMPOUND: init_into(C, &e->u.compound.init, e->type, dst); return;
     case E_INITLIST: init_into(C, &e->u.initlist, e->type, dst); return;
+    case E_NULL: EMIT(C, OP_ZERO, dst, (int32_t)(e->type->slots ? e->type->slots : 1)); return;
+    case E_NEW: {
+        const ec_Type *et = e->type->elem;
+        if (e->u.new_.count) {
+            int32_t n = expr_reg(C, e->u.new_.count);
+            set_pos(C, e);
+            EMIT(C, OP_NEWARR, dst, layout_index(C, et), n,
+                 ec_ty_is_signed(e->u.new_.count->type));
+            return;
+        }
+        {
+            int32_t v = -1;
+            if (e->u.new_.has_init) {
+                v = alloc_slots(C, et->slots);
+                init_into(C, &e->u.new_.init, et, v);
+            }
+            set_pos(C, e);
+            new_box(C, et, dst, v);
+            load_int(C, dst + 1, 0);
+        }
+        return;
+    }
     default:
         /* Literals are constants; unsupported forms never pass the checker. */
         return;
@@ -748,17 +1072,85 @@ static void copy_fmt(Comp *C, const ec_Fmt *f, ec_Expr **args) {
     EC_VEC_PUSH(C->A, &C->fmts, out, &C->err);
 }
 
+/* Evaluate the values of a formatted call (after the format string at
+ * args[fpos]) into consecutive slots; returns the base register. */
+static int32_t fmt_args(Comp *C, ec_Expr *e, size_t fpos, int32_t *fi, int32_t *nvals) {
+    ec_Expr **args = e->u.call.args;
+    size_t n = e->u.call.nargs, i;
+    int32_t base = alloc_slots(C, (uint32_t)(n > fpos + 1 ? n - fpos - 1 : 1));
+    for (i = fpos + 1; i < n; i++) expr_into(C, args[i], base + (int32_t)(i - fpos - 1));
+    *fi = (int32_t)C->fmts.count;
+    *nvals = (int32_t)(n - fpos - 1);
+    copy_fmt(C, e->u.call.fmt, args + fpos);
+    set_pos(C, e);
+    return base;
+}
+
 static void builtin_into(Comp *C, ec_Expr *e, int32_t dst) {
     ec_Expr **args = e->u.call.args;
     size_t n = e->u.call.nargs, i;
     switch (e->u.call.builtin) {
     case BI_PRINT: {
-        int32_t base = alloc_slots(C, (uint32_t)(n > 1 ? n - 1 : 1));
-        int32_t fi = (int32_t)C->fmts.count;
-        for (i = 1; i < n; i++) expr_into(C, args[i], base + (int32_t)(i - 1));
-        copy_fmt(C, e->u.call.fmt, args);
+        int32_t fi, nv, base = fmt_args(C, e, 0, &fi, &nv);
+        EMIT(C, OP_PRINT, fi, base, nv);
+        return;
+    }
+    case BI_FORMAT: {
+        int32_t fi, nv, base = fmt_args(C, e, 0, &fi, &nv);
+        if (dst < 0) dst = alloc_slots(C, 1);
+        EMIT(C, OP_FMT, dst, fi, base, nv);
+        return;
+    }
+    case BI_SB_APPENDF: {
+        int32_t p = expr_reg(C, args[0]);
+        int32_t fi, nv, base = fmt_args(C, e, 1, &fi, &nv);
+        EMIT(C, OP_SBFMT, p, fi, base, nv);
+        return;
+    }
+    case BI_COPY: {
+        int32_t d = expr_reg(C, args[0]);
+        int32_t s = expr_reg(C, args[1]);
         set_pos(C, e);
-        EMIT(C, OP_PRINT, fi, base, (int32_t)(n - 1));
+        EMIT(C, OP_COPY, d, s, (int32_t)args[0]->type->elem->slots);
+        return;
+    }
+    case BI_ABS: {
+        int32_t a = expr_reg(C, args[0]);
+        if (dst < 0) dst = alloc_slots(C, 1);
+        set_pos(C, e);
+        EMIT(C, OP_ABS, dst, a, kind_of(e->type));
+        return;
+    }
+    case BI_MIN: case BI_MAX: {
+        int32_t a = expr_reg(C, args[0]);
+        int32_t b = expr_reg(C, args[1]);
+        if (dst < 0) return;
+        EMIT(C, e->u.call.builtin == BI_MIN ? OP_MIN : OP_MAX, dst, a, b, kind_of(e->type));
+        return;
+    }
+    case BI_CLAMP: {
+        int32_t x = expr_reg(C, args[0]);
+        int32_t lo = expr_reg(C, args[1]);
+        int32_t hi = expr_reg(C, args[2]);
+        int32_t t = alloc_slots(C, 1);
+        if (dst < 0) return;
+        EMIT(C, OP_MAX, t, x, lo, kind_of(e->type));
+        EMIT(C, OP_MIN, dst, t, hi, kind_of(e->type));
+        return;
+    }
+    case BI_NATIVE: {
+        uint32_t slots = 0;
+        int32_t base, off;
+        for (i = 0; i < n; i++) slots += args[i]->type->slots;
+        base = alloc_slots(C, slots);
+        off = base;
+        for (i = 0; i < n; i++) {
+            expr_into(C, args[i], off);
+            off += (int32_t)args[i]->type->slots;
+        }
+        if (dst < 0 && e->type->kind != TY_VOID) dst = alloc_slots(C, 1);
+        set_pos(C, e);
+        EMIT(C, OP_NATIVE, e->u.call.native, base, e->type->kind == TY_VOID ? -1 : dst);
         return;
     }
     case BI_TO_STRING: {
@@ -827,22 +1219,33 @@ static void builtin_into(Comp *C, ec_Expr *e, int32_t dst) {
 
 static void call_into(Comp *C, ec_Expr *e, int32_t dst) {
     const ec_Sym *f = e->u.call.func;
+    ec_Type *const *params;
     uint32_t argslots = 0, retslots, i;
-    int32_t base, off;
+    int32_t base, off, fr = -1;
     if (e->u.call.builtin != BI_NONE) {
         builtin_into(C, e, dst);
         return;
     }
-    for (i = 0; i < f->nparams; i++) argslots += f->params[i]->slots;
-    retslots = f->type->slots;
+    if (f) {
+        params = f->params;
+        retslots = f->type->slots;
+    } else {
+        /* call through a function pointer */
+        const ec_Type *ft = e->u.call.callee->type;
+        params = ft->fparams;
+        retslots = ft->ret->slots;
+        fr = expr_reg(C, e->u.call.callee);
+    }
+    for (i = 0; i < e->u.call.nargs; i++) argslots += params[i]->slots;
     base = alloc_slots(C, argslots > retslots ? argslots : retslots);
     off = base;
     for (i = 0; i < e->u.call.nargs; i++) {
         expr_into(C, e->u.call.args[i], off);
-        off += (int32_t)f->params[i]->slots;
+        off += (int32_t)params[i]->slots;
     }
     set_pos(C, e);
-    EMIT(C, OP_CALL, f->index, base);
+    if (f) EMIT(C, OP_CALL, f->index, base);
+    else EMIT(C, OP_CALLI, fr, base);
     if (dst >= 0) move(C, dst, base, retslots);
 }
 
@@ -850,10 +1253,13 @@ static void call_into(Comp *C, ec_Expr *e, int32_t dst) {
 
 static void stmt(Comp *C, ec_Stmt *s);
 
+typedef EC_VEC(int32_t) RegionList;
+
 static int32_t push_loop(Comp *C, const ec_Stmt *s) {
     LoopCtx l;
     memset(&l, 0, sizeof l);
     l.stmt = s;
+    l.scope_depth = C->fs->scopes.count;
     EC_VEC_PUSH(C->A, &C->fs->loops, l, &C->err);
     return (int32_t)C->fs->loops.count - 1;
 }
@@ -874,18 +1280,201 @@ static int32_t cond_jump_false(Comp *C, ec_Expr *cond) {
     return EMIT(C, OP_JF, c, 0) + 1;
 }
 
+/* ---- scopes, defers and early exits ---- */
+
+static void push_scope(Comp *C, int kind, const ec_Stmt *block, int32_t region) {
+    Scope sc;
+    sc.kind = kind;
+    sc.block = block;
+    sc.eslot = -1;
+    sc.first = C->fs->defers.count;
+    sc.n = 0;
+    sc.region = region;
+    EC_VEC_PUSH(C->A, &C->fs->scopes, sc, &C->err);
+}
+
+static void suspend_into(Comp *C, int32_t ri, RegionList *susp) {
+    if (region_suspend(C, ri)) EC_VEC_PUSH(C->A, susp, ri, &C->err);
+}
+
+static void resume_all(Comp *C, RegionList *susp) {
+    size_t i;
+    for (i = 0; i < susp->count && !C->err; i++) region_resume(C, susp->items[i]);
+    EC_VEC_FREE(C->A, susp);
+}
+
+/* Emit copies of scope si's defers with index >= from, last first. Each
+ * defer's own region is suspended before its copy runs. */
+static void run_defers(Comp *C, size_t si, size_t from, RegionList *susp) {
+    size_t j;
+    if (C->err) return;
+    j = C->fs->scopes.items[si].n;
+    while (j-- > from && !C->err) {
+        DeferEnt d = C->fs->defers.items[C->fs->scopes.items[si].first + j];
+        suspend_into(C, d.region, susp);
+        stmt(C, d.body);
+    }
+}
+
+/* Leave the scopes at index >= to (innermost first). */
+static void exit_scopes(Comp *C, size_t to, RegionList *susp) {
+    size_t i = C->fs->scopes.count;
+    while (i-- > to && !C->err) {
+        if (C->fs->scopes.items[i].kind == SC_TRY) suspend_into(C, C->fs->scopes.items[i].region, susp);
+        else run_defers(C, i, 0, susp);
+    }
+}
+
+/* Does leaving the scopes at index >= to run any code? */
+static int exit_has_defers(const Comp *C, size_t to) {
+    size_t i;
+    for (i = to; i < C->fs->scopes.count; i++)
+        if (C->fs->scopes.items[i].n) return 1;
+    return 0;
+}
+
+/* End of a block: run its defers on the normal path, then emit one landing
+ * pad per defer for errors raised while it was pending. Pad i runs defer i
+ * with the regions of the earlier defers active, so they run as well when
+ * the error propagates. */
+static void end_block(Comp *C) {
+    FuncState *fs = C->fs;
+    Scope sc;
+    size_t i, k;
+    int32_t jend;
+    RegionList none = {NULL, 0, 0};
+    if (C->err || !fs->scopes.count) return;
+    sc = fs->scopes.items[fs->scopes.count - 1];
+    if (sc.n) {
+        run_defers(C, fs->scopes.count - 1, 0, &none);
+        EC_VEC_FREE(C->A, &none);
+        jend = EMIT(C, OP_JMP, 0);
+        for (i = sc.n; i-- > 0 && !C->err;) {
+            DeferEnt d = fs->defers.items[sc.first + i];
+            region_set_target(C, d.region);
+            for (k = 0; k < i; k++) region_resume(C, fs->defers.items[sc.first + k].region);
+            stmt(C, d.body);
+            EMIT(C, OP_THROW, sc.eslot);
+            for (k = 0; k < i && !C->err; k++)
+                region_suspend(C, fs->defers.items[sc.first + k].region);
+        }
+        patch(C, jend, here(C));
+    }
+    if (C->err) return;
+    fs->defers.count = sc.first;
+    fs->scopes.count--;
+}
+
+static void block_stmt(Comp *C, ec_Stmt *s) {
+    size_t i;
+    push_scope(C, SC_BLOCK, s, -1);
+    for (i = 0; i < s->u.block.count && !C->err; i++) stmt(C, s->u.block.items[i]);
+    end_block(C);
+}
+
+static void defer_stmt(Comp *C, ec_Stmt *s) {
+    FuncState *fs = C->fs;
+    Scope *sc;
+    DeferEnt d;
+    if (C->err || !fs->scopes.count) return;
+    sc = &fs->scopes.items[fs->scopes.count - 1];
+    if (sc->kind != SC_BLOCK) return; /* the checker requires a braced block */
+    if (sc->eslot < 0) sc->eslot = alloc_slots(C, 3);
+    d.body = s->u.defer.body;
+    d.region = region_new(C, sc->eslot);
+    EC_VEC_PUSH(C->A, &fs->defers, d, &C->err);
+    if (!C->err) fs->scopes.items[fs->scopes.count - 1].n++;
+}
+
+static void try_stmt(Comp *C, ec_Stmt *s) {
+    ec_Sym *v = s->u.try_.var.sym;
+    int32_t e = alloc_slots(C, 3);
+    int32_t ri = region_new(C, e), jend;
+    push_scope(C, SC_TRY, NULL, ri);
+    stmt(C, s->u.try_.body);
+    if (!C->err) C->fs->scopes.count--;
+    region_suspend(C, ri);
+    jend = EMIT(C, OP_JMP, 0);
+    region_set_target(C, ri);
+    if (v) {
+        if (v->boxed) {
+            int32_t box = alloc_slots(C, 1);
+            new_box(C, v->type, box, e);
+            v->slot = box;
+        } else {
+            v->slot = e;
+        }
+    }
+    stmt(C, s->u.try_.handler);
+    patch(C, jend, here(C));
+}
+
+static void goto_stmt(Comp *C, ec_Stmt *s) {
+    const ec_Stmt *target = s->u.jump.target;
+    RegionList susp = {NULL, 0, 0};
+    size_t k = C->fs->scopes.count;
+    GotoPatch g;
+    if (!target) return;
+    /* Leave every scope inside the label's block, then run the defers of
+     * that block that were registered after the label. */
+    while (k-- > 0) {
+        const Scope *sc = &C->fs->scopes.items[k];
+        if (sc->kind == SC_BLOCK && sc->block == target->label_block) break;
+    }
+    if (k == (size_t)-1) k = 0;
+    exit_scopes(C, k + 1, &susp);
+    if ((size_t)target->label_defers < C->fs->scopes.items[k].n)
+        run_defers(C, k, (size_t)target->label_defers, &susp);
+    C->fs->pos = s->span.start;
+    g.at = EMIT(C, OP_JMP, 0);
+    g.target = target;
+    EC_VEC_PUSH(C->A, &C->fs->gotos, g, &C->err);
+    resume_all(C, &susp);
+}
+
+/* ---- declarations and loops ---- */
+
 static void decls(Comp *C, ec_Stmt *s) {
     size_t i;
     for (i = 0; i < s->u.decls.count; i++) {
         ec_VarDecl *v = &s->u.decls.items[i];
         const ec_Type *t = v->sym->type;
-        int32_t slot = alloc_slots(C, t->slots);
+        int32_t slot = alloc_slots(C, v->sym->boxed ? 1 : t->slots);
         int32_t mark = C->fs->top;
         C->fs->pos = v->name_span.start;
-        if (v->init) expr_into(C, v->init, slot);
-        else zero_into(C, t, slot);
+        if (v->sym->boxed) {
+            int32_t val = -1;
+            if (v->init) {
+                val = alloc_slots(C, t->slots);
+                expr_into(C, v->init, val);
+            }
+            C->fs->pos = v->name_span.start;
+            new_box(C, t, slot, val);
+        } else if (v->init) {
+            expr_into(C, v->init, slot);
+        } else {
+            zero_into(C, t, slot);
+        }
         C->fs->top = mark;
         v->sym->slot = slot; /* visible only after its initializer */
+    }
+}
+
+/* Give boxed variables declared by `init` a fresh box holding their
+ * current value (each loop iteration gets its own variable). */
+static void rebox_vars(Comp *C, const ec_Stmt *init) {
+    size_t i;
+    if (!init || init->kind != S_DECLS) return;
+    for (i = 0; i < init->u.decls.count; i++) {
+        const ec_Sym *sym = init->u.decls.items[i].sym;
+        int32_t mark = C->fs->top, tmp;
+        uint32_t n;
+        if (!sym || !sym->boxed) continue;
+        n = sym->type->slots;
+        tmp = alloc_slots(C, n);
+        EMIT(C, OP_LDH, tmp, sym->slot, 0, -1, (int32_t)n);
+        new_box(C, sym->type, sym->slot, tmp);
+        C->fs->top = mark;
     }
 }
 
@@ -897,10 +1486,11 @@ static void foreach_stmt(Comp *C, ec_Stmt *s) {
     const ec_Type *et = itype->kind == TY_STRING ? NULL : itype->elem;
     int32_t mark = C->fs->top;
     int32_t var = alloc_slots(C, vt->slots);
+    int32_t box = v->sym->boxed ? alloc_slots(C, 1) : -1;
     int32_t top, jend, li, cont;
     int convert = et && kind_of(et) != kind_of(vt);
 
-    v->sym->slot = var;
+    v->sym->slot = box >= 0 ? box : var;
     C->fs->pos = s->span.start;
 
     if (itype->kind == TY_STRING) {
@@ -909,6 +1499,7 @@ static void foreach_stmt(Comp *C, ec_Stmt *s) {
         load_int(C, pos, 0);
         top = here(C);
         jend = EMIT(C, OP_SNEXT, var, str, pos, 0) + 3;
+        if (box >= 0) new_box(C, vt, box, var);
         li = push_loop(C, s);
         stmt(C, s->u.foreach.body);
         cont = here(C);
@@ -924,10 +1515,15 @@ static void foreach_stmt(Comp *C, ec_Stmt *s) {
         int32_t one = alloc_slots(C, 1), off = alloc_slots(C, 1);
         int32_t elem = convert ? alloc_slots(C, et->slots) : var;
         Addr a;
-        int32_t obj = -1;
+        int32_t obj = -1, sl = -1;
+        memset(&a, 0, sizeof a);
         if (itype->kind == TY_DYNARRAY) {
             obj = alloc_slots(C, 1);
             expr_into(C, it, obj);
+        } else if (itype->kind == TY_SLICE) {
+            sl = alloc_slots(C, 3);
+            expr_into(C, it, sl);
+            EMIT(C, OP_MOV, lim, sl + 2);
         } else {
             addr_of(C, it, &a);
             load_int(C, lim, (int64_t)itype->len);
@@ -937,11 +1533,14 @@ static void foreach_stmt(Comp *C, ec_Stmt *s) {
         top = here(C);
         C->fs->pos = s->span.start;
         if (obj >= 0) EMIT(C, OP_DLEN, lim, obj);
-        EMIT(C, OP_LT, c, i, lim, K_I32);
+        EMIT(C, OP_LT, c, i, lim, K_I64);
         jend = EMIT(C, OP_JF, c, 0) + 1;
         if (obj >= 0) {
             EMIT(C, OP_DIDX, off, obj, i, (int32_t)et->slots, 1);
             EMIT(C, OP_LDH, elem, obj, 0, off, (int32_t)et->slots);
+        } else if (sl >= 0) {
+            EMIT(C, OP_SIDXS, off, sl, i, (int32_t)et->slots, 1);
+            EMIT(C, OP_LDH, elem, sl, 0, off, (int32_t)et->slots);
         } else {
             Addr ea = a;
             if (a.offr >= 0) {
@@ -954,10 +1553,11 @@ static void foreach_stmt(Comp *C, ec_Stmt *s) {
             load_addr(C, &ea, elem, et->slots);
         }
         if (convert) EMIT(C, OP_CONV, var, elem, kind_of(et), kind_of(vt));
+        if (box >= 0) new_box(C, vt, box, var);
         li = push_loop(C, s);
         stmt(C, s->u.foreach.body);
         cont = here(C);
-        EMIT(C, OP_ADD, i, i, one, K_I32);
+        EMIT(C, OP_ADD, i, i, one, K_I64);
         EMIT(C, OP_JMP, top);
         pop_loop(C, li, here(C), cont);
         patch(C, jend, here(C));
@@ -1012,28 +1612,67 @@ static void switch_stmt(Comp *C, ec_Stmt *s) {
     ec_mem_free(C->A, to_body, (nc ? nc : 1) * sizeof *to_body);
 }
 
-static LoopCtx *find_loop(Comp *C, const ec_Stmt *target) {
+static int32_t find_loop(Comp *C, const ec_Stmt *target) {
     size_t i = C->fs->loops.count;
     while (i-- > 0)
-        if (C->fs->loops.items[i].stmt == target) return &C->fs->loops.items[i];
-    return NULL;
+        if (C->fs->loops.items[i].stmt == target) return (int32_t)i;
+    return -1;
+}
+
+static void return_stmt(Comp *C, ec_Stmt *s) {
+    RegionList susp = {NULL, 0, 0};
+    int32_t r = 0, n = 0;
+    if (s->u.ret.value) {
+        ec_Expr *v = s->u.ret.value;
+        n = (int32_t)v->type->slots;
+        if (exit_has_defers(C, 0)) {
+            /* The value is computed before the defers run. */
+            r = alloc_slots(C, (uint32_t)n);
+            expr_into(C, v, r);
+        } else {
+            r = expr_reg(C, v);
+        }
+    }
+    exit_scopes(C, 0, &susp);
+    C->fs->pos = s->span.start;
+    EMIT(C, OP_RET, r, n);
+    resume_all(C, &susp);
+}
+
+static void record_label(Comp *C, const ec_Stmt *s) {
+    if (ec_ptrmap_put(&C->fs->labels, s, (void *)(uintptr_t)(here(C) + 1)) != 0) C->err = 1;
 }
 
 static void stmt(Comp *C, ec_Stmt *s) {
     int32_t mark, li, top, jf, cont;
-    size_t i;
     if (!s || C->err || C->too_large) return;
     C->fs->pos = s->span.start;
     mark = C->fs->top;
+    if (s->label) record_label(C, s);
     switch (s->kind) {
     case S_EMPTY: case S_FALLTHROUGH:
         break;
     case S_BLOCK:
-        for (i = 0; i < s->u.block.count; i++) stmt(C, s->u.block.items[i]);
+        block_stmt(C, s);
         break;
     case S_DECLS:
         decls(C, s);
         return; /* keep the variables' slots */
+    case S_DEFER:
+        defer_stmt(C, s);
+        return; /* keep the landing pads' error slots */
+    case S_TRY:
+        try_stmt(C, s);
+        break;
+    case S_THROW: {
+        int32_t r = expr_reg(C, s->u.throw_.value);
+        C->fs->pos = s->span.start;
+        EMIT(C, OP_THROW, r);
+        break;
+    }
+    case S_GOTO:
+        goto_stmt(C, s);
+        break;
     case S_EXPR:
         expr_discard(C, s->u.expr.e);
         break;
@@ -1084,6 +1723,8 @@ static void stmt(Comp *C, ec_Stmt *s) {
             li = push_loop(C, s);
             stmt(C, s->u.for_.body);
             cont = here(C);
+            C->fs->pos = s->span.start;
+            rebox_vars(C, s->u.for_.init);
             if (s->u.for_.step) {
                 set_pos(C, s->u.for_.step);
                 expr_discard(C, s->u.for_.step);
@@ -1102,28 +1743,32 @@ static void stmt(Comp *C, ec_Stmt *s) {
         switch_stmt(C, s);
         break;
     case S_BREAK: case S_CONTINUE: {
-        LoopCtx *l = find_loop(C, s->u.jump.target);
-        int32_t at = EMIT(C, OP_JMP, 0);
-        if (l) {
-            if (s->kind == S_BREAK) EC_VEC_PUSH(C->A, &l->breaks, at, &C->err);
-            else EC_VEC_PUSH(C->A, &l->conts, at, &C->err);
+        int32_t l = find_loop(C, s->u.jump.target), at;
+        RegionList susp = {NULL, 0, 0};
+        if (l >= 0) exit_scopes(C, C->fs->loops.items[l].scope_depth, &susp);
+        C->fs->pos = s->span.start;
+        at = EMIT(C, OP_JMP, 0);
+        if (l >= 0 && !C->err) {
+            LoopCtx *lc = &C->fs->loops.items[l];
+            if (s->kind == S_BREAK) EC_VEC_PUSH(C->A, &lc->breaks, at, &C->err);
+            else EC_VEC_PUSH(C->A, &lc->conts, at, &C->err);
         }
+        resume_all(C, &susp);
         break;
     }
     case S_RETURN:
-        if (s->u.ret.value) {
-            int32_t r = expr_reg(C, s->u.ret.value);
-            C->fs->pos = s->span.start;
-            EMIT(C, OP_RET, r, (int32_t)s->u.ret.value->type->slots);
-        } else {
-            EMIT(C, OP_RET, 0, 0);
-        }
+        return_stmt(C, s);
         break;
     }
     C->fs->top = mark;
 }
 
 /* ---- functions and module ------------------------------------------------------------------ */
+
+static void fs_init(Comp *C, FuncState *fs) {
+    memset(fs, 0, sizeof *fs);
+    ec_ptrmap_init(&fs->labels, C->A);
+}
 
 static void fs_free(Comp *C, FuncState *fs) {
     size_t i;
@@ -1135,11 +1780,28 @@ static void fs_free(Comp *C, FuncState *fs) {
     EC_VEC_FREE(C->A, &fs->lines);
     EC_VEC_FREE(C->A, &fs->cols);
     EC_VEC_FREE(C->A, &fs->loops);
+    EC_VEC_FREE(C->A, &fs->scopes);
+    EC_VEC_FREE(C->A, &fs->defers);
+    EC_VEC_FREE(C->A, &fs->regions);
+    EC_VEC_FREE(C->A, &fs->handlers);
+    EC_VEC_FREE(C->A, &fs->gotos);
+    ec_ptrmap_free(&fs->labels);
+}
+
+static void resolve_gotos(Comp *C, FuncState *fs) {
+    size_t i;
+    for (i = 0; i < fs->gotos.count && !C->err; i++) {
+        void *v = ec_ptrmap_get(&fs->labels, fs->gotos.items[i].target);
+        if (v) patch(C, fs->gotos.items[i].at, (int32_t)((uintptr_t)v - 1));
+    }
 }
 
 static void finish_func(Comp *C, FuncState *fs, ec_Func *f, const char *name, uint32_t params,
                         uint32_t rets) {
     ec_Arena *ar = &C->M->arena;
+    size_t i;
+    resolve_gotos(C, fs);
+    f->mod = C->M;
     f->name = ec_arena_strndup(ar, name, strlen(name));
     f->ncode = (uint32_t)fs->code.count;
     f->code = (int32_t *)ec_arena_dup(ar, fs->code.items, fs->code.count * sizeof(int32_t));
@@ -1150,6 +1812,17 @@ static void finish_func(Comp *C, FuncState *fs, ec_Func *f, const char *name, ui
     f->frame_size = (uint32_t)fs->max;
     if (f->frame_size < rets) f->frame_size = rets;
     if (f->frame_size < params) f->frame_size = params;
+    f->nhandlers = (uint32_t)fs->handlers.count;
+    f->handlers = NULL;
+    if (fs->handlers.count && !C->err) {
+        f->handlers = (ec_Handler *)ec_arena_dup(ar, fs->handlers.items,
+                                                 fs->handlers.count * sizeof *fs->handlers.items);
+        if (!f->handlers) C->err = 1;
+        for (i = 0; f->handlers && i < f->nhandlers; i++) {
+            const Region *r = &fs->regions.items[f->handlers[i].target];
+            f->handlers[i].target = (uint32_t)r->target;
+        }
+    }
     if (!f->name || !f->code || !f->lines || !f->cols) C->err = 1;
 }
 
@@ -1158,7 +1831,7 @@ static void compile_function(Comp *C, const ec_Decl *d, ec_Func *f) {
     const ec_Sym *s = d->sym;
     uint32_t params = 0;
     size_t i;
-    memset(&fs, 0, sizeof fs);
+    fs_init(C, &fs);
     C->fs = &fs;
     fs.pos = d->span.start;
     for (i = 0; i < d->u.func.nparams; i++) {
@@ -1167,7 +1840,17 @@ static void compile_function(Comp *C, const ec_Decl *d, ec_Func *f) {
         params += p->sym->type->slots;
     }
     fs.top = fs.max = (int32_t)params;
-    for (i = 0; i < d->u.func.body->u.block.count; i++) stmt(C, d->u.func.body->u.block.items[i]);
+    /* Parameters whose address is taken move to the heap on entry. */
+    for (i = 0; i < d->u.func.nparams; i++) {
+        ec_Sym *ps = d->u.func.params[i].sym;
+        if (ps->boxed) {
+            int32_t box = alloc_slots(C, 1);
+            fs.pos = d->u.func.params[i].name_span.start;
+            new_box(C, ps->type, box, ps->slot);
+            ps->slot = box;
+        }
+    }
+    stmt(C, d->u.func.body);
     fs.pos = d->u.func.body->span.end;
     if (s->type->kind == TY_VOID) EMIT(C, OP_RET, 0, 0);
     else EMIT(C, OP_TRAP, string_index(C, "missing return", 14));
@@ -1179,7 +1862,7 @@ static void compile_function(Comp *C, const ec_Decl *d, ec_Func *f) {
 static void compile_init(Comp *C, ec_Func *f) {
     FuncState fs;
     size_t i;
-    memset(&fs, 0, sizeof fs);
+    fs_init(C, &fs);
     C->fs = &fs;
     for (i = 0; i < C->ast->ndecls; i++) {
         const ec_Decl *d = C->ast->decls[i];
@@ -1219,6 +1902,7 @@ int ec_compile(ec_State *S, const ec_Ast *ast, ec_Module **out) {
     Comp C;
     ec_Module *M;
     uint32_t nfuncs = 0, nglobals = 0, fi = 0;
+    int32_t glay = 0;
     size_t i;
     int ok;
 
@@ -1250,12 +1934,22 @@ int ec_compile(ec_State *S, const ec_Ast *ast, ec_Module **out) {
             nglobals += d->sym->type->slots;
         }
     }
+    /* The layout of the globals object, for the collector. */
+    {
+        SlotVec slots = {NULL, 0, 0};
+        glay = reserve_layout(&C);
+        for (i = 0; i < ast->ndecls && !C.err; i++) {
+            const ec_Decl *d = ast->decls[i];
+            if (d->kind == D_VAR && d->sym) flatten(&C, d->sym->type, &slots);
+        }
+        set_layout(&C, glay, &slots);
+    }
     M->nfuncs = nfuncs + 1;
     M->init_index = (int32_t)nfuncs;
     M->funcs = (ec_Func *)ec_arena_alloc(&M->arena, M->nfuncs * sizeof *M->funcs);
     M->nglobals = nglobals;
-    M->globals = (ec_Value *)ec_arena_alloc(&M->arena, (nglobals ? nglobals : 1) * sizeof(ec_Value));
-    if (!M->funcs || !M->globals || !M->file) C.err = 1;
+    if (!M->funcs || !M->file) C.err = 1;
+    if (M->funcs) memset(M->funcs, 0, M->nfuncs * sizeof *M->funcs);
 
     for (i = 0; i < ast->ndecls && !C.err; i++) {
         const ec_Decl *d = ast->decls[i];
@@ -1275,6 +1969,15 @@ int ec_compile(ec_State *S, const ec_Ast *ast, ec_Module **out) {
     M->nfmts = (uint32_t)C.fmts.count;
     M->fmts = (ec_Fmt *)ec_arena_dup(&M->arena, C.fmts.items, C.fmts.count * sizeof *C.fmts.items);
     if (M->arena.oom) C.err = 1;
+
+    /* Globals live in one heap object so they can be pointed to. */
+    if (!C.err && !C.too_large) {
+        int too_big = 0;
+        M->globals_layout = glay;
+        M->gobj = ec_dyn_new_len(S, nglobals ? nglobals : 1, &M->layouts[glay], 1, &too_big);
+        if (!M->gobj) C.err = 1;
+        else M->globals = M->gobj->data;
+    }
 
     EC_VEC_FREE(C.A, &C.strings);
     EC_VEC_FREE(C.A, &C.layouts);

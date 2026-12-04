@@ -1,6 +1,7 @@
 #include "sema/types.h"
 
 #include <stdio.h>
+#include <string.h>
 
 unsigned ec_ty_int_bits(const ec_Type *t) {
     switch (t->kind) {
@@ -18,6 +19,14 @@ int ec_ty_equal(const ec_Type *a, const ec_Type *b) {
     switch (a->kind) {
     case TY_ARRAY: return a->len == b->len && ec_ty_equal(a->elem, b->elem);
     case TY_DYNARRAY: return ec_ty_equal(a->elem, b->elem);
+    case TY_PTR: case TY_SLICE: return a->cnst == b->cnst && ec_ty_equal(a->elem, b->elem);
+    case TY_FUNC: {
+        size_t i;
+        if (a->nfparams != b->nfparams || !ec_ty_equal(a->ret, b->ret)) return 0;
+        for (i = 0; i < a->nfparams; i++)
+            if (!ec_ty_equal(a->fparams[i], b->fparams[i])) return 0;
+        return 1;
+    }
     case TY_STRUCT: case TY_ENUM: return 0; /* nominal: distinct objects */
     default: return 1;
     }
@@ -38,6 +47,30 @@ void ec_ty_name(const ec_Type *t, char *buf, size_t n) {
         ec_ty_name(t->elem, inner, sizeof inner);
         snprintf(buf, n, "%s[..]", inner);
         return;
+    case TY_PTR:
+        ec_ty_name(t->elem, inner, sizeof inner);
+        {
+            size_t k = strlen(inner);
+            snprintf(buf, n, "%s%s%s*", t->cnst ? "const " : "", inner,
+                     k && inner[k - 1] == '*' ? "" : " ");
+        }
+        return;
+    case TY_SLICE:
+        ec_ty_name(t->elem, inner, sizeof inner);
+        snprintf(buf, n, "%s%s[]", t->cnst ? "const " : "", inner);
+        return;
+    case TY_FUNC: {
+        size_t i, len;
+        ec_ty_name(t->ret, inner, sizeof inner);
+        len = (size_t)snprintf(buf, n, "%s (*)(", inner);
+        for (i = 0; i < t->nfparams && len < n; i++) {
+            ec_ty_name(t->fparams[i], inner, sizeof inner);
+            len += (size_t)snprintf(buf + len, n - len, "%s%s", i ? ", " : "", inner);
+        }
+        if (len < n) snprintf(buf + len, n - len, ")");
+        return;
+    }
+    case TY_NULL: snprintf(buf, n, "NULL"); return;
     case TY_UNTYPED_INT: snprintf(buf, n, "integer constant"); return;
     case TY_UNTYPED_FLOAT: snprintf(buf, n, "floating-point constant"); return;
     case TY_ERROR: snprintf(buf, n, "<error>"); return;

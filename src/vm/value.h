@@ -42,13 +42,18 @@ static inline int ec_kind_is_float(int k) {
 /* Layout entries describe each slot of a composite value (zero values,
  * member-wise equality, and later the collector's slot maps). */
 typedef enum ec_LayoutKind {
-    LK_INT,  /* integers, bool, char: compare bits */
+    LK_INT,  /* integers, bool, char, function pointers: compare bits */
     LK_F32,
     LK_F64,
-    LK_STR,
-    LK_DYN,  /* dynamic array reference; aux = element size in slots */
-    LK_ENUM  /* enum; aux = zero value (int32 bits) */
+    LK_STR,  /* ec_String * (traced) */
+    LK_DYN,  /* dynamic array reference (traced); aux = element layout index */
+    LK_ENUM, /* enum; aux = zero value (int32 bits) */
+    LK_REF   /* other heap reference: pointer/slice object, builder buffer (traced) */
 } ec_LayoutKind;
+
+static inline int ec_lk_is_ref(uint32_t k) {
+    return k == LK_STR || k == LK_DYN || k == LK_REF;
+}
 
 typedef struct ec_LayoutSlot {
     uint32_t kind;
@@ -57,6 +62,8 @@ typedef struct ec_LayoutSlot {
 
 typedef struct ec_Layout {
     uint32_t       nslots;
+    uint32_t       has_refs;  /* some slot is traced by the collector */
+    uint32_t       needs_init; /* zero value is not all-zero bits */
     ec_LayoutSlot *slots;
 } ec_Layout;
 

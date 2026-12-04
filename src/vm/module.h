@@ -11,7 +11,19 @@
 
 #include <stdint.h>
 
+/* A pc range of a function guarded by a catch block or a pending defer.
+ * When an error is raised at a pc inside [start, end), the error value
+ * (3 slots: message, code, trace) is stored at frame slot `slot` and
+ * execution continues at `target`. The innermost (largest depth) match wins. */
+typedef struct ec_Handler {
+    uint32_t start, end;
+    uint32_t target;
+    uint32_t slot;
+    uint32_t depth;
+} ec_Handler;
+
 typedef struct ec_Func {
+    const struct ec_Module *mod;
     const char *name;
     int32_t    *code;
     uint32_t    ncode;
@@ -20,6 +32,8 @@ typedef struct ec_Func {
     uint32_t    param_slots;
     uint32_t    ret_slots;
     uint32_t    frame_size; /* slots */
+    ec_Handler *handlers;
+    uint32_t    nhandlers;
 } ec_Func;
 
 typedef struct ec_EnumInfo {
@@ -47,8 +61,11 @@ struct ec_Module {
     ec_Fmt           *fmts;
     uint32_t          nfmts;
 
+    ec_Dyn           *gobj;       /* globals live in one heap object (so they can be
+                                     pointed to); globals == gobj->data */
     ec_Value         *globals;
     uint32_t          nglobals;
+    int32_t           globals_layout;
     int               initialized;
 };
 

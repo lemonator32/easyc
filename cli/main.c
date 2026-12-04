@@ -158,7 +158,6 @@ static int cmd_load(int argc, char **argv, int run) {
         fputs("easyc: check takes exactly one file\n", stderr);
         return EXIT_USAGE;
     }
-    /* argv[rest..argc) are program arguments; passed through once args exists. */
 
     if (ec_host_read_file(o.file, &src, &len) != 0) {
         fprintf(stderr, "easyc: cannot read '%s': %s\n", o.file, strerror(errno));
@@ -190,6 +189,8 @@ static int cmd_load(int argc, char **argv, int run) {
         rc = 0;
     } else {
         int code = 0;
+        /* argv[rest..argc) are the program's arguments. */
+        ec_set_args(S, argc - rest, (const char *const *)(argv + rest));
         st = ec_run_main(S, m, &code);
         if (st == EC_ERR_RUNTIME || st == EC_ERR_LIMIT || st == EC_ERR_MEMORY) {
             /* The runtime already wrote the message and stack trace to the

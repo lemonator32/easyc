@@ -5,6 +5,7 @@
 #include "compile/compile.h"
 #include "front/parser.h"
 #include "sema/check.h"
+#include "vm/stdlib.h"
 #include "vm/vm.h"
 
 #include <string.h>
@@ -93,6 +94,39 @@ void ec_interrupt(ec_State *S) {
     if (S) S->interrupted = 1;
 }
 
+void ec_collect_garbage(ec_State *S) {
+    if (S && !S->nframes) ec_gc_collect(S);
+}
+
+size_t ec_gc_count(const ec_State *S) {
+    return S ? S->gc_count : 0;
+}
+
+ec_Status ec_set_args(ec_State *S, int argc, const char *const *argv) {
+    if (!S || argc < 0 || (argc && !argv)) return EC_ERR_ARG;
+    S->argc = argc;
+    S->argv = argv;
+    return EC_OK;
+}
+
+/* The slice value for main's args: a new array of strings. */
+static int make_args(ec_State *S, ec_Value out[3]) {
+    int too_big = 0, i;
+    ec_Dyn *d = ec_dyn_new_len(S, 1, &ec_layout_string, (uint64_t)S->argc, &too_big);
+    if (!d) return -1;
+    out[0].ref = d;
+    out[1].i = 0;
+    out[2].i = S->argc;
+    for (i = 0; i < S->argc; i++) {
+        const char *a = S->argv[i] ? S->argv[i] : "";
+        size_t n = strlen(a);
+        ec_String *str = n ? ec_str_new(S, a, n) : NULL;
+        if (n && !str) return -1;
+        d->data[i].ref = str;
+    }
+    return 0;
+}
+
 const ec_Diagnostic *ec_diagnostics(const ec_State *S, size_t *count) {
     if (!S) {
         if (count) *count = 0;
@@ -166,7 +200,7 @@ ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code) {
     if (exit_code) *exit_code = 0;
     if (!S || !m) return EC_ERR_ARG;
     if (!m->initialized) {
-        st = ec_vm_run(S, m, (uint32_t)m->init_index, NULL, 0);
+        st = ec_vm_run(S, m, (uint32_t)m->init_index, NULL, 0, NULL, 0);
         if (st != EC_OK) return st;
         m->initialized = 1;
     }
@@ -176,7 +210,18 @@ ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code) {
         return EC_ERR_RUNTIME;
     }
     result.u = 0;
-    st = ec_vm_run(S, m, (uint32_t)m->main_index, &result, 1);
+    if (m->funcs[m->main_index].param_slots == 3) {
+        /* No collection can happen before the VM copies args to its stack. */
+        ec_Value args[3];
+        if (make_args(S, args) != 0) {
+            ec_diag_add(&S->diags, EC_SEV_ERROR, m->file, 0, 0, 0, 0,
+                        "out of memory (memory limit exceeded)");
+            return EC_ERR_MEMORY;
+        }
+        st = ec_vm_run(S, m, (uint32_t)m->main_index, args, 3, &result, 1);
+    } else {
+        st = ec_vm_run(S, m, (uint32_t)m->main_index, NULL, 0, &result, 1);
+    }
     if (st == EC_OK && exit_code) *exit_code = (int)result.i;
     return st;
 }

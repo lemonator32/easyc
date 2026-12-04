@@ -80,6 +80,8 @@ set(EC_LIB_SOURCES
     src/compile/compile.c
     src/vm/object.c
     src/vm/format.c
+    src/vm/gc.c
+    src/vm/stdlib.c
     src/vm/vm.c
     src/api/easyc.c)
 

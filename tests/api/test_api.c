@@ -344,6 +344,106 @@ EC_TEST(api_rejects_bad_arguments) {
     ec_free(S);
 }
 
+/* A program that allocates far more than the memory limit, but keeps little
+ * alive, runs because the collector reclaims the garbage. */
+EC_TEST(api_gc_reclaims_garbage) {
+    const char *src = "struct Node { int v; Node *next; };\n"
+                      "int main() {\n"
+                      "    int kept = 0;\n"
+                      "    for (int i = 0; i < 20000; i++) {\n"
+                      "        Node *n = new Node;\n"
+                      "        n->v = i;\n"
+                      "        string s = string_repeat(\"x\", 200);\n"
+                      "        int xs[] = new int[50];\n"
+                      "        kept = n->v + s.len + xs.len;\n"
+                      "    }\n"
+                      "    return kept;\n"
+                      "}\n";
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *m = NULL;
+    int code = 0;
+    ec_config_init(&cfg);
+    cfg.memory_limit = 4u << 20; /* the loop allocates roughly 10 MiB in total */
+    S = ec_new(&cfg);
+    EC_CHECK(S != NULL);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "gc.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 19999 + 200 + 50);
+    EC_CHECK(ec_gc_count(S) > 0);
+    EC_CHECK(ec_memory_peak(S) <= cfg.memory_limit);
+    ec_free(S);
+}
+
+/* Live data that outgrows the limit fails with EC_ERR_MEMORY, not a crash. */
+EC_TEST(api_gc_live_data_exceeds_limit) {
+    const char *src = "string keep[..];\n"
+                      "int main() {\n"
+                      "    for (int i = 0; i < 1000000; i++) array_push(keep, string_repeat(\"y\", 100));\n"
+                      "    return 0;\n"
+                      "}\n";
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *m = NULL;
+    ec_config_init(&cfg);
+    cfg.memory_limit = 2u << 20;
+    cfg.err = NULL;
+    S = ec_new(&cfg);
+    EC_CHECK(S != NULL);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "live.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, NULL), EC_ERR_MEMORY);
+    /* The state stays usable: dropping the module's data frees memory. */
+    ec_collect_garbage(S);
+    ec_free(S);
+}
+
+/* Out of memory inside try is not catchable. */
+EC_TEST(api_memory_error_is_uncatchable) {
+    const char *src = "string keep[..];\n"
+                      "int main() {\n"
+                      "    try {\n"
+                      "        for (;;) array_push(keep, string_repeat(\"z\", 1000));\n"
+                      "    } catch (error e) {\n"
+                      "        return 1;\n"
+                      "    }\n"
+                      "    return 2;\n"
+                      "}\n";
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *m = NULL;
+    int code = -1;
+    ec_config_init(&cfg);
+    cfg.memory_limit = 1u << 20;
+    S = ec_new(&cfg);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "oom.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_ERR_MEMORY);
+    EC_CHECK_EQ_I(code, 0);
+    ec_free(S);
+}
+
+EC_TEST(api_main_args) {
+    const char *src = "int main(string args[]) {\n"
+                      "    print(\"%d:%s:%s\", args.len, args[0], args[1]);\n"
+                      "    return args.len;\n"
+                      "}\n";
+    const char *argv[] = {"first", "two words"};
+    Sink out;
+    ec_State *S = new_with_sink(&out, 0);
+    ec_Module *m = NULL;
+    int code = 0;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_set_args(S, -1, NULL), EC_ERR_ARG);
+    EC_CHECK_EQ_I(ec_set_args(S, 2, argv), EC_OK);
+    EC_CHECK_EQ_I(ec_load(S, "args.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 2);
+    EC_CHECK_STR(out.buf, "2:first:two words\n");
+    ec_free(S);
+}
+
 static const ectest_case cases[] = {
     {"api_version", api_version},
     {"api_status_names", api_status_names},
@@ -361,6 +461,10 @@ static const ectest_case cases[] = {
     {"api_independent_states", api_independent_states},
     {"api_no_main", api_no_main},
     {"api_rejects_bad_arguments", api_rejects_bad_arguments},
+    {"api_gc_reclaims_garbage", api_gc_reclaims_garbage},
+    {"api_gc_live_data_exceeds_limit", api_gc_live_data_exceeds_limit},
+    {"api_memory_error_is_uncatchable", api_memory_error_is_uncatchable},
+    {"api_main_args", api_main_args},
 };
 
 int main(int argc, char **argv) {

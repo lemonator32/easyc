@@ -102,6 +102,11 @@ EC_API size_t ec_memory_peak(const ec_State *S);
  * signal handler or another thread. */
 EC_API void ec_interrupt(ec_State *S);
 
+/* Run a full garbage collection now (outside of running code). */
+EC_API void   ec_collect_garbage(ec_State *S);
+/* Number of collections run so far. */
+EC_API size_t ec_gc_count(const ec_State *S);
+
 /* ---- Diagnostics -------------------------------------------------------- */
 
 typedef enum ec_Severity {
@@ -141,9 +146,12 @@ EC_API size_t ec_diagnostic_format(const ec_Diagnostic *d, const char *src, size
 EC_API ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len,
                          ec_Module **out);
 
-/* Run the module's `int main()`; its return value is stored in *exit_code.
- * The draft also permits `int main(string args[])`; argument passing is not
- * implemented yet. */
+/* Set the arguments passed to `int main(string args[])`. The strings are
+ * copied when main starts; argv must stay valid until then. */
+EC_API ec_Status ec_set_args(ec_State *S, int argc, const char *const *argv);
+
+/* Run the module's `int main()` or `int main(string args[])`; its return
+ * value is stored in *exit_code. */
 EC_API ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code);
 
 #ifdef __cplusplus

@@ -17,7 +17,7 @@ void misc(Color c) {
     }
     switch (c) {             // error: 18:13 switch on enum 'Color' does not handle GREEN, BLUE
     case RED:
-        b = true;            // error: 20:9 case body must end with 'break', 'fallthrough', 'return' or 'continue'
+        b = true;            // error: 20:9 case body must end with 'break', 'fallthrough', 'return', 'continue', 'throw' or 'goto'
     }
     switch (1) {
     case 1: break;

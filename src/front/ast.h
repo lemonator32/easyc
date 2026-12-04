@@ -38,13 +38,17 @@ typedef struct ec_TypeExpr {
     ec_Span        span;
     ec_TokKind     base;       /* TK_KW_INT etc., TK_IDENT (named), or TK_KW_AUTO */
     const char    *name;       /* interned, for TK_IDENT */
-    int            is_const;
+    int            is_const;   /* `const T`: the value (or, for pointers and slices, the
+                                  pointed-to elements) is read-only */
     int            ptr_depth;
+    int            ptr_const;  /* `T *const p`: the pointer itself is read-only */
     ec_Span        ptr_span;
     ec_ArraySuffix array;
     ec_Expr       *array_len;  /* ARR_FIXED */
     ec_Span        array_span;
-    int            is_funcptr; /* typedef R (*Name)(...) */
+    int            is_funcptr; /* typedef R (*Name)(...): this TypeExpr is R */
+    struct ec_TypeExpr **fparams; /* is_funcptr: parameter types */
+    size_t         nfparams;
     ec_Type       *resolved;   /* checker */
 } ec_TypeExpr;
 
@@ -91,6 +95,9 @@ typedef enum ec_Builtin {
     BI_PRINT, BI_TO_STRING, BI_ASSERT,
     BI_ARRAY_PUSH, BI_ARRAY_POP, BI_ARRAY_INSERT, BI_ARRAY_REMOVE, BI_ARRAY_CLEAR,
     BI_WRAPPING_ADD, BI_WRAPPING_SUB, BI_WRAPPING_MUL,
+    BI_FORMAT, BI_COPY, BI_ABS, BI_MIN, BI_MAX, BI_CLAMP,
+    BI_SB_APPENDF,
+    BI_NATIVE, /* a library function implemented in C (vm/stdlib.c) */
     BI__COUNT
 } ec_Builtin;
 
@@ -117,7 +124,8 @@ struct ec_Expr {
             ec_Expr   **args;
             size_t      nargs;
             ec_Builtin  builtin; /* checker */
-            ec_Sym     *func;    /* checker */
+            int         native;  /* checker: BI_NATIVE function index */
+            ec_Sym     *func;    /* checker: direct call (NULL for calls through pointers) */
             struct ec_Fmt *fmt;  /* checker: parsed print format */
         } call;
         struct {
@@ -133,7 +141,12 @@ struct ec_Expr {
         struct { ec_TypeExpr *te; ec_InitList init; } compound;
         ec_InitList initlist;
         struct { ec_TypeExpr *te; } size_of;
-        struct { ec_TypeExpr *te; } new_;
+        struct {
+            ec_TypeExpr *te;
+            ec_Expr     *count;    /* new T[count] */
+            ec_InitList  init;     /* new T{...} */
+            int          has_init;
+        } new_;
         struct { ec_Expr *x; } conv;
     } u;
 };
@@ -160,14 +173,19 @@ typedef struct ec_SwitchClause {
 
 typedef enum ec_StmtKind {
     S_EMPTY, S_BLOCK, S_DECLS, S_EXPR, S_IF, S_WHILE, S_DO, S_FOR, S_FOREACH, S_SWITCH,
-    S_BREAK, S_CONTINUE, S_FALLTHROUGH, S_RETURN
+    S_BREAK, S_CONTINUE, S_FALLTHROUGH, S_RETURN,
+    S_DEFER, S_TRY, S_THROW, S_GOTO
 } ec_StmtKind;
 
 struct ec_Stmt {
     ec_StmtKind kind;
     ec_Span     span;
-    const char *label;      /* loops and switch: `name:` prefix */
+    const char *label;      /* `name:` prefix (break/continue target, goto target) */
     ec_Span     label_span;
+    /* checker, labeled statements: the braced block the label lives in and
+     * how many defers of that block precede it */
+    const ec_Stmt *label_block;
+    int         label_defers;
     int         has_break;  /* checker: some break targets this statement */
     int         exhaustive; /* checker: switch has a default or covers every enum member */
     union {
@@ -179,8 +197,12 @@ struct ec_Stmt {
         struct { ec_Stmt *init; ec_Expr *cond; ec_Expr *step; ec_Stmt *body; } for_;
         struct { ec_VarDecl var; ec_Expr *iter; ec_Stmt *body; } foreach;
         struct { ec_Expr *subject; ec_SwitchClause *clauses; size_t nclauses; } switch_;
-        struct { const char *label; ec_Span label_span; ec_Stmt *target; } jump; /* break/continue */
+        /* break/continue/goto; for goto `target` is the labeled statement */
+        struct { const char *label; ec_Span label_span; ec_Stmt *target; } jump;
         struct { ec_Expr *value; } ret;
+        struct { ec_Stmt *body; } defer;
+        struct { ec_Stmt *body; ec_VarDecl var; ec_Stmt *handler; } try_;
+        struct { ec_Expr *value; } throw_;
     } u;
 };
 

@@ -234,7 +234,8 @@ static int starts_stmt(const Parser *P, const ec_Token *t) {
     switch (t->kind) {
     case TK_KW_IF: case TK_KW_WHILE: case TK_KW_DO: case TK_KW_FOR: case TK_KW_SWITCH:
     case TK_KW_RETURN: case TK_KW_BREAK: case TK_KW_CONTINUE: case TK_KW_CASE:
-    case TK_KW_DEFAULT: case TK_IDENT: case TK_LBRACE:
+    case TK_KW_DEFAULT: case TK_IDENT: case TK_LBRACE: case TK_KW_DEFER: case TK_KW_TRY:
+    case TK_KW_THROW: case TK_KW_GOTO:
         return 1;
     default:
         return starts_type(P, t);
@@ -343,7 +344,15 @@ static ec_TypeExpr *parse_type_base(Parser *P) {
         te->ptr_span.start = P->tok.span.start;
         while (accept(P, TK_STAR)) {
             te->ptr_depth++;
-            accept(P, TK_KW_CONST); /* `int *const p` */
+            te->ptr_const = 0;
+            if (accept(P, TK_KW_CONST)) { /* `int *const p` */
+                if (at(P, TK_STAR)) {
+                    error_here(P, "'const' between pointer levels is not supported; use a "
+                                  "typedef for the inner pointer type");
+                    return NULL;
+                }
+                te->ptr_const = 1;
+            }
         }
         te->ptr_span.end = P->prev.span.end;
     }
@@ -706,22 +715,33 @@ static ec_Expr *parse_unary(Parser *P) {
     }
     case TK_KW_NEW: {
         ec_TypeExpr *te;
+        ec_Expr *count = NULL;
+        ec_InitList il;
+        int has_init = 0;
         advance(P);
         e = NULL;
-        if (accept(P, TK_LPAREN)) { /* new(arena) T */
-            if (!parse_expr(P) || !expect(P, TK_RPAREN, "after the arena")) break;
+        memset(&il, 0, sizeof il);
+        if (at(P, TK_LPAREN)) { /* new(arena) T */
+            error_here(P, "arena allocation with new(arena) is not supported yet");
+            break;
         }
         te = parse_type_base(P);
         if (!te) break;
         if (at(P, TK_LBRACKET)) {
             advance(P);
-            if (!parse_expr(P) || !expect(P, TK_RBRACKET, "after the element count")) break;
+            count = parse_expr(P);
+            if (!count || !expect(P, TK_RBRACKET, "after the element count")) break;
         } else if (at(P, TK_LBRACE)) {
-            ec_InitList il;
             if (!parse_init_list(P, &il)) break;
+            has_init = 1;
         }
         e = new_expr(P, E_NEW, span_from(P, t.span.start));
-        if (e) e->u.new_.te = te;
+        if (e) {
+            e->u.new_.te = te;
+            e->u.new_.count = count;
+            e->u.new_.init = il;
+            e->u.new_.has_init = has_init;
+        }
         break;
     }
     case TK_LPAREN:
@@ -1192,10 +1212,86 @@ static ec_Stmt *parse_stmt_inner(Parser *P) {
         s = new_stmt(P, S_RETURN, span_from(P, t.span.start));
         if (s) s->u.ret.value = e;
         return s;
-    case TK_KW_GOTO: case TK_KW_TRY: case TK_KW_THROW: case TK_KW_DEFER:
-        error_here(P, "'%s' is not supported yet (planned for milestone 2)",
-                   ec_tok_spelling(t.kind));
-        return NULL;
+    case TK_KW_DEFER: {
+        ec_Stmt *body;
+        advance(P);
+        if (at(P, TK_KW_DEFER)) {
+            error_here(P, "'defer defer' is not allowed");
+            return NULL;
+        }
+        body = parse_stmt(P);
+        if (!body) return NULL;
+        s = new_stmt(P, S_DEFER, span_from(P, t.span.start));
+        if (s) s->u.defer.body = body;
+        return s;
+    }
+    case TK_KW_TRY: {
+        ec_Stmt *body, *handler;
+        ec_VarDecl v;
+        advance(P);
+        memset(&v, 0, sizeof v);
+        if (!at(P, TK_LBRACE)) {
+            error_here(P, "expected '{' after 'try'");
+            return NULL;
+        }
+        body = parse_block(P);
+        if (!body) return NULL;
+        if (!at(P, TK_KW_CATCH)) {
+            error_here(P, "expected 'catch' after the try block (EasyC has no 'finally'; use "
+                          "defer for cleanup)");
+            return NULL;
+        }
+        advance(P);
+        if (!expect(P, TK_LPAREN, "after 'catch'")) return NULL;
+        {
+            ec_TypeExpr *base = parse_type_base(P);
+            if (!base) return NULL;
+            v.te = parse_declarator(P, base, &v.name, &v.name_span);
+            if (!v.te) return NULL;
+        }
+        if (!expect(P, TK_RPAREN, "after the catch variable")) return NULL;
+        if (!at(P, TK_LBRACE)) {
+            error_here(P, "expected '{' after 'catch (...)'");
+            return NULL;
+        }
+        handler = parse_block(P);
+        if (!handler) return NULL;
+        if (at(P, TK_KW_CATCH)) {
+            error_here(P, "a try statement has exactly one catch block");
+            return NULL;
+        }
+        s = new_stmt(P, S_TRY, span_from(P, t.span.start));
+        if (!s) return NULL;
+        s->u.try_.body = body;
+        s->u.try_.var = v;
+        s->u.try_.handler = handler;
+        return s;
+    }
+    case TK_KW_THROW:
+        advance(P);
+        if (at(P, TK_SEMI)) {
+            error_here(P, "'throw' needs an error value, e.g. throw error{ .message = \"...\" };");
+            return NULL;
+        }
+        e = parse_expr(P);
+        if (!e || !expect(P, TK_SEMI, "after the throw statement")) return NULL;
+        s = new_stmt(P, S_THROW, span_from(P, t.span.start));
+        if (s) s->u.throw_.value = e;
+        return s;
+    case TK_KW_GOTO:
+        advance(P);
+        if (!at(P, TK_IDENT)) {
+            error_here(P, "expected a label name after 'goto'");
+            return NULL;
+        }
+        s = new_stmt(P, S_GOTO, t.span);
+        if (!s) return NULL;
+        s->u.jump.label = intern_tok(P, &P->tok);
+        s->u.jump.label_span = P->tok.span;
+        advance(P);
+        if (!expect(P, TK_SEMI, "after 'goto'")) return NULL;
+        s->span = span_from(P, t.span.start);
+        return s;
     case TK_KW_CATCH:
         error_here(P, "'catch' without 'try'");
         return NULL;
@@ -1220,15 +1316,13 @@ static ec_Stmt *parse_stmt_inner(Parser *P) {
             ec_Stmt *inner;
             advance(P);
             advance(P);
-            inner = parse_stmt(P);
-            if (!inner) return NULL;
-            if (inner->kind != S_WHILE && inner->kind != S_DO && inner->kind != S_FOR &&
-                inner->kind != S_FOREACH && inner->kind != S_SWITCH) {
-                error_at(P, t.span,
-                         "labels can only be placed on loops and switch statements "
-                         "(goto is not supported yet)");
+            if (at(P, TK_RBRACE)) {
+                error_here(P, "a label must be followed by a statement (write 'label: ;' at the "
+                              "end of a block)");
                 return NULL;
             }
+            inner = parse_stmt(P);
+            if (!inner) return NULL;
             if (inner->label) {
                 error_at(P, t.span, "statement already has a label");
                 return NULL;
@@ -1409,12 +1503,30 @@ static ec_Decl *parse_typedef(Parser *P, ec_Pos start, int is_export) {
         if (!expect(P, TK_RPAREN, "after the function pointer name")) return NULL;
         if (!expect(P, TK_LPAREN, "to start the parameter types")) return NULL;
         {
-            int depth = 1;
-            while (depth > 0 && !at(P, TK_EOF)) {
-                if (at(P, TK_LPAREN)) depth++;
-                if (at(P, TK_RPAREN)) depth--;
-                advance(P);
+            EC_VEC(ec_TypeExpr *) ps = {NULL, 0, 0};
+            if (at(P, TK_KW_VOID) && P->next.kind == TK_RPAREN) advance(P);
+            if (!at(P, TK_RPAREN)) {
+                do {
+                    ec_TypeExpr *pt = parse_type_base(P);
+                    if (!pt) {
+                        EC_VEC_FREE(P->A, &ps);
+                        return NULL;
+                    }
+                    if (at(P, TK_IDENT)) advance(P); /* optional parameter name */
+                    if (!parse_array_suffix(P, pt)) {
+                        EC_VEC_FREE(P->A, &ps);
+                        return NULL;
+                    }
+                    EC_VEC_PUSH(P->A, &ps, pt, &P->vec_err);
+                } while (accept(P, TK_COMMA));
             }
+            if (!expect(P, TK_RPAREN, "to close the parameter types")) {
+                EC_VEC_FREE(P->A, &ps);
+                return NULL;
+            }
+            base->nfparams = ps.count;
+            base->fparams = (ec_TypeExpr **)finish_vec(P, (void *)ps.items, ps.count, ps.cap,
+                                                       sizeof *ps.items);
         }
         base->is_funcptr = 1;
         d->u.typedef_.te = base;
@@ -1593,6 +1705,15 @@ int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const cha
     out->decls = NULL;
     out->ndecls = 0;
 
+    {
+        /* Built-in struct types are ordinary type names. */
+        static const char *const builtin_types[] = {"error", "StringBuilder"};
+        size_t i;
+        for (i = 0; i < sizeof builtin_types / sizeof builtin_types[0]; i++) {
+            const char *n = ec_intern(P.in, builtin_types[i], strlen(builtin_types[i]));
+            if (!n || ec_ptrmap_put(&P.typenames, n, (void *)n) != 0) arena->oom = 1;
+        }
+    }
     prescan_typenames(&P, src, len);
 
     ec_lex_init(&P.lex, file, src, len, diags);
