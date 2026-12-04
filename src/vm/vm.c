@@ -30,6 +30,24 @@
 
 #define MAX_FRAMES 100000
 
+/* Operand counts as constants, for the dispatch macros. */
+enum {
+#define X(name, n) EC_NARGS_##name = n,
+    EC_OPCODES(X)
+#undef X
+    EC_NARGS__END
+};
+
+/* Threaded dispatch (GCC and Clang): the hottest instructions jump straight
+ * to the next instruction's handler through a table of label addresses;
+ * the rest, and every instruction on other compilers, go through the
+ * switch. Define EC_NO_THREADED_DISPATCH to always use the switch. */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(EC_NO_THREADED_DISPATCH)
+#  define EC_THREADED 1
+#else
+#  define EC_THREADED 0
+#endif
+
 typedef struct ErrInfo {
     ec_Status status;
     char      msg[512];
@@ -220,6 +238,34 @@ static int compare(int k, ec_Value a, ec_Value b) {
     default:
         if (ec_kind_is_signed(k)) return a.i < b.i ? -1 : a.i > b.i;
         return a.u < b.u ? -1 : a.u > b.u;
+    }
+}
+
+/* Does `a cmp b` hold (cmp is OP_EQ..OP_GE) for kind k (not a struct)? */
+static inline int compare_holds(int cmp, int k, ec_Value a, ec_Value b) {
+    int c;
+    if (k == K_I32 || k == K_I64) {
+        int64_t x = a.i, y = b.i;
+        return cmp == OP_LT ? x < y : cmp == OP_LE ? x <= y : cmp == OP_GT ? x > y
+             : cmp == OP_GE ? x >= y : cmp == OP_EQ ? x == y : x != y;
+    }
+    if (k == K_F64) {
+        /* C's operators give the same answers as compare() for NaN. */
+        double x = a.f64, y = b.f64;
+        return cmp == OP_LT ? x < y : cmp == OP_LE ? x <= y : cmp == OP_GT ? x > y
+             : cmp == OP_GE ? x >= y : cmp == OP_EQ ? x == y : x != y;
+    }
+    if (k == K_STR && (cmp == OP_EQ || cmp == OP_NE))
+        c = ec_str_eq((const ec_String *)a.ref, (const ec_String *)b.ref) ? 0 : 2;
+    else
+        c = compare(k, a, b);
+    switch (cmp) {
+    case OP_EQ: return c == 0;
+    case OP_NE: return c != 0;
+    case OP_LT: return c == -1;
+    case OP_LE: return c == -1 || c == 0;
+    case OP_GT: return c == 1;
+    default: return c == 1 || c == 0;
     }
 }
 
@@ -663,6 +709,18 @@ ec_Status ec_vm_resume(ec_State *S, ec_Value *results, uint32_t nresults) {
     return st;
 }
 
+#if EC_THREADED
+/* Label addresses (&&label, goto *) and the table's overriding designated
+ * initializers are GNU C. */
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wpedantic"
+#  if defined(__clang__)
+#    pragma GCC diagnostic ignored "-Winitializer-overrides"
+#  else
+#    pragma GCC diagnostic ignored "-Woverride-init"
+#  endif
+#endif
+
 /* Run from the top frame's saved pc until the frame at entry_depth returns. */
 static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
                          uint32_t nresults) {
@@ -715,22 +773,58 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
         }                                                                                   \
     } while (0)
 
+#if EC_THREADED
+    static const void *const hot[OP__COUNT] = {
+        [0 ... OP__COUNT - 1] = &&dispatch_switch,
+        [OP_MOV] = &&op_mov, [OP_LOADI] = &&op_loadi, [OP_LDF] = &&op_ldf,
+        [OP_STF] = &&op_stf, [OP_LDH] = &&op_ldh_sth, [OP_STH] = &&op_ldh_sth,
+        [OP_IDX] = &&op_idx, [OP_DIDX] = &&op_didx, [OP_SIDXS] = &&op_sidxs,
+        [OP_ADD] = &&op_arith, [OP_SUB] = &&op_arith, [OP_MUL] = &&op_arith,
+        [OP_ADDI] = &&op_addi, [OP_SUBI] = &&op_addi,
+        [OP_JCMP] = &&op_jcmp, [OP_JCMPI] = &&op_jcmp, [OP_JMP] = &&op_jmp,
+        [OP_JT] = &&op_jt_jf, [OP_JF] = &&op_jt_jf, [OP_CONV] = &&op_conv,
+        [OP_CALL] = &&op_call, [OP_CALLI] = &&op_call, [OP_RET] = &&op_ret,
+        [OP_EQ] = &&op_cmp, [OP_NE] = &&op_cmp, [OP_LT] = &&op_cmp,
+        [OP_LE] = &&op_cmp, [OP_GT] = &&op_cmp, [OP_GE] = &&op_cmp,
+    };
+#  define DISPATCH()                                                                        \
+        do {                                                                                \
+            op = code[pc];                                                                  \
+            goto *hot[op];                                                                  \
+        } while (0)
+#  define HOT(label) label:
+#else
+#  define DISPATCH() continue
+#  define HOT(label)
+#endif
+/* End the handler of instruction `name`: go to the next instruction. A
+ * plain block, not do-while: without threading, DISPATCH's `continue` must
+ * reach the loop. (So never use it as the body of an unbraced if/else.) */
+#define NEXT(name)                                                                          \
+    {                                                                                       \
+        pc += 1u + EC_NARGS_##name;                                                         \
+        DISPATCH();                                                                         \
+    }
+
     for (;;) {
         int32_t op;
     next_instr:
         op = code[pc];
+#if EC_THREADED
+    dispatch_switch:
+#endif
         switch (op) {
         case OP_NOP:
             break;
-        case OP_MOV:
+        case OP_MOV: HOT(op_mov)
             REG(0) = REG(1);
-            break;
+            NEXT(MOV);
         case OP_MOVN:
             memmove(&R[A(0)], &R[A(1)], (size_t)A(2) * sizeof *R);
             break;
-        case OP_LOADI:
+        case OP_LOADI: HOT(op_loadi)
             REG(0).u = (uint64_t)(uint32_t)A(1) | ((uint64_t)(uint32_t)A(2) << 32);
-            break;
+            NEXT(LOADI);
         case OP_LOADS:
             REG(0).ref = fr->mod->strings[A(1)];
             break;
@@ -768,12 +862,14 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
         case OP_INIT:
             ((ec_Module *)fr->mod)->init_state = EC_INIT_RUNNING;
             break;
-        case OP_LDF:
-            memmove(&R[A(0)], &R[A(1) + REG(2).i], (size_t)A(3) * sizeof *R);
-            break;
-        case OP_STF:
-            memmove(&R[A(0) + REG(1).i], &R[A(2)], (size_t)A(3) * sizeof *R);
-            break;
+        case OP_LDF: HOT(op_ldf)
+            if (A(3) == 1) R[A(0)] = R[A(1) + REG(2).i];
+            else memmove(&R[A(0)], &R[A(1) + REG(2).i], (size_t)A(3) * sizeof *R);
+            NEXT(LDF);
+        case OP_STF: HOT(op_stf)
+            if (A(3) == 1) R[A(0) + REG(1).i] = R[A(2)];
+            else memmove(&R[A(0) + REG(1).i], &R[A(2)], (size_t)A(3) * sizeof *R);
+            NEXT(STF);
         case OP_LDG:
             GLOBALS_READY();
             memcpy(&R[A(0)], &fr->mod->globals[A(1) + REG(2).i], (size_t)A(3) * sizeof *R);
@@ -782,7 +878,7 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             GLOBALS_READY();
             memcpy(&fr->mod->globals[A(0) + REG(1).i], &R[A(2)], (size_t)A(3) * sizeof *R);
             break;
-        case OP_LDH: case OP_STH: {
+        case OP_LDH: case OP_STH: HOT(op_ldh_sth) {
             int ld = op == OP_LDH;
             ec_Dyn *d = (ec_Dyn *)(ld ? REG(1) : REG(0)).ref;
             int32_t cofs = ld ? A(2) : A(1), offr = ld ? A(3) : A(2), n = A(4);
@@ -796,33 +892,68 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
                                             "changed size)");
                 FAIL();
             }
-            if (ld) memmove(&REG(0), &d->data[off], (size_t)n * sizeof *R);
-            else memmove(&d->data[off], &REG(3), (size_t)n * sizeof *R);
-            break;
+            if (n == 1) {
+                if (ld) REG(0) = d->data[off];
+                else d->data[off] = REG(3);
+            } else if (ld) {
+                memmove(&REG(0), &d->data[off], (size_t)n * sizeof *R);
+            } else {
+                memmove(&d->data[off], &REG(3), (size_t)n * sizeof *R);
+            }
+            NEXT(LDH); /* LDH and STH have the same operand count */
         }
-        case OP_IDX: {
+        case OP_IDX: HOT(op_idx) {
             int64_t i;
             if (check_index(REG(1), A(4), (uint64_t)A(2), &i, &E, "an array") != 0) FAIL();
             i *= A(3);
             REG(0).i = A(5) ? REG(0).i + i : i;
-            break;
+            NEXT(IDX);
         }
-        case OP_DIDX: {
+        case OP_DIDX: HOT(op_didx) {
             const ec_Dyn *d = (const ec_Dyn *)REG(1).ref;
             int64_t i;
             if (check_index(REG(2), A(4), d ? d->len : 0, &i, &E, "a dynamic array") != 0)
                 FAIL();
             REG(0).i = i * A(3);
-            break;
+            NEXT(DIDX);
         }
-        case OP_SIDXS: {
+        case OP_SIDXS: HOT(op_sidxs) {
             const ec_Value *sv = &REG(1);
             int64_t i;
             if (check_index(REG(2), A(4), (uint64_t)sv[2].i, &i, &E, "a slice") != 0) FAIL();
             REG(0).i = sv[1].i + i * A(3);
-            break;
+            NEXT(SIDXS);
         }
-        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD: {
+        case OP_ADD: case OP_SUB: case OP_MUL: HOT(op_arith) {
+            /* Fast paths for the common kinds; arith() handles the rest and
+             * reports overflow. */
+            int k = A(3);
+            if (k == K_I32) {
+                /* int32 operands are kept sign-extended: the exact result
+                 * fits in 64 bits. */
+                int64_t x = REG(1).i, y = REG(2).i;
+                int64_t r = op == OP_ADD ? x + y : op == OP_SUB ? x - y : x * y;
+                if (r >= INT32_MIN && r <= INT32_MAX) {
+                    REG(0).i = r;
+                    NEXT(ADD);
+                }
+            } else if (k == K_I64) {
+                int64_t r;
+                int ovf = op == OP_ADD   ? ec_ckd_add_i64(&r, REG(1).i, REG(2).i)
+                          : op == OP_SUB ? ec_ckd_sub_i64(&r, REG(1).i, REG(2).i)
+                                         : ec_ckd_mul_i64(&r, REG(1).i, REG(2).i);
+                if (!ovf) {
+                    REG(0).i = r;
+                    NEXT(ADD);
+                }
+            } else if (k == K_F64) {
+                double x = REG(1).f64, y = REG(2).f64;
+                REG(0).f64 = op == OP_ADD ? x + y : op == OP_SUB ? x - y : x * y;
+                NEXT(ADD);
+            }
+        }
+        /* fallthrough */
+        case OP_DIV: case OP_MOD: {
             ec_Value r;
             if (arith(op, A(3), REG(1), REG(2), &r, &E) != 0) FAIL();
             REG(0) = r;
@@ -897,22 +1028,41 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
         case OP_NOT:
             REG(0).u = !REG(1).u;
             break;
-        case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: {
-            int k = A(3), c;
-            if (k == K_STR && (op == OP_EQ || op == OP_NE)) {
-                c = ec_str_eq((const ec_String *)REG(1).ref, (const ec_String *)REG(2).ref) ? 0 : 2;
-            } else {
-                c = compare(k, REG(1), REG(2));
+        case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: HOT(op_cmp)
+            REG(0).u = (uint64_t)compare_holds(op, A(3), REG(1), REG(2));
+            NEXT(EQ);
+        case OP_JCMP: case OP_JCMPI: HOT(op_jcmp) {
+            ec_Value b;
+            if (op == OP_JCMPI) b.i = A(2); /* sign-extended; never negative for unsigned k */
+            else b = REG(2);
+            if (compare_holds(A(0), A(3), REG(1), b) != A(4)) {
+                if ((uint32_t)A(5) <= pc) TICK();
+                pc = (uint32_t)A(5);
+                DISPATCH();
             }
-            switch (op) {
-            case OP_EQ: REG(0).u = c == 0; break;
-            case OP_NE: REG(0).u = c != 0; break;
-            case OP_LT: REG(0).u = c == -1; break;
-            case OP_LE: REG(0).u = c == -1 || c == 0; break;
-            case OP_GT: REG(0).u = c == 1; break;
-            default: REG(0).u = c == 1 || c == 0; break;
+            NEXT(JCMP);
+        }
+        case OP_ADDI: case OP_SUBI: HOT(op_addi) {
+            int k = A(3);
+            int64_t x = REG(1).i, y = A(2), r;
+            if (k == K_I32) {
+                r = op == OP_ADDI ? x + y : x - y;
+                if (r >= INT32_MIN && r <= INT32_MAX) {
+                    REG(0).i = r;
+                    NEXT(ADDI);
+                }
+            } else if (!(op == OP_ADDI ? ec_ckd_add_i64(&r, x, y) : ec_ckd_sub_i64(&r, x, y))) {
+                REG(0).i = r;
+                NEXT(ADDI);
             }
-            break;
+            {
+                ec_Value a = REG(1), bv, rv;
+                bv.i = y;
+                /* Overflow: the same message as ADD and SUB. */
+                if (arith(op == OP_ADDI ? OP_ADD : OP_SUB, k, a, bv, &rv, &E) != 0) FAIL();
+                REG(0) = rv;
+            }
+            NEXT(ADDI);
         }
         case OP_EQN: case OP_NEN: {
             const ec_Layout *L = &fr->mod->layouts[A(3)];
@@ -932,11 +1082,11 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             REG(0).u = op == OP_EQN ? eq : !eq;
             break;
         }
-        case OP_CONV: {
+        case OP_CONV: HOT(op_conv) {
             ec_Value r;
             if (convert(A(2), A(3), REG(1), &r, &E) != 0) FAIL();
             REG(0) = r;
-            break;
+            NEXT(CONV);
         }
         case OP_TOENUM: {
             const ec_EnumInfo *en = &fr->mod->enums[A(2)];
@@ -952,18 +1102,18 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             REG(0).i = v;
             break;
         }
-        case OP_JMP:
+        case OP_JMP: HOT(op_jmp)
             if ((uint32_t)A(0) <= pc) TICK();
             pc = (uint32_t)A(0);
-            continue;
-        case OP_JT: case OP_JF:
+            DISPATCH();
+        case OP_JT: case OP_JF: HOT(op_jt_jf)
             if ((REG(0).u != 0) == (op == OP_JT)) {
                 if ((uint32_t)A(1) <= pc) TICK();
                 pc = (uint32_t)A(1);
-                continue;
+                DISPATCH();
             }
-            break;
-        case OP_CALL: case OP_CALLI: {
+            NEXT(JT);
+        case OP_CALL: case OP_CALLI: HOT(op_call) {
             const ec_Func *callee;
             size_t nbase = fr->base + (size_t)A(1);
             if (op == OP_CALL) {
@@ -995,9 +1145,9 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             code = callee->code;
             R = S->stack + nbase;
             pc = 0;
-            continue;
+            DISPATCH();
         }
-        case OP_RET: {
+        case OP_RET: HOT(op_ret) {
             int32_t n = A(1);
             if (n) memmove(&R[0], &R[A(0)], (size_t)n * sizeof *R);
             if (fr->fn == &fr->mod->funcs[fr->mod->init_index])
@@ -1012,7 +1162,7 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             code = fr->fn->code;
             R = S->stack + fr->base;
             pc = fr->pc;
-            continue;
+            DISPATCH();
         }
         case OP_TRAP: {
             const ec_String *s = fr->mod->strings[A(0)];
@@ -1468,6 +1618,9 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             FAIL();
         }
         pc += 1u + ec_op_nargs[op];
+#if EC_THREADED
+        DISPATCH();
+#endif
     }
 
 limit:
@@ -1570,6 +1723,10 @@ unwind : {
     S->nframes = entry_depth;
     return EC_ERR_RUNTIME;
 }
+
+#if EC_THREADED
+#  pragma GCC diagnostic pop
+#endif
 #undef A
 #undef REG
 #undef FAIL

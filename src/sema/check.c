@@ -681,7 +681,9 @@ static void conversion_hint(const ec_Type *from, const ec_Type *to, char *buf, s
         snprintf(buf, n, " (dereference it with '*')");
     } else if (explicit_ok(from, to) || (ec_ty_is_untyped(from) && ec_ty_is_numeric(to))) {
         TN t = tname(to);
-        snprintf(buf, n, " (use an explicit cast: (%s)value)", t.s);
+        /* The type name is cut short rather than the hint's closing part. */
+        int room = n > 33 ? (int)(n - 33) : 0;
+        snprintf(buf, n, " (use an explicit cast: (%.*s)value)", room, t.s);
     }
 }
 

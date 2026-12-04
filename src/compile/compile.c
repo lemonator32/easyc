@@ -546,6 +546,21 @@ static int is_const_scalar(const ec_Expr *e) {
     return e->cv.kind != CV_NONE && e->type->slots == 1;
 }
 
+/* An integer constant usable as an int32 immediate for operations of kind k
+ * (an integer kind): its value as the register holds it. */
+static int small_int_const(const ec_Expr *e, int k, int32_t *out) {
+    int64_t v;
+    if (!is_const_scalar(e) || e->cv.kind != CV_INT || !ec_kind_is_int(k)) return 0;
+    if (!ec_kind_is_int(kind_of(e->type))) return 0;
+    v = (int64_t)e->cv.bits;
+    if (ec_kind_is_signed(kind_of(e->type)) ? (v < INT32_MIN || v > INT32_MAX)
+                                            : (e->cv.bits > (uint64_t)INT32_MAX))
+        return 0;
+    if (!ec_kind_is_signed(k) && v < 0) return 0;
+    *out = (int32_t)v;
+    return 1;
+}
+
 /* The M->fref index of a function of this load (own or imported). */
 static int32_t func_ref(Comp *C, const ec_Sym *f) {
     const ec_Func *fn;
@@ -786,6 +801,18 @@ static void binary_into(Comp *C, ec_Expr *e, int32_t dst) {
         patch(C, j, here(C));
         return;
     }
+    {
+        /* x + k, x - k with a small constant k: one instruction. */
+        int k = kind_of(e->u.binary.optype);
+        int32_t imm;
+        if ((op == TK_PLUS || op == TK_MINUS) && (k == K_I32 || k == K_I64) &&
+            small_int_const(r, k, &imm)) {
+            a = expr_reg(C, l);
+            set_pos(C, e);
+            EMIT(C, op == TK_PLUS ? OP_ADDI : OP_SUBI, dst, a, imm, k);
+            return;
+        }
+    }
     a = expr_reg(C, l);
     if (has_side_effects(r) && (l->kind == E_IDENT || l->kind == E_MEMBER)) {
         /* Keep left-to-right order: the right side may change the left. */
@@ -895,10 +922,18 @@ static void assign_into(Comp *C, ec_Expr *e, int32_t dst) {
         int direct = a.space == A_FRAME && a.offr < 0;
         int32_t cur = direct ? a.base : alloc_slots(C, 1);
         int32_t r;
+        int k = kind_of(t);
+        int32_t imm;
         if (!direct) load_addr(C, &a, cur, 1);
-        r = expr_reg(C, rhs);
-        set_pos(C, e);
-        emit_binop(C, e->u.assign.op, t, rhs->type, cur, cur, r);
+        if ((e->u.assign.op == TK_PLUS_ASSIGN || e->u.assign.op == TK_MINUS_ASSIGN) &&
+            (k == K_I32 || k == K_I64) && small_int_const(rhs, k, &imm)) {
+            set_pos(C, e);
+            EMIT(C, e->u.assign.op == TK_PLUS_ASSIGN ? OP_ADDI : OP_SUBI, cur, cur, imm, k);
+        } else {
+            r = expr_reg(C, rhs);
+            set_pos(C, e);
+            emit_binop(C, e->u.assign.op, t, rhs->type, cur, cur, r);
+        }
         if (!direct) store_addr(C, &a, cur, 1);
         if (dst >= 0) move(C, dst, cur, 1);
     }
@@ -917,6 +952,13 @@ static void incdec_into(Comp *C, ec_Expr *e, int32_t dst) {
     cur = direct ? a.base : alloc_slots(C, 1);
     if (!direct) load_addr(C, &a, cur, 1);
     if (e->u.incdec.postfix && dst >= 0) move(C, dst, cur, 1);
+    if (kind_of(t) == K_I32 || kind_of(t) == K_I64) {
+        set_pos(C, e);
+        EMIT(C, e->u.incdec.op == TK_INC ? OP_ADDI : OP_SUBI, cur, cur, 1, kind_of(t));
+        if (!direct) store_addr(C, &a, cur, 1);
+        if (!e->u.incdec.postfix && dst >= 0) move(C, dst, cur, 1);
+        return;
+    }
     one = alloc_slots(C, 1);
     v.u = 0;
     if (t->kind == TY_F32) v.f32 = 1.0f;
@@ -1335,9 +1377,48 @@ static void pop_loop(Comp *C, int32_t li, int32_t break_to, int32_t cont_to) {
     C->fs->loops.count--;
 }
 
+/* Jump to target if cond is `when` (true or false). Returns the index of the
+ * target operand, for patching. A comparison of scalars becomes one fused
+ * instruction. */
+static int32_t cond_jump(Comp *C, ec_Expr *cond, int when, int32_t target) {
+    int32_t c;
+    if (cond->kind == E_BINARY && !is_const_scalar(cond)) {
+        ec_TokKind op = cond->u.binary.op;
+        const ec_Type *t = cond->u.binary.optype;
+        ec_Op cmp = arith_op(op);
+        if ((cmp == OP_EQ || cmp == OP_NE || cmp == OP_LT || cmp == OP_LE || cmp == OP_GT ||
+             cmp == OP_GE) &&
+            t && t->kind != TY_STRUCT && t->kind != TY_PTR && t->kind != TY_FUNC) {
+            ec_Expr *l = cond->u.binary.l, *r = cond->u.binary.r;
+            int k = kind_of(t);
+            int32_t a, b, imm;
+            if (small_int_const(r, k, &imm)) {
+                a = expr_reg(C, l);
+                set_pos(C, cond);
+                return EMIT(C, OP_JCMPI, cmp, a, imm, k, !when, target) + 5;
+            }
+            a = expr_reg(C, l);
+            if (has_side_effects(r) && (l->kind == E_IDENT || l->kind == E_MEMBER)) {
+                int32_t tmp = alloc_slots(C, l->type->slots);
+                move(C, tmp, a, l->type->slots);
+                a = tmp;
+            }
+            b = expr_reg(C, r);
+            set_pos(C, cond);
+            return EMIT(C, OP_JCMP, cmp, a, b, k, !when, target) + 5;
+        }
+    }
+    c = expr_reg(C, cond);
+    return EMIT(C, when ? OP_JT : OP_JF, c, target) + 1;
+}
+
 static int32_t cond_jump_false(Comp *C, ec_Expr *cond) {
-    int32_t c = expr_reg(C, cond);
-    return EMIT(C, OP_JF, c, 0) + 1;
+    return cond_jump(C, cond, 0, 0);
+}
+
+/* Is e the constant true? */
+static int const_true(const ec_Expr *e) {
+    return e && is_const_scalar(e) && e->cv.kind == CV_BOOL && e->cv.bits != 0;
 }
 
 /* ---- scopes, defers and early exits ---- */
@@ -1749,17 +1830,25 @@ static void stmt(Comp *C, ec_Stmt *s) {
             patch(C, jf, here(C));
         }
         break;
-    case S_WHILE:
+    case S_WHILE: {
+        /* The condition is tested at the bottom: one jump per iteration. */
+        int forever = const_true(s->u.while_.cond);
+        int32_t jcond = forever ? -1 : EMIT(C, OP_JMP, 0);
         top = here(C);
-        jf = cond_jump_false(C, s->u.while_.cond);
-        C->fs->top = mark;
         li = push_loop(C, s);
         stmt(C, s->u.while_.body);
+        cont = here(C);
         C->fs->pos = s->span.start;
-        EMIT(C, OP_JMP, top);
-        pop_loop(C, li, here(C), top);
-        patch(C, jf, here(C));
+        if (forever) {
+            EMIT(C, OP_JMP, top);
+        } else {
+            patch(C, jcond, cont);
+            cond_jump(C, s->u.while_.cond, 1, top);
+            C->fs->top = mark;
+        }
+        pop_loop(C, li, here(C), cont);
         break;
+    }
     case S_DO: {
         int32_t c;
         top = here(C);
@@ -1775,11 +1864,11 @@ static void stmt(Comp *C, ec_Stmt *s) {
     case S_FOR:
         if (s->u.for_.init) stmt(C, s->u.for_.init);
         {
+            /* As while: the condition is tested at the bottom. */
             int32_t inner = C->fs->top;
+            int test = s->u.for_.cond && !const_true(s->u.for_.cond);
+            int32_t jcond = test ? EMIT(C, OP_JMP, 0) : -1;
             top = here(C);
-            jf = -1;
-            if (s->u.for_.cond) jf = cond_jump_false(C, s->u.for_.cond);
-            C->fs->top = inner;
             li = push_loop(C, s);
             stmt(C, s->u.for_.body);
             cont = here(C);
@@ -1791,9 +1880,14 @@ static void stmt(Comp *C, ec_Stmt *s) {
                 C->fs->top = inner;
             }
             C->fs->pos = s->span.start;
-            EMIT(C, OP_JMP, top);
+            if (test) {
+                patch(C, jcond, here(C));
+                cond_jump(C, s->u.for_.cond, 1, top);
+                C->fs->top = inner;
+            } else {
+                EMIT(C, OP_JMP, top);
+            }
             pop_loop(C, li, here(C), cont);
-            if (jf >= 0) patch(C, jf, here(C));
         }
         break;
     case S_FOREACH:

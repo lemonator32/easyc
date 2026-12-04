@@ -141,6 +141,10 @@ static void annotate(Dis *D, const ec_Module *m, int32_t op, const int32_t *a, c
         break;
     case OP_JMP: snprintf(buf, n, "-> %d", a[0]); break;
     case OP_JT: case OP_JF: snprintf(buf, n, "-> %d", a[1]); break;
+    case OP_JCMP: case OP_JCMPI:
+        snprintf(buf, n, "%s%s -> %d", a[4] ? "not " : "",
+                 a[0] >= 0 && a[0] < OP__COUNT ? ec_op_names[a[0]] : "?", a[5]);
+        break;
     case OP_SNEXT: snprintf(buf, n, "done -> %d", a[3]); break;
     default: break;
     }

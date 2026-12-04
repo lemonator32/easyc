@@ -121,7 +121,7 @@ The plan for the embeddable C library, the `easyc` CLI, and the REPL is in [`doc
 
 ## Building
 
-You need CMake 3.21 or later, Ninja, and a C11 compiler. Pick the preset for your platform:
+You need CMake 3.21 or later, Ninja, and a C11 compiler. Pick the preset for your platform (`linux-gcc-release` for an optimized build):
 
 ```sh
 cmake --preset linux-gcc          # or linux-clang, macos-universal, windows-msvc, ...
@@ -198,6 +198,17 @@ python3 -m http.server -d build/wasm-emscripten/playground 8000   # then open ht
 
 [`editors/vscode`](editors/vscode) is a Visual Studio Code extension. It provides highlighting, and shows problems from `easyc check` as you type. Its TextMate grammar (`syntaxes/easyc.tmLanguage.json`) also works in other editors that read TextMate grammars, and `easyc check --json` gives any editor machine-readable diagnostics.
 
+### Benchmarks
+
+[`bench/`](bench) has six benchmark programs and a runner. It checks each program's output and can compare against an earlier run:
+
+```sh
+cmake --preset linux-gcc-release && cmake --build --preset linux-gcc-release
+python3 bench/run.py
+```
+
+[`bench/README.md`](bench/README.md) has the current numbers and the optimizations behind them. EasyC has not been compared with other embeddable languages yet.
+
 CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as errors and runs the test suite on each.
 
 ## Repository layout
@@ -210,6 +221,7 @@ CI (`.github/workflows/ci.yml`) builds every preset with warnings treated as err
 │   ├── api/            # implementation of easyc.h
 │   └── host/           # optional desktop helpers: file loading, stdio
 ├── cli/                # the easyc command-line tool
+├── bench/              # benchmark programs and runner
 ├── cmake/              # CMake package and pkg-config templates
 ├── editors/vscode/     # VS Code extension: grammar, diagnostics
 ├── examples/robot/     # a small application embedding EasyC

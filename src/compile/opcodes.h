@@ -77,7 +77,11 @@
     X(SBFMT, 4)    /* p fmt base nargs: append formatted text to the StringBuilder *p */   \
     X(ABS, 3)      /* d a k (checked) */                                                   \
     X(MIN, 4) X(MAX, 4) /* d a b k */                                                       \
-    X(SHOW, 3)     /* d base desc: "TYPE\nVALUE" of the value at base (vm/show.c) */
+    X(SHOW, 3)     /* d base desc: "TYPE\nVALUE" of the value at base (vm/show.c) */  \
+    /* Fused and immediate forms (the compiler emits them for common cases): */          \
+    X(JCMP, 6)     /* cmp a b k neg target: jump if (a cmp b) != neg; cmp is EQ..GE */    \
+    X(JCMPI, 6)    /* cmp a imm k neg target: as JCMP, b an int32 immediate (int kinds) */ \
+    X(ADDI, 4) X(SUBI, 4) /* d a imm k: checked d = a +/- imm (signed int kinds) */
 
 typedef enum ec_Op {
 #define X(name, n) OP_##name,

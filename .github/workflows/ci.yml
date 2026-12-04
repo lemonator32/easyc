@@ -25,6 +25,7 @@ jobs:
           - { os: windows-latest, preset: windows-clang-cl }
           - { os: macos-latest,   preset: macos-universal }
           - { os: ubuntu-latest,  preset: linux-gcc }
+          - { os: ubuntu-latest,  preset: linux-gcc-release }
           - { os: ubuntu-latest,  preset: linux-clang }
           - { os: ubuntu-latest,  preset: linux-clang-asan }
     steps:

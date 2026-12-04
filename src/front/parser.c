@@ -307,6 +307,7 @@ static void scan_top(ec_Arena *arena, ec_Interns *in, const char *file, const ch
         if (depth == 0 && t.kind == TK_KW_TYPEDEF) {
             ec_Token last;
             int paren = 0, found = 0;
+            memset(&last, 0, sizeof last);
             last.kind = TK_EOF;
             t = ec_lex_next(&L);
             while (t.kind != TK_EOF && t.kind != TK_SEMI && t.kind != TK_LBRACE) {
