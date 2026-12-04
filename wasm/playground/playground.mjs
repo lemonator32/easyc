@@ -1,9 +1,12 @@
 // playground.mjs - the page: an editor, program output and a REPL. EasyC
 // itself runs in worker.mjs; see protocol.mjs for the messages.
 
+import { tokenize } from './highlight.mjs';
+
 const $ = (id) => document.getElementById(id);
 const source = $('source');
 const gutter = $('gutter');
+const highlighted = $('highlight');
 const output = $('output');
 const status = $('status');
 const runButton = $('run');
@@ -69,11 +72,33 @@ function appendError(parent, error, stopped) {
 
 // ---- editor ----------------------------------------------------------------
 
-function updateGutter() {
-    const lines = source.value.split('\n').length;
-    let text = '';
-    for (let i = 1; i <= lines; i++) text += `${i}\n`;
-    gutter.textContent = text;
+// Redraw the line numbers and the highlighted copy of the text.
+function refresh() {
+    const text = source.value;
+    const lines = text.split('\n').length;
+    let numbers = '';
+    for (let i = 1; i <= lines; i++) numbers += `${i}\n`;
+    gutter.textContent = numbers;
+    const nodes = tokenize(text).map((t) => {
+        if (!t.cls) return t.text;
+        const span = document.createElement('span');
+        span.className = `tok-${t.cls}`;
+        span.textContent = t.text;
+        return span;
+    });
+    // A <pre> does not show an empty last line; the textarea does.
+    if (text.endsWith('\n') || text === '') nodes.push(' ');
+    highlighted.replaceChildren(...nodes);
+    syncScroll();
+}
+
+// The highlighted copy stays out of the way of the textarea's scrollbars, so
+// that both can scroll exactly as far.
+function syncScroll() {
+    highlighted.style.right = `${source.offsetWidth - source.clientWidth}px`;
+    highlighted.style.bottom = `${source.offsetHeight - source.clientHeight}px`;
+    highlighted.scrollTop = source.scrollTop;
+    highlighted.scrollLeft = source.scrollLeft;
     gutter.scrollTop = source.scrollTop;
 }
 
@@ -99,12 +124,12 @@ function selectRange(line, col, endLine, endCol) {
     source.setSelectionRange(start, end);
     const lineHeight = parseFloat(getComputedStyle(source).lineHeight) || 20;
     source.scrollTop = Math.max(0, (line - 3) * lineHeight);
-    updateGutter();
+    refresh();
 }
 
 function setSource(text) {
     source.value = text;
-    updateGutter();
+    refresh();
     save();
 }
 
@@ -281,8 +306,9 @@ examples.addEventListener('change', () => {
     loadExample(examples.value).catch((e) => append(output, `error: ${e.message}\n`, 'err'));
 });
 
-source.addEventListener('input', () => { updateGutter(); save(); });
-source.addEventListener('scroll', () => { gutter.scrollTop = source.scrollTop; });
+source.addEventListener('input', () => { refresh(); save(); });
+source.addEventListener('scroll', syncScroll);
+new ResizeObserver(syncScroll).observe(source);
 source.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
@@ -292,7 +318,7 @@ source.addEventListener('keydown', (e) => {
         e.preventDefault();
         document.execCommand('insertText', false, '    ') ||
             source.setRangeText('    ', source.selectionStart, source.selectionEnd, 'end');
-        updateGutter();
+        refresh();
     } else if (e.key === 'Escape') {
         source.blur();
     }

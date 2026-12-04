@@ -14,6 +14,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const playgroundDir = path.join(here, '..', 'playground');
 const { createHandler, PROGRAM_NAME } = await import(
     pathToFileURL(path.join(playgroundDir, 'protocol.mjs')).href);
+const { tokenize } = await import(pathToFileURL(path.join(playgroundDir, 'highlight.mjs')).href);
 
 function harness() {
     const messages = [];
@@ -172,4 +173,35 @@ test('every element the page script uses exists in index.html', () => {
     for (const id of new Set(ids)) assert.ok(html.includes(`id="${id}"`), `#${id} exists`);
     // Program output is inserted as text, never as HTML.
     assert.ok(!/innerHTML|insertAdjacentHTML|outerHTML/.test(js));
+});
+
+// [cls, text] pairs, without the unhighlighted ones.
+const marked = (src) => tokenize(src).filter((t) => t.cls).map((t) => [t.cls, t.text]);
+
+test('highlighting: tokens cover the text exactly', () => {
+    const examplesDir = path.join(playgroundDir, 'examples');
+    const sources = readdirSync(examplesDir).map((f) => readFileSync(path.join(examplesDir, f), 'utf8'));
+    sources.push('', '"unterminated\nint x;', '/* open', "'\\", 'x = "a\\');
+    for (const src of sources) assert.equal(tokenize(src).map((t) => t.text).join(''), src);
+});
+
+test('highlighting: keywords, types, literals and calls', () => {
+    assert.deepEqual(marked('struct Player { int hp; };'),
+        [['kw', 'struct'], ['type', 'Player'], ['type', 'int']]);
+    assert.deepEqual(marked('if (p != NULL) return f(1.5e3, 0x1F, .5);'), [
+        ['kw', 'if'], ['op', '!='], ['const', 'NULL'], ['kw', 'return'], ['call', 'f'],
+        ['num', '1.5e3'], ['num', '0x1F'], ['num', '.5'],
+    ]);
+    assert.deepEqual(marked('print ("%5.2f\\n", s->x);'), [
+        ['fn', 'print'], ['str', '"'], ['fmt', '%5.2f'], ['esc', '\\n'], ['str', '"'], ['op', '->'],
+    ]);
+    // A range is not a float.
+    assert.deepEqual(marked('a[1..2]'), [['num', '1'], ['op', '..'], ['num', '2']]);
+    // Keywords inside comments and strings are not keywords; comments do not nest.
+    assert.deepEqual(marked('/* int /* if */ x // return\n"for"'),
+        [['com', '/* int /* if */'], ['com', '// return'], ['str', '"for"']]);
+    // Unterminated literals and comments, and bad escapes, are marked as errors.
+    assert.deepEqual(marked('"abc\nx'), [['bad', '"abc']]);
+    assert.deepEqual(marked('/* never closed'), [['bad', '/* never closed']]);
+    assert.deepEqual(marked("'\\q'"), [['str', "'"], ['bad', '\\q'], ['str', "'"]]);
 });

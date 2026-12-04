@@ -1,6 +1,9 @@
 :root {
   --bg: #fbfbfa; --fg: #1d1d1b; --muted: #6b6b66; --line: #dcdcd6; --panel: #ffffff;
   --accent: #2a5db0; --err: #b3261e; --ok: #24723a; --sel: #fff2b3;
+  --textsel: rgba(42, 93, 176, .22);
+  --t-com: #6b7a6b; --t-kw: #8a2bb0; --t-type: #0b6e83; --t-num: #a35200;
+  --t-str: #1f7a2e; --t-esc: #b0451e; --t-fn: #2a5db0; --t-op: #5a5a55;
   --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
   color-scheme: light dark;
 }
@@ -8,6 +11,9 @@
   :root {
     --bg: #17181a; --fg: #e6e6e3; --muted: #9a9a94; --line: #33353a; --panel: #1e2023;
     --accent: #8ab4f8; --err: #f28b82; --ok: #81c995; --sel: #4a4320;
+    --textsel: rgba(138, 180, 248, .28);
+    --t-com: #7f8c7f; --t-kw: #c792ea; --t-type: #5fc7d6; --t-num: #f0a868;
+    --t-str: #a5d6a7; --t-esc: #f4a582; --t-fn: #8ab4f8; --t-op: #a8a8a2;
   }
 }
 * { box-sizing: border-box; }
@@ -51,11 +57,28 @@ section { display: flex; flex-direction: column; min-height: 0; background: var(
   color: var(--muted); overflow: hidden; user-select: none; border-right: 1px solid var(--line);
   font: inherit;
 }
-#source {
-  flex: 1; margin: 0; padding: 10px 12px; border: 0; outline: 0; resize: none;
-  background: transparent; color: inherit; font: inherit; tab-size: 4;
-  white-space: pre; overflow: auto;
+.layers { flex: 1; position: relative; min-width: 0; }
+#highlight, #source {
+  position: absolute; inset: 0; margin: 0; padding: 10px 12px; border: 0;
+  font: inherit; tab-size: 4; white-space: pre; overflow-wrap: normal;
 }
+/* The textarea, on top, takes input and shows the caret and selection; the
+   highlighted copy of its text shows through underneath. */
+#highlight { overflow: hidden; pointer-events: none; color: var(--fg); }
+#source {
+  outline: 0; resize: none; overflow: auto;
+  background: transparent; color: transparent; caret-color: var(--fg);
+}
+#source::selection { background: var(--textsel); color: transparent; }
+.tok-com { color: var(--t-com); font-style: italic; }
+.tok-kw { color: var(--t-kw); }
+.tok-type { color: var(--t-type); }
+.tok-const, .tok-num { color: var(--t-num); }
+.tok-str { color: var(--t-str); }
+.tok-esc, .tok-fmt { color: var(--t-esc); }
+.tok-fn, .tok-call { color: var(--t-fn); }
+.tok-op { color: var(--t-op); }
+.tok-bad { color: var(--err); text-decoration: underline wavy var(--err); }
 #output, #repl-log {
   flex: 1; overflow: auto; margin: 0; padding: 8px 10px;
   font: 13px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;

@@ -214,7 +214,7 @@ const ec = await EasyC.create();
 ec.load('main.ec', 'export int add(int a, int b) { return a + b; }').call('add', 40, 2);  // 42
 ```
 
-The same build makes a playground: a static page in `build/wasm-emscripten/playground` with an editor, program output and a REPL. EasyC runs in a Web Worker, so long programs can be stopped without freezing the page. Serve the directory over HTTP (module workers do not load from `file://`):
+The same build makes a playground: a static page in `build/wasm-emscripten/playground` with a syntax-highlighting editor, program output and a REPL. EasyC runs in a Web Worker, so long programs can be stopped without freezing the page. Serve the directory over HTTP (module workers do not load from `file://`):
 
 ```sh
 python3 -m http.server -d build/wasm-emscripten/playground 8000   # then open http://localhost:8000
