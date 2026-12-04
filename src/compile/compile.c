@@ -1196,6 +1196,19 @@ static void expr_into(Comp *C, ec_Expr *e, int32_t dst) {
     case E_NULL: EMIT(C, OP_ZERO, dst, (int32_t)(e->type->slots ? e->type->slots : 1)); return;
     case E_NEW: {
         const ec_Type *et = e->type->elem;
+        if (e->u.new_.arena) {
+            int32_t ar = expr_reg(C, e->u.new_.arena), n = -1, v = -1;
+            if (e->u.new_.count) n = expr_reg(C, e->u.new_.count);
+            if (e->u.new_.has_init) {
+                v = alloc_slots(C, et->slots);
+                init_into(C, &e->u.new_.init, et, v);
+            }
+            set_pos(C, e);
+            EMIT(C, OP_ANEW, dst, layout_index(C, et), ar, n,
+                 e->u.new_.count ? ec_ty_is_signed(e->u.new_.count->type) : 0);
+            if (v >= 0) EMIT(C, OP_STH, dst, 0, dst + 1, v, (int32_t)et->slots);
+            return;
+        }
         if (e->u.new_.count) {
             int32_t n = expr_reg(C, e->u.new_.count);
             set_pos(C, e);

@@ -1153,6 +1153,14 @@ EC_TEST(api_session_layers) {
     EVAL_IS(sess, "view", "<no longer exists> : int[]");
     EVAL_IS(sess, "second", "<no longer exists> : int *");
     EVAL_IS(sess, "view[0:0]", "{} : int[]");
+    /* Arenas, and arena memory after a reset. */
+    EVAL_IS(sess, "Arena *ar = arena_create(0);", "");
+    EVAL_IS(sess, "ar", "<Arena> : Arena *");
+    EVAL_IS(sess, "int *cell = new(ar) int;", "");
+    EC_CHECK_EQ_I(eval(sess, "*cell = 4;").st, EC_OK);
+    EVAL_IS(sess, "cell", "&4 : int *");
+    EC_CHECK_EQ_I(eval(sess, "arena_reset(ar);").st, EC_OK);
+    EVAL_IS(sess, "cell", "<no longer exists> : int *");
 
     /* :type does not evaluate. */
     EC_CHECK_EQ_I(ec_session_type(sess, "(double)g()", 11, type, sizeof type), EC_OK);
@@ -1412,8 +1420,96 @@ EC_TEST(api_gc_stress_config) {
     ec_free(S);
 }
 
+/* Arena memory holding GC references keeps them alive, under collection at
+ * every allocation, across resets; GC objects may hold arena pointers. */
+EC_TEST(api_arena_gc_stress) {
+    const char *src = "struct Node { string label; Node *next; int vals[..]; };\n"
+                      "Node *head;\n"
+                      "int main() {\n"
+                      "    Arena *a = arena_create(128);\n"
+                      "    int total = 0;\n"
+                      "    for (int round = 0; round < 20; round++) {\n"
+                      "        arena_reset(a);\n"
+                      "        head = NULL;\n"
+                      "        for (int i = 0; i < 30; i++) {\n"
+                      "            Node *n = new(a) Node;\n"
+                      "            n->label = format(\"n%d\", i);\n"
+                      "            n->next = i % 2 == 0 ? new Node{ .label = \"gc\" } : head;\n"
+                      "            array_push(n->vals, i);\n"
+                      "            head = n;\n"
+                      "            string junk = string_repeat(\"x\", 50);\n"
+                      "        }\n"
+                      "        total += head->vals[0] + head->label.len + head->next->label.len;\n"
+                      "    }\n"
+                      "    print(\"%d %s %s\", total, head->label, head->next->label);\n"
+                      "    arena_destroy(a);\n"
+                      "    return 0;\n"
+                      "}\n";
+    Sink out;
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *m = NULL;
+    int code = -1;
+    ec_config_init(&cfg);
+    memset(&out, 0, sizeof out);
+    cfg.out = sink_write;
+    cfg.err = sink_write;
+    cfg.io_ud = &out;
+    cfg.gc_stress = 1;
+    S = ec_new(&cfg);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "arena.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 0);
+    /* Each round: node 29's value, label "n29" and its next, node 28. */
+    EC_CHECK_STR(out.buf, "700 n29 n28\n");
+    ec_free(S);
+}
+
+/* Arena memory counts against the memory limit, and destroy or reset
+ * releases or reuses it: a loop that would allocate 64 MiB stays within 4. */
+EC_TEST(api_arena_memory_limit) {
+    const char *src = "int main() {\n"
+                      "    for (int i = 0; i < 64; i++) {\n"
+                      "        Arena *a = arena_create(65536);\n"
+                      "        long xs[] = new(a) long[131072];\n" /* 1 MiB */
+                      "        xs[131071] = i;\n"
+                      "        arena_destroy(a);\n"
+                      "    }\n"
+                      "    Arena *r = arena_create(65536);\n"
+                      "    for (int i = 0; i < 64; i++) {\n"
+                      "        arena_reset(r);\n"
+                      "        for (int j = 0; j < 16; j++) { long ys[] = new(r) long[8192]; ys[0] = j; }\n"
+                      "    }\n"
+                      "    return 0;\n"
+                      "}\n";
+    const char *over = "int main() {\n"
+                       "    Arena *a = arena_create(0);\n"
+                       "    try { long xs[] = new(a) long[1048576]; } catch (error e) { return 1; }\n"
+                       "    return 2;\n"
+                       "}\n";
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *m = NULL;
+    int code = -1;
+    ec_config_init(&cfg);
+    cfg.memory_limit = 4u << 20;
+    cfg.err = NULL;
+    S = ec_new(&cfg);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "limit.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK(ec_memory_peak(S) <= cfg.memory_limit);
+    /* 8 MiB in one arena allocation exceeds the limit; scripts cannot catch that. */
+    EC_CHECK_EQ_I(ec_load(S, "over.ec", over, strlen(over), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_ERR_MEMORY);
+    ec_free(S);
+}
+
 static const ectest_case cases[] = {
     {"api_version", api_version},
+    {"api_arena_gc_stress", api_arena_gc_stress},
+    {"api_arena_memory_limit", api_arena_memory_limit},
     {"api_status_names", api_status_names},
     {"api_new_free_defaults", api_new_free_defaults},
     {"api_config_requires_struct_size", api_config_requires_struct_size},

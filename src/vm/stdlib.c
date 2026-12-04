@@ -34,7 +34,8 @@ static ec_Value *ptr_slot(const ec_Value *p, const char *fname, char *err, size_
         return NULL;
     }
     if ((uint64_t)p[1].i >= (uint64_t)d->len * d->esz) {
-        snprintf(err, errn, "%s: pointer refers to an element that no longer exists", fname);
+        if (d->obj.chunk == EC_CHUNK_DEAD) snprintf(err, errn, "%s: %s", fname, EC_ARENA_GONE);
+        else snprintf(err, errn, "%s: pointer refers to an element that no longer exists", fname);
         return NULL;
     }
     return &d->data[p[1].i];
@@ -263,7 +264,10 @@ static int f_string_join(ARGS) {
     int rc = 0;
     UNUSED_ARGS;
     if (n && (uint64_t)(off + n) > (uint64_t)d->len * d->esz) {
-        snprintf(err, errn, "string_join: element no longer exists (the array changed size)");
+        if (d->obj.chunk == EC_CHUNK_DEAD)
+            snprintf(err, errn, "string_join: %s", EC_ARENA_GONE);
+        else
+            snprintf(err, errn, "string_join: element no longer exists (the array changed size)");
         return EC_NATIVE_ERROR;
     }
     S->scratch.count = 0;
@@ -433,6 +437,54 @@ static int f_sb_clear(ARGS) {
 
 /* ---- table ------------------------------------------------------------------------------------ */
 
+/* ---- Arenas (docs/ARENAS.md) ------------------------------------------------------------- */
+
+/* The arena a pointer argument {obj, 0} designates, or NULL after writing an
+ * error. */
+static ec_ArenaObj *arena_arg(const ec_Value *p, const char *fname, char *err, size_t errn) {
+    ec_ArenaObj *a = (ec_ArenaObj *)p[0].ref;
+    if (!a) {
+        snprintf(err, errn, "%s: the arena is NULL", fname);
+        return NULL;
+    }
+    if (a->destroyed) {
+        snprintf(err, errn, "%s: the arena was destroyed", fname);
+        return NULL;
+    }
+    return a;
+}
+
+static int f_arena_create(ARGS) {
+    ec_ArenaObj *ar;
+    int64_t bytes = a[0].i;
+    UNUSED_ARGS;
+    if (bytes < 0) {
+        snprintf(err, errn, "arena_create: chunk size %lld is negative", (long long)bytes);
+        return EC_NATIVE_ERROR;
+    }
+    ar = ec_arena_obj_new(S, bytes ? (size_t)bytes : EC_ARENA_DEFAULT_BYTES);
+    if (!ar) return EC_NATIVE_OOM;
+    ret[0].ref = ar;
+    ret[1].i = 0;
+    return 0;
+}
+
+static int f_arena_reset(ARGS) {
+    ec_ArenaObj *ar = arena_arg(a, "arena_reset", err, errn);
+    UNUSED_ARGS;
+    if (!ar) return EC_NATIVE_ERROR;
+    ec_arena_obj_reset(S, ar);
+    return 0;
+}
+
+static int f_arena_destroy(ARGS) {
+    ec_ArenaObj *ar = arena_arg(a, "arena_destroy", err, errn);
+    UNUSED_ARGS;
+    if (!ar) return EC_NATIVE_ERROR;
+    ec_arena_obj_destroy(S, ar);
+    return 0;
+}
+
 const ec_NativeDesc ec_natives[] = {
     {"sqrt", "d(d)", f_sqrt},
     {"sin", "d(d)", f_sin},
@@ -474,6 +526,9 @@ const ec_NativeDesc ec_natives[] = {
     {"sb_len", "i(w)", f_sb_len},
     {"sb_to_string", "s(w)", f_sb_to_string},
     {"sb_clear", "v(W)", f_sb_clear},
+    {"arena_create", "A(i)", f_arena_create},
+    {"arena_reset", "v(A)", f_arena_reset},
+    {"arena_destroy", "v(A)", f_arena_destroy},
 };
 
 const unsigned ec_nnatives = sizeof ec_natives / sizeof ec_natives[0];

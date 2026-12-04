@@ -159,6 +159,43 @@ done:
     ec_free(S);
 }
 
+/* Host structs allocated in an arena: natives read and write them through
+ * pointers, and a stale pointer is refused like a NULL one. */
+EC_TEST(host_struct_in_arena) {
+    const char *src =
+        "export void takes_arena(Arena *a) {}\n"
+        "int main() {\n"
+        "    Arena *a = arena_create(0);\n"
+        "    Vec2 *v = new(a) Vec2{.x = 1, .y = 2};\n"
+        "    vscale(v, 3);\n"
+        "    print(\"%.1f %.1f %.1f\", v->x, v->y, vlen2(v));\n"
+        "    arena_reset(a);\n"
+        "    try { vscale(v, 1); } catch (error e) { print(\"%s %d\", e.message, e.code); }\n"
+        "    arena_destroy(a);\n"
+        "    return 0;\n"
+        "}\n";
+    Sink out;
+    ec_State *S = new_state(&out, 0, EC_LIMIT_ERROR);
+    ec_Module *m;
+    int code = -1;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_register_type(S, &vec2_desc), EC_OK);
+    EC_CHECK_EQ_I(ec_register_native(S, "void vscale(Vec2 *v, double k)", nat_vscale, NULL),
+                  EC_OK);
+    EC_CHECK_EQ_I(ec_register_native(S, "double vlen2(const Vec2 *v)", nat_vlen2, NULL), EC_OK);
+    /* Arena * does not cross the API. */
+    EC_CHECK_EQ_I(ec_register_native(S, "void host_arena(Arena *a)", nat_vscale, NULL),
+                  EC_ERR_ARG);
+    m = load(t, S, "arena.ec", src);
+    if (!m) goto done;
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 0);
+    EC_CHECK_STR(out.buf, "3.0 6.0 45.0\nNULL Vec2 2\n");
+    EC_CHECK(ec_find_function(S, m, "takes_arena") == NULL);
+done:
+    ec_free(S);
+}
+
 /* Every kind of member, with C padding between them. */
 typedef struct Mixed {
     uint8_t  b;
@@ -1151,6 +1188,7 @@ EC_TEST(host_memory_limit) {
 
 static const ectest_case cases[] = {
     {"host_struct_values_and_pointers", host_struct_values_and_pointers},
+    {"host_struct_in_arena", host_struct_in_arena},
     {"host_struct_layout", host_struct_layout},
     {"host_struct_registration_errors", host_struct_registration_errors},
     {"host_handles", host_handles},

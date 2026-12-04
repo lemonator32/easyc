@@ -19,14 +19,19 @@ typedef enum ec_ObjKind {
     OBJ_STRING, /* immutable text */
     OBJ_DYN,    /* array of value slots: dynamic arrays, boxes, `new`, globals */
     OBJ_BUF,    /* growable byte buffer (StringBuilder) */
-    OBJ_HANDLE  /* a host object (ec_push_handle): scripts hold it as `T *` */
+    OBJ_HANDLE, /* a host object (ec_push_handle): scripts hold it as `T *` */
+    OBJ_ARENA   /* an arena (`Arena *`): allocates from chunks, which are OBJ_DYN */
 } ec_ObjKind;
+
+/* ec_Obj.chunk: whether an OBJ_DYN is an arena chunk (docs/ARENAS.md). */
+enum { EC_CHUNK_NONE, EC_CHUNK_LIVE, EC_CHUNK_DEAD };
 
 typedef struct ec_Obj {
     struct ec_Obj *next;
     uint8_t        kind;
     uint8_t        marked;
     uint8_t        pinned; /* referenced by a module's constant table */
+    uint8_t        chunk;  /* EC_CHUNK_*: only read to word errors */
 } ec_Obj;
 
 /* Immutable UTF-8 bytes follow the header, followed by a NUL byte so hosts
@@ -68,6 +73,52 @@ typedef struct ec_Handle {
     uint32_t closed;
     void    *ptr;
 } ec_Handle;
+
+/* An arena (docs/ARENAS.md). Allocations are bumped into chunks: OBJ_DYN
+ * objects of fixed capacity, each holding elements of one layout, so the
+ * collector traces them like any array. Reset and destroy set every chunk's
+ * length to 0, so the length checks of every access catch stale pointers.
+ * Reset keeps the chunks' buffers as spares for new chunks. */
+typedef struct ec_ArenaSpare {
+    ec_Value *data;
+    size_t    slots;
+} ec_ArenaSpare;
+
+typedef struct ec_ArenaCur {
+    const ec_Layout *lay;  /* key: the layout allocated (never NULL) */
+    ec_Dyn          *chunk;
+} ec_ArenaCur;
+
+typedef struct ec_ArenaObj {
+    ec_Obj         obj;
+    uint32_t       destroyed;
+    uint32_t       chunk_slots; /* buffer size of an ordinary chunk */
+    ec_Dyn       **chunks;      /* every chunk since the last reset (traced) */
+    uint32_t       nchunks, chunks_cap;
+    ec_ArenaCur   *cur;         /* the chunk being filled, per layout */
+    uint32_t       ncur, cur_cap;
+    ec_ArenaSpare *spares;      /* buffers kept by the last reset */
+    uint32_t       nspares, spares_cap;
+} ec_ArenaObj;
+
+#define EC_ARENA_DEFAULT_BYTES 4096
+
+/* A new arena whose chunks hold `chunk_bytes` (rounded up to whole slots).
+ * NULL on out of memory. */
+ec_ArenaObj *ec_arena_obj_new(ec_State *S, size_t chunk_bytes);
+/* Allocate n zero-bit elements of layout L (callers apply zero values).
+ * Returns the chunk and stores the slot offset in *off; NULL on out of
+ * memory, or if n elements are too many (*too_big is set then). Nothing
+ * visible changes when it fails. */
+ec_Dyn      *ec_arena_obj_alloc(ec_State *S, ec_ArenaObj *a, const ec_Layout *L, uint64_t n,
+                                int64_t *off, int *too_big);
+/* Invalidate every allocation. Reset keeps the buffers for reuse, destroy
+ * frees them and marks the arena destroyed. Neither allocates. */
+void         ec_arena_obj_reset(ec_State *S, ec_ArenaObj *a);
+void         ec_arena_obj_destroy(ec_State *S, ec_ArenaObj *a);
+
+/* The error for an access through a pointer or slice into a dead chunk. */
+#define EC_ARENA_GONE "arena memory was used after arena_reset or arena_destroy"
 
 /* The open handle of type `tid` to `ptr`, created if there is none. NULL on
  * out of memory. */

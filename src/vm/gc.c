@@ -68,6 +68,7 @@ int ec_gc_track(ec_State *S, ec_Obj *o, ec_ObjKind kind) {
     o->kind = (uint8_t)kind;
     o->marked = 0;
     o->pinned = 0;
+    o->chunk = EC_CHUNK_NONE;
     o->next = S->objects;
     S->objects = o;
     S->nobjects++;
@@ -101,6 +102,10 @@ static void trace(ec_State *S, ec_Obj *o) {
         uint32_t i;
         if (!d->lay) return;
         for (i = 0; i < d->len; i++) mark_slots(S, d->data + (size_t)i * d->esz, d->lay);
+    } else if (o->kind == OBJ_ARENA) {
+        const ec_ArenaObj *a = (const ec_ArenaObj *)o;
+        uint32_t i;
+        for (i = 0; i < a->nchunks; i++) mark(S, &a->chunks[i]->obj);
     }
     /* strings and byte buffers hold no references */
 }

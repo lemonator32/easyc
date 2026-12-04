@@ -775,15 +775,15 @@ static ec_Expr *parse_unary(Parser *P) {
     }
     case TK_KW_NEW: {
         ec_TypeExpr *te;
-        ec_Expr *count = NULL;
+        ec_Expr *count = NULL, *arena = NULL;
         ec_InitList il;
         int has_init = 0;
         advance(P);
         e = NULL;
         memset(&il, 0, sizeof il);
-        if (at(P, TK_LPAREN)) { /* new(arena) T */
-            error_here(P, "arena allocation with new(arena) is not supported yet");
-            break;
+        if (accept(P, TK_LPAREN)) { /* new(arena) T */
+            arena = parse_expr(P);
+            if (!arena || !expect(P, TK_RPAREN, "after the arena")) break;
         }
         te = parse_type_base(P);
         if (!te) break;
@@ -798,6 +798,7 @@ static ec_Expr *parse_unary(Parser *P) {
         e = new_expr(P, E_NEW, span_from(P, t.span.start));
         if (e) {
             e->u.new_.te = te;
+            e->u.new_.arena = arena;
             e->u.new_.count = count;
             e->u.new_.init = il;
             e->u.new_.has_init = has_init;
@@ -1772,7 +1773,7 @@ int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const cha
 
     {
         /* Built-in struct types are ordinary type names. */
-        static const char *const builtin_types[] = {"error", "StringBuilder"};
+        static const char *const builtin_types[] = {"error", "StringBuilder", "Arena"};
         size_t i;
         for (i = 0; i < sizeof builtin_types / sizeof builtin_types[0]; i++) {
             const char *n = ec_intern(P.in, builtin_types[i], strlen(builtin_types[i]));

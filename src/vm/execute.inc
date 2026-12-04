@@ -202,8 +202,10 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
                 FAIL();
             }
             if (off + (uint64_t)n > (uint64_t)d->len * d->esz) {
-                set_err(&E, EC_ERR_RUNTIME, "index is out of range (the dynamic array "
-                                            "changed size)");
+                set_err(&E, EC_ERR_RUNTIME, "%s", d->obj.chunk == EC_CHUNK_DEAD
+                                                      ? EC_ARENA_GONE
+                                                      : "index is out of range (the dynamic "
+                                                        "array changed size)");
                 FAIL();
             }
             if (n == 1) {
@@ -773,6 +775,50 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
             sv[2].i = hi - lo;
             break;
         }
+        case OP_ANEW: {
+            const ec_Layout *L = &fr->mod->layouts[A(1)];
+            ec_ArenaObj *ar;
+            ec_Dyn *chunk;
+            uint64_t n = 1, i;
+            int64_t off = 0;
+            int too_big;
+            GC_CHECK();
+            ar = (ec_ArenaObj *)REG(2).ref;
+            if (!ar || ar->destroyed) {
+                set_err(&E, EC_ERR_RUNTIME, "new: the arena %s", ar ? "was destroyed" : "is NULL");
+                FAIL();
+            }
+            if (A(3) >= 0) {
+                ec_Value nv = REG(3);
+                if (A(4) && nv.i < 0) {
+                    set_err(&E, EC_ERR_RUNTIME, "new: element count %lld is negative",
+                            (long long)nv.i);
+                    FAIL();
+                }
+                n = nv.u;
+                if (n == 0) { /* an empty slice needs no memory */
+                    REG(0).ref = NULL;
+                    R[A(0) + 1].i = 0;
+                    R[A(0) + 2].i = 0;
+                    break;
+                }
+            }
+            chunk = ec_arena_obj_alloc(S, ar, L, n, &off, &too_big);
+            if (!chunk && too_big) {
+                set_err(&E, EC_ERR_RUNTIME, "new: %llu elements is too many",
+                        (unsigned long long)n);
+                FAIL();
+            }
+            if (!chunk) goto oom;
+            /* A failure here wastes the elements; the retry allocates others. */
+            if (L->needs_init)
+                for (i = 0; i < n; i++)
+                    if (zinit(S, fr->mod, L, chunk->data + off + i * chunk->esz) != 0) goto oom;
+            REG(0).ref = chunk;
+            R[A(0) + 1].i = off;
+            if (A(3) >= 0) R[A(0) + 2].i = (int64_t)n;
+            break;
+        }
         case OP_DSLICE: {
             ec_Dyn *d = (ec_Dyn *)REG(1).ref;
             REG(0).ref = d;
@@ -796,8 +842,13 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
             if (n == 0) break;
             if ((uint64_t)(dv[1].i + n * esz) > (uint64_t)dd->len * dd->esz ||
                 (uint64_t)(sv[1].i + n * esz) > (uint64_t)sd->len * sd->esz) {
-                set_err(&E, EC_ERR_RUNTIME, "copy: element no longer exists (the dynamic array "
-                                            "changed size)");
+                const ec_Dyn *gone = (uint64_t)(dv[1].i + n * esz) > (uint64_t)dd->len * dd->esz
+                                         ? dd : sd;
+                if (gone->obj.chunk == EC_CHUNK_DEAD)
+                    set_err(&E, EC_ERR_RUNTIME, "copy: %s", EC_ARENA_GONE);
+                else
+                    set_err(&E, EC_ERR_RUNTIME, "copy: element no longer exists (the dynamic "
+                                                "array changed size)");
                 FAIL();
             }
             memmove(&dd->data[dv[1].i], &sd->data[sv[1].i], (size_t)(n * esz) * sizeof *R);

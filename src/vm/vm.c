@@ -434,8 +434,10 @@ static ec_Value *deref(const ec_Value *p, uint32_t n, ErrInfo *E) {
         return NULL;
     }
     if (off + n > (uint64_t)d->len * d->esz) {
-        set_err(E, EC_ERR_RUNTIME, "pointer refers to an element that no longer exists (the "
-                                   "dynamic array shrank)");
+        set_err(E, EC_ERR_RUNTIME, "%s", d->obj.chunk == EC_CHUNK_DEAD
+                                             ? EC_ARENA_GONE
+                                             : "pointer refers to an element that no longer "
+                                               "exists (the dynamic array shrank)");
         return NULL;
     }
     return &d->data[off];

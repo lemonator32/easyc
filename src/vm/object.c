@@ -10,6 +10,7 @@ static size_t obj_size(const ec_Obj *o) {
     case OBJ_STRING: return sizeof(ec_String) + ((const ec_String *)o)->len + 1;
     case OBJ_DYN: return sizeof(ec_Dyn);
     case OBJ_HANDLE: return sizeof(ec_Handle);
+    case OBJ_ARENA: return sizeof(ec_ArenaObj);
     default: return sizeof(ec_Buf);
     }
 }
@@ -224,6 +225,140 @@ int ec_buf_reserve(ec_State *S, ec_Buf *b, size_t extra) {
     return 0;
 }
 
+/* ---- arenas (docs/ARENAS.md) ---------------------------------------------------- */
+
+static void free_buffer(ec_State *S, ec_Value *data, size_t slots) {
+    ec_mem_free(&S->alloc, data, slots * sizeof(ec_Value));
+    ec_gc_account(S, -(long long)(slots * sizeof(ec_Value)));
+}
+
+static void free_spares(ec_State *S, ec_ArenaObj *a) {
+    uint32_t i;
+    for (i = 0; i < a->nspares; i++) free_buffer(S, a->spares[i].data, a->spares[i].slots);
+    a->nspares = 0;
+}
+
+ec_ArenaObj *ec_arena_obj_new(ec_State *S, size_t chunk_bytes) {
+    ec_ArenaObj *a = (ec_ArenaObj *)ec_mem_alloc(&S->alloc, sizeof *a);
+    size_t slots = chunk_bytes / sizeof(ec_Value) + (chunk_bytes % sizeof(ec_Value) != 0);
+    if (!a) return NULL;
+    memset(a, 0, sizeof *a);
+    if (slots == 0) slots = 1;
+    if (slots > EC_MAX_DYN_LEN) slots = EC_MAX_DYN_LEN;
+    a->chunk_slots = (uint32_t)slots;
+    return (ec_ArenaObj *)track(S, &a->obj, OBJ_ARENA, sizeof *a);
+}
+
+/* Room for one more element in a growable array of the arena. */
+static int grow(ec_State *S, void **items, uint32_t *cap, uint32_t need, size_t esize) {
+    uint32_t ncap;
+    void *n;
+    if (need <= *cap) return 0;
+    ncap = *cap ? *cap * 2 : 8;
+    if (ncap < need) ncap = need;
+    n = ec_mem_realloc_array(&S->alloc, *items, *cap, ncap, esize);
+    if (!n) return -1;
+    *items = n;
+    *cap = ncap;
+    return 0;
+}
+
+ec_Dyn *ec_arena_obj_alloc(ec_State *S, ec_ArenaObj *a, const ec_Layout *L, uint64_t n,
+                           int64_t *off, int *too_big) {
+    uint32_t esz = L->nslots ? L->nslots : 1, per = a->chunk_slots / esz, i, cap;
+    ec_ArenaCur *cur = NULL;
+    ec_Dyn *d;
+    ec_Value *data = NULL;
+    size_t slots;
+    *too_big = 0;
+    for (i = 0; i < a->ncur; i++)
+        if (a->cur[i].lay == L) cur = &a->cur[i];
+    if (cur && n <= cur->chunk->cap - cur->chunk->len) {
+        d = cur->chunk;
+        *off = (int64_t)d->len * esz;
+        d->len += (uint32_t)n;
+        return d;
+    }
+    /* A new chunk: an ordinary one, or one of its own for a large allocation. */
+    cap = n <= per ? per : 0;
+    if (!cap) {
+        if (n > EC_MAX_DYN_LEN / esz) {
+            *too_big = 1;
+            return NULL;
+        }
+        cap = (uint32_t)n;
+    }
+    slots = (size_t)cap * esz;
+    /* Everything that can fail comes first, so a failed allocation can be
+     * retried after a collection (the new chunk is garbage then). */
+    if (grow(S, (void **)&a->chunks, &a->chunks_cap, a->nchunks + 1, sizeof *a->chunks) != 0 ||
+        grow(S, (void **)&a->spares, &a->spares_cap, a->nchunks + 1, sizeof *a->spares) != 0 ||
+        (!cur && cap == per &&
+         grow(S, (void **)&a->cur, &a->cur_cap, a->ncur + 1, sizeof *a->cur) != 0))
+        return NULL;
+    d = (ec_Dyn *)ec_mem_alloc(&S->alloc, sizeof *d);
+    if (!d) return NULL;
+    memset(d, 0, sizeof *d);
+    d->esz = esz;
+    if (!track(S, &d->obj, OBJ_DYN, sizeof *d)) return NULL;
+    for (i = 0; i < a->nspares; i++)
+        if (a->spares[i].slots == slots) break;
+    if (i < a->nspares) {
+        data = a->spares[i].data;
+        a->spares[i] = a->spares[--a->nspares];
+    } else {
+        data = (ec_Value *)ec_mem_alloc_array(&S->alloc, slots, sizeof *data);
+        if (!data) return NULL;
+        ec_gc_account(S, (long long)(slots * sizeof *data));
+    }
+    memset(data, 0, slots * sizeof *data);
+    d->obj.chunk = EC_CHUNK_LIVE;
+    d->lay = L->has_refs ? L : NULL;
+    d->data = data;
+    d->cap = cap;
+    d->len = (uint32_t)n;
+    a->chunks[a->nchunks++] = d;
+    if (cap == per) {
+        if (!cur) {
+            cur = &a->cur[a->ncur++];
+            cur->lay = L;
+        }
+        cur->chunk = d;
+    }
+    *off = 0;
+    return d;
+}
+
+/* Empty every chunk; keep (or free) the buffers of ordinary chunks. */
+static void invalidate(ec_State *S, ec_ArenaObj *a, int keep) {
+    uint32_t i;
+    free_spares(S, a); /* those not reused since the last reset */
+    for (i = 0; i < a->nchunks; i++) {
+        ec_Dyn *d = a->chunks[i];
+        size_t slots = (size_t)d->cap * d->esz;
+        if (keep && slots <= a->chunk_slots && a->nspares < a->spares_cap) {
+            a->spares[a->nspares].data = d->data;
+            a->spares[a->nspares++].slots = slots;
+        } else if (d->data) {
+            free_buffer(S, d->data, slots);
+        }
+        d->data = NULL;
+        d->len = d->cap = 0;
+        d->obj.chunk = EC_CHUNK_DEAD;
+    }
+    a->nchunks = 0;
+    a->ncur = 0;
+}
+
+void ec_arena_obj_reset(ec_State *S, ec_ArenaObj *a) {
+    invalidate(S, a, 1);
+}
+
+void ec_arena_obj_destroy(ec_State *S, ec_ArenaObj *a) {
+    invalidate(S, a, 0);
+    a->destroyed = 1;
+}
+
 /* Free one object and everything it owns (used by the sweeper too). */
 void ec_obj_free(ec_State *S, ec_Obj *o);
 void ec_obj_free(ec_State *S, ec_Obj *o) {
@@ -236,6 +371,13 @@ void ec_obj_free(ec_State *S, ec_Obj *o) {
         ec_Buf *b = (ec_Buf *)o;
         extra = b->cap;
         ec_mem_free(&S->alloc, b->data, extra);
+    } else if (o->kind == OBJ_ARENA) {
+        /* Its chunks are objects of their own, freed when collected. */
+        ec_ArenaObj *a = (ec_ArenaObj *)o;
+        free_spares(S, a);
+        ec_mem_free(&S->alloc, a->chunks, a->chunks_cap * sizeof *a->chunks);
+        ec_mem_free(&S->alloc, a->cur, a->cur_cap * sizeof *a->cur);
+        ec_mem_free(&S->alloc, a->spares, a->spares_cap * sizeof *a->spares);
     } else if (o->kind == OBJ_HANDLE) {
         /* An unclosed resource: let the host clean it up. */
         ec_Handle *h = (ec_Handle *)o;

@@ -146,6 +146,7 @@ struct ec_Expr {
         struct { ec_TypeExpr *te; } size_of;
         struct {
             ec_TypeExpr *te;
+            ec_Expr     *arena;    /* new(arena) T: NULL for the collector */
             ec_Expr     *count;    /* new T[count] */
             ec_InitList  init;     /* new T{...} */
             int          has_init;

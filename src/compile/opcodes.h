@@ -64,6 +64,7 @@
     X(MKPTR, 4)    /* d objr base offr: pointer {R[objr] (-1: globals), base + R[offr]} */ \
     X(NEWBOX, 2)   /* d lay: new heap object holding one zero value of layout lay */      \
     X(NEWARR, 4)   /* d lay n sgn: slice over n new zero-valued elements */                \
+    X(ANEW, 5)     /* d lay a n sgn: from the arena R[a]: pointer (n -1) or slice of R[n] */ \
     X(SIDXS, 5)    /* offr s idx esz sgn: bounds-check slice s; offr = s.off + idx*esz */  \
     X(SUBSL, 4)    /* d lo hi esz: narrow slice d to [lo:hi] (signed regs, -1 = absent) */ \
     X(DSLICE, 2)   /* d obj: slice over a whole dynamic array */                           \

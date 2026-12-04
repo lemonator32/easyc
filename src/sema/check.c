@@ -76,6 +76,7 @@ typedef struct Checker {
     ec_Type     *ty;      /* builtin types, indexed by kind (arena: outlive the checker) */
     ec_Type     *error_ty;    /* struct error */
     ec_Type     *sb_ty;       /* struct StringBuilder */
+    ec_Type     *arena_ty;    /* Arena: a built-in handle type (docs/ARENAS.md) */
     ec_PtrMap    host;        /* the host's declarations: interned name -> ec_Sym */
     Unit        *units;
     size_t       nunits;
@@ -273,11 +274,6 @@ static const struct {
     {"__repl_typeof", BI_REPL_TYPEOF},
 };
 
-/* Reserved for later milestones; using them gives a clear message. */
-static const char *const future_builtins[] = {
-    "arena_create", "arena_reset", "arena_destroy",
-};
-
 static const char *intern_cstr(Checker *C, const char *s) {
     return ec_intern(C->in, s, strlen(s));
 }
@@ -323,7 +319,7 @@ static ec_Type *builtin_struct(Checker *C, const char *name, const char *const *
 }
 
 int ec_check_is_builtin(const char *name) {
-    static const char *const others[] = {"error", "StringBuilder", "M_PI", "M_E"};
+    static const char *const others[] = {"error", "StringBuilder", "Arena", "M_PI", "M_E"};
     size_t i;
     for (i = 0; i < sizeof builtin_funcs / sizeof builtin_funcs[0]; i++)
         if (strcmp(builtin_funcs[i].name, name) == 0) return 1;
@@ -358,7 +354,16 @@ static void declare_builtins(Checker *C) {
         st[0] = ty(C, TY_SBUF);
         C->error_ty = builtin_struct(C, "error", en, et, 3);
         C->sb_ty = builtin_struct(C, "StringBuilder", sn, st, 1);
-        if (!C->error_ty || !C->sb_ty) C->arena->oom = 1;
+        C->arena_ty = make_type(C, TY_STRUCT);
+        if (C->arena_ty) {
+            ec_Sym *as = put_builtin(C, SYM_TYPE, "Arena");
+            C->arena_ty->name = intern_cstr(C, "Arena");
+            C->arena_ty->opaque = 1;
+            C->arena_ty->state = 2;
+            if (as) as->type = C->arena_ty;
+            if (!as || !C->arena_ty->name) C->arena_ty = NULL;
+        }
+        if (!C->error_ty || !C->sb_ty || !C->arena_ty) C->arena->oom = 1;
     }
     {
         static const struct {
@@ -943,9 +948,9 @@ static ec_Type *resolve_te(Checker *C, ec_TypeExpr *te) {
     if (!base) base = err_ty(C);
     t = base;
     if (base->opaque && !te->ptr_depth) {
-        error_at(C, te->span, "'%s' is a handle type of the host application; it can only be "
-                              "used through a pointer ('%s *')",
-                 base->name, base->name);
+        error_at(C, te->span, "'%s' is a handle type%s; it can only be used through a pointer "
+                              "('%s *')",
+                 base->name, base->decl ? " of the host application" : "", base->name);
         return te->resolved = err_ty(C);
     }
     if (te->ptr_depth && !is_err(base)) {
@@ -1693,9 +1698,12 @@ static ec_Type *check_unary(Checker *C, ec_Expr *e) {
             return set_type(e, err_ty(C));
         }
         if (t->elem->opaque) {
-            error_at(C, e->span, "cannot dereference a '%s *': it is a handle to an object of "
-                                 "the host application (pass it to the host's functions)",
-                     t->elem->name);
+            if (t->elem->decl)
+                error_at(C, e->span, "cannot dereference a '%s *': it is a handle to an object "
+                                     "of the host application (pass it to the host's functions)",
+                         t->elem->name);
+            else
+                error_at(C, e->span, "cannot dereference a '%s *': it is a handle", t->elem->name);
             return set_type(e, err_ty(C));
         }
         return set_type(e, t->elem);
@@ -1842,14 +1850,6 @@ static ec_Type *check_ident(Checker *C, ec_Expr *e) {
     const char *name = e->u.ident.name;
     ec_Sym *s = lookup(C, name);
     if (!s) {
-        size_t i;
-        for (i = 0; i < sizeof future_builtins / sizeof future_builtins[0]; i++) {
-            if (strcmp(name, future_builtins[i]) == 0) {
-                error_at(C, e->span, "'%s' is not available yet (planned for a later milestone)",
-                         name);
-                return set_type(e, err_ty(C));
-            }
-        }
         {
             const char *sug = suggest_name(C, name, 0);
             if (sug) error_at(C, e->span, "undeclared identifier '%s'; did you mean '%s'?", name, sug);
@@ -2050,6 +2050,7 @@ static ec_Type *sig_type(Checker *C, char c) {
     case 'D': return ptr_to(C, ty(C, TY_F64), 0);
     case 'W': return ptr_to(C, C->sb_ty, 0);
     case 'w': return ptr_to(C, C->sb_ty, 1);
+    case 'A': return ptr_to(C, C->arena_ty, 0);
     default: return err_ty(C);
     }
 }
@@ -2825,6 +2826,11 @@ static ec_Type *check_sizeof(Checker *C, ec_Expr *e) {
 
 static ec_Type *check_new(Checker *C, ec_Expr *e) {
     ec_Type *t = resolve_te(C, e->u.new_.te);
+    if (e->u.new_.arena) {
+        if (!check_expr_to(C, &e->u.new_.arena, ptr_to(C, C->arena_ty, 0),
+                           "as the arena of 'new'"))
+            return set_type(e, err_ty(C));
+    }
     if (!t) {
         error_at(C, e->span, "'new' needs a type, not 'auto'");
         return set_type(e, err_ty(C));
