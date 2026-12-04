@@ -175,6 +175,8 @@ easyc disasm <file.ec> [func]         # dev aid
 
 ## 9. Milestones
 
+*Status (December 2026):* milestones 0–5 are complete. Arenas (milestone 2) are still deferred, and the questions in §10 remain open.
+
 0. **Scaffolding:** CMake presets, CI matrix, public `easyc.h` skeleton, allocator with limits, diagnostics, and test runner.
 1. **Usable language** (highest priority): traditional C-style syntax, functions and variables, primitive types, structs and enums, expressions and control flow, static type checking, strings and arrays, and helpful compiler errors. Keep the first release small enough for education and tinkering, and run it from the CLI.
 2. **Safe runtime:** garbage collection, checked pointers, bounds-checked arrays and slices, `NULL` checks, checked arithmetic, `defer` and explicit resource cleanup, `new`, and a basic standard library. Arenas can follow once the collector is stable.
