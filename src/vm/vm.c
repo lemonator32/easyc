@@ -487,8 +487,8 @@ static int build_trace(ec_State *S, uint32_t pc) {
             continue;
         }
         frame_pos(f, fpc, &l, &c);
-        n = snprintf(line, sizeof line, "    at %s (%s:%u:%u)\n", f->fn->name, f->mod->file,
-                     (unsigned)l, (unsigned)c);
+        n = snprintf(line, sizeof line, "    at %s (%s:%u:%u)\n", ec_func_display_name(f->fn),
+                     f->mod->file, (unsigned)l, (unsigned)c);
         if (n < 0) n = 0;
         if ((size_t)n >= sizeof line) n = (int)sizeof line - 1;
         if (scratch_add(S, line, (size_t)n) != 0) return -1;

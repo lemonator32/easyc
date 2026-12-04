@@ -49,7 +49,7 @@ ec_Status ec_debug_frame(const ec_State *S, size_t level, ec_FrameInfo *out) {
     const ec_Frame *f = frame_at(S, level, &pc);
     if (!f || !out) return EC_ERR_ARG;
     memset(out, 0, sizeof *out);
-    out->function = f->fn->name;
+    out->function = ec_func_display_name(f->fn);
     out->file = f->mod->file;
     if (f->fn->ncode) {
         out->line = f->fn->lines[pc];

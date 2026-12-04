@@ -10,6 +10,7 @@
 #include "vm/value.h"
 
 #include <stdint.h>
+#include <string.h>
 
 /* A pc range of a function guarded by a catch block or a pending defer.
  * When an error is raised at a pc inside [start, end), the error value
@@ -57,6 +58,12 @@ typedef struct ec_Func {
     const struct ec_Function *handle; /* its parsed signature, for calls from C
                                          (api/embed.h); NULL if sig is NULL */
 } ec_Func;
+
+/* The name to show for fn in traces and debugger frames. A REPL input runs as
+ * an internal function (api/session.c), which is shown as "<input>". */
+static inline const char *ec_func_display_name(const ec_Func *fn) {
+    return strcmp(fn->name, "__repl_run") == 0 ? "<input>" : fn->name;
+}
 
 typedef struct ec_EnumInfo {
     const char *name;

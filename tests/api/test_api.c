@@ -1121,6 +1121,26 @@ EC_TEST(api_session_layers) {
     EC_CHECK_EQ_I(eval(sess, "bad").st, EC_ERR_LOAD);
     EVAL_IS(sess, "zero + 1", "1 : int");
     EC_CHECK_EQ_I(eval(sess, "1 / zero").st, EC_ERR_RUNTIME);
+    /* Traces show an input as "<input>", not as the function it runs in. */
+    {
+        const ec_ErrorInfo *e = ec_last_error(S);
+        EC_CHECK(e != NULL);
+        if (e) {
+            EC_CHECK(strncmp(e->trace, "    at <input> (<input:", 23) == 0);
+            EC_CHECK(strstr(e->trace, "__repl") == NULL);
+        }
+    }
+    EC_CHECK_EQ_I(eval(sess, "int half(int n) { return n / zero; }").st, EC_OK);
+    EC_CHECK_EQ_I(eval(sess, "half(4);").st, EC_ERR_RUNTIME);
+    {
+        const ec_ErrorInfo *e = ec_last_error(S);
+        EC_CHECK(e != NULL);
+        if (e) {
+            EC_CHECK(strncmp(e->trace, "    at half (<input:", 20) == 0);
+            EC_CHECK(strstr(e->trace, "\n    at <input> (<input:") != NULL);
+            EC_CHECK(strstr(e->trace, "__repl") == NULL);
+        }
+    }
 
     /* :type does not evaluate. */
     EC_CHECK_EQ_I(ec_session_type(sess, "(double)g()", 11, type, sizeof type), EC_OK);
