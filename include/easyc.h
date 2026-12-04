@@ -85,12 +85,19 @@ typedef struct ec_Config {
     ec_WriteFn   out;               /* print output; NULL = discard */
     ec_WriteFn   err;               /* error traces; NULL = discard */
     void        *io_ud;             /* passed to out and err */
-    /* Source file access for ec_load_file(). The core library never touches
-     * the file system itself; NULL read_file means ec_load_file() fails. */
+    /* Source file access for ec_load_file() and `import`. The core library
+     * never touches the file system itself; with NULL read_file,
+     * ec_load_file() and imports fail. read_file may serve any virtual file
+     * system: paths are those of the importing file joined with the import
+     * path (see ec_load()). */
     ec_ReadFileFn read_file;
     ec_FreeFileFn free_file;        /* may be NULL if read_file's buffers need no freeing */
     void         *file_ud;          /* passed to read_file and free_file */
-    /* New fields are appended here (search paths, ...). */
+    /* Directories searched for imports not found next to the importing file,
+     * in order (copied by ec_new). */
+    const char *const *search_paths;
+    size_t             nsearch_paths;
+    /* New fields are appended here. */
 } ec_Config;
 
 /* Fill cfg with defaults. Always call this before setting fields. */
@@ -153,7 +160,17 @@ EC_API size_t ec_diagnostic_format(const ec_Diagnostic *d, const char *src, size
 /* ---- Loading and running ------------------------------------------------ */
 
 /* Compile src (UTF-8, len bytes) as module `name`. On EC_ERR_LOAD, details
- * are in ec_diagnostics(). */
+ * are in ec_diagnostics().
+ *
+ * Imports (spec 9): `import "path";` loads path, with ".ec" added when its
+ * last component has no extension, from the importing file's directory
+ * (taken from `name` for src itself), then from each search path. A
+ * candidate is the directory joined with the path and normalized lexically
+ * ("a/./b/../c" is "a/c", '\\' becomes '/'); that string is the file's
+ * identifier, is passed to read_file, and names it in diagnostics. A file is
+ * loaded once per state: later imports of the same identifier, in this or a
+ * later ec_load, share its module, exports and globals. The returned module
+ * is src's; imported files' modules belong to the state too. */
 EC_API ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len,
                          ec_Module **out);
 

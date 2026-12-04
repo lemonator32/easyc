@@ -344,6 +344,7 @@ void ec_vm_free(ec_State *S) {
     ec_mem_free(&S->alloc, S->stack, S->stack_cap * sizeof *S->stack);
     ec_mem_free(&S->alloc, S->frames, S->frames_cap * sizeof *S->frames);
     EC_VEC_FREE(&S->alloc, &S->scratch);
+    EC_VEC_FREE(&S->alloc, &S->initq);
     S->stack = NULL;
     S->frames = NULL;
     S->stack_cap = S->frames_cap = S->nframes = 0;
@@ -504,6 +505,34 @@ static const ec_Handler *find_handler(const ec_Func *fn, uint32_t pc) {
 static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
                          uint32_t nresults);
 
+/* Queue the initializers of m and of the files it imports that have not run
+ * (spec 9: a file's initializers run after those of the files it imports;
+ * in a cycle, the file reached first runs last). Appends them to S->initq in
+ * the order they must run. */
+static int queue_inits(ec_State *S, ec_Module *m, size_t depth) {
+    uint32_t i;
+    int err = 0;
+    m->init_state = EC_INIT_QUEUED;
+    m->init_depth = depth;
+    for (i = 0; i < m->ndeps; i++) {
+        if (m->deps[i]->init_state == EC_INIT_NONE && queue_inits(S, m->deps[i], depth) != 0)
+            return -1;
+    }
+    EC_VEC_PUSH(&S->alloc, &S->initq, m, &err);
+    return err ? -1 : 0;
+}
+
+/* A run that queued initializers failed: those that did not finish run
+ * again next time. */
+static void unqueue_inits(ec_State *S, size_t depth) {
+    ec_Module *m;
+    for (m = S->modules; m; m = m->next) {
+        if ((m->init_state == EC_INIT_QUEUED || m->init_state == EC_INIT_RUNNING) &&
+            m->init_depth == depth)
+            m->init_state = EC_INIT_NONE;
+    }
+}
+
 ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *args,
                     uint32_t nargs, ec_Value *results, uint32_t nresults) {
     size_t entry_depth = S->nframes;
@@ -511,9 +540,9 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *ar
                                      S->frames[entry_depth - 1].fn->frame_size
                                : 0;
     const ec_Func *fn = &M->funcs[func];
-    const ec_Func *init =
-        !M->initialized && (int32_t)func != M->init_index ? &M->funcs[M->init_index] : NULL;
+    size_t need, i, base;
     ec_Frame *fr;
+    ec_Status st;
 
     if (entry_depth == 0) {
         /* a top-level run */
@@ -522,36 +551,63 @@ ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, const ec_Value *ar
     }
     S->nested_err = 0;
     S->nested_status = EC_OK;
-    if (ensure_stack(S, base0 + fn->frame_size + (init ? init->frame_size : 0) + nargs + 1) != 0)
+    S->initq.count = 0;
+    if (M->init_state == EC_INIT_NONE && (int32_t)func != M->init_index &&
+        queue_inits(S, M, entry_depth) != 0) {
+        unqueue_inits(S, entry_depth);
         return EC_ERR_MEMORY;
+    }
+    need = base0 + fn->frame_size + nargs + 1;
+    for (i = 0; i < S->initq.count; i++) {
+        const ec_Module *m = S->initq.items[i];
+        need += m->funcs[m->init_index].frame_size;
+    }
+    if (ensure_stack(S, need) != 0) {
+        unqueue_inits(S, entry_depth);
+        return EC_ERR_MEMORY;
+    }
     fr = push_frame(S);
-    if (!fr) return EC_ERR_MEMORY;
+    if (!fr) {
+        unqueue_inits(S, entry_depth);
+        return EC_ERR_MEMORY;
+    }
     fr->mod = M;
     fr->fn = fn;
     fr->pc = 0;
     fr->base = base0;
     if (nargs) memcpy(S->stack + base0, args, nargs * sizeof *S->stack);
-    if (init) {
-        /* The module's globals are initialized first, in a frame above the
-         * function's: when it returns, the function starts (its pc is 0). */
+    /* The initializers run first, each in a frame above the next: the last
+     * pushed runs first, and when the bottom one returns the function starts
+     * (its pc is 0). */
+    base = base0 + fn->frame_size;
+    for (i = S->initq.count; i-- > 0;) {
+        ec_Module *m = S->initq.items[i];
         fr = push_frame(S);
         if (!fr) {
             S->nframes = entry_depth;
+            unqueue_inits(S, entry_depth);
             return EC_ERR_MEMORY;
         }
-        fr->mod = M;
-        fr->fn = init;
+        fr->mod = m;
+        fr->fn = &m->funcs[m->init_index];
         fr->pc = 0;
-        fr->base = base0 + fn->frame_size;
+        fr->base = base;
+        base += fr->fn->frame_size;
     }
-    return execute(S, entry_depth, results, nresults);
+    S->initq.count = 0;
+    st = execute(S, entry_depth, results, nresults);
+    if (st != EC_OK && st != EC_YIELD) unqueue_inits(S, entry_depth);
+    return st;
 }
 
 ec_Status ec_vm_resume(ec_State *S, ec_Value *results, uint32_t nresults) {
+    ec_Status st;
     if (!S->nframes) return EC_ERR_ARG;
     S->has_error = 0;
     S->budget = S->instruction_limit;
-    return execute(S, 0, results, nresults);
+    st = execute(S, 0, results, nresults);
+    if (st != EC_OK && st != EC_YIELD) unqueue_inits(S, 0);
+    return st;
 }
 
 /* Run from the top frame's saved pc until the frame at entry_depth returns. */
@@ -584,6 +640,18 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             FAIL();                                                                         \
         }                                                                                   \
         if (S->instruction_limit && (S->budget == 0 || --S->budget == 0)) goto limit;       \
+    } while (0)
+/* A function of a file in an import cycle may run before that file's
+ * initializers have started (spec 9): its globals cannot be used yet. */
+#define GLOBALS_READY()                                                                     \
+    do {                                                                                    \
+        if (fr->mod->init_state < EC_INIT_RUNNING) {                                        \
+            set_err(&E, EC_ERR_RUNTIME,                                                     \
+                    "a global of '%s' is used before that file is initialized (circular "   \
+                    "imports)",                                                             \
+                    fr->mod->file);                                                         \
+            FAIL();                                                                         \
+        }                                                                                   \
     } while (0)
 #define GC_CHECK()                                                                          \
     do {                                                                                    \
@@ -624,10 +692,28 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             break;
         }
         case OP_GLD:
+            GLOBALS_READY();
             memcpy(&R[A(0)], &fr->mod->globals[A(1)], (size_t)A(2) * sizeof *R);
             break;
         case OP_GST:
+            GLOBALS_READY();
             memcpy(&fr->mod->globals[A(0)], &R[A(1)], (size_t)A(2) * sizeof *R);
+            break;
+        case OP_LDGOBJ: {
+            const ec_Module *m = fr->mod->gmods[A(1)];
+            if (m->init_state < EC_INIT_RUNNING) {
+                const ec_String *name = fr->mod->strings[A(2)];
+                set_err(&E, EC_ERR_RUNTIME,
+                        "global '%.*s' of '%s' is used before that file is initialized "
+                        "(circular imports)",
+                        (int)ec_str_len(name), ec_str_data(name), m->file);
+                FAIL();
+            }
+            REG(0).ref = m->gobj;
+            break;
+        }
+        case OP_INIT:
+            ((ec_Module *)fr->mod)->init_state = EC_INIT_RUNNING;
             break;
         case OP_LDF:
             memmove(&R[A(0)], &R[A(1) + REG(2).i], (size_t)A(3) * sizeof *R);
@@ -636,9 +722,11 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             memmove(&R[A(0) + REG(1).i], &R[A(2)], (size_t)A(3) * sizeof *R);
             break;
         case OP_LDG:
+            GLOBALS_READY();
             memcpy(&R[A(0)], &fr->mod->globals[A(1) + REG(2).i], (size_t)A(3) * sizeof *R);
             break;
         case OP_STG:
+            GLOBALS_READY();
             memcpy(&fr->mod->globals[A(0) + REG(1).i], &R[A(2)], (size_t)A(3) * sizeof *R);
             break;
         case OP_LDH: case OP_STH: {
@@ -826,7 +914,7 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             const ec_Func *callee;
             size_t nbase = fr->base + (size_t)A(1);
             if (op == OP_CALL) {
-                callee = &fr->mod->funcs[A(0)];
+                callee = fr->mod->fref[A(0)];
             } else {
                 callee = (const ec_Func *)REG(0).ref;
                 if (!callee) {
@@ -860,7 +948,7 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             int32_t n = A(1);
             if (n) memmove(&R[0], &R[A(0)], (size_t)n * sizeof *R);
             if (fr->fn == &fr->mod->funcs[fr->mod->init_index])
-                ((ec_Module *)fr->mod)->initialized = 1;
+                ((ec_Module *)fr->mod)->init_state = EC_INIT_DONE;
             S->nframes--;
             if (S->nframes == entry_depth) {
                 if (results && nresults) memcpy(results, R, nresults * sizeof *R);
@@ -1083,7 +1171,9 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             break;
         case OP_MKPTR: {
             int32_t objr = A(1), offr = A(3);
-            void *obj = objr < 0 ? (void *)fr->mod->gobj : R[objr].ref;
+            void *obj;
+            if (objr < 0) GLOBALS_READY();
+            obj = objr < 0 ? (void *)fr->mod->gobj : R[objr].ref;
             int64_t off = (int64_t)A(2) + (offr >= 0 ? R[offr].i : 0);
             if (!obj) {
                 set_err(&E, EC_ERR_RUNTIME, "null pointer dereference");
@@ -1154,7 +1244,7 @@ static ec_Status execute(ec_State *S, size_t entry_depth, ec_Value *results,
             break;
         }
         case OP_LOADF:
-            REG(0).ref = (void *)&fr->mod->funcs[A(1)];
+            REG(0).ref = (void *)fr->mod->fref[A(1)];
             break;
         case OP_COPY: {
             const ec_Value *dv = &REG(0), *sv = &REG(1);
@@ -1422,4 +1512,5 @@ unwind : {
 #undef FAIL
 #undef TICK
 #undef GC_CHECK
+#undef GLOBALS_READY
 }

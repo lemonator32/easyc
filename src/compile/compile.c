@@ -116,7 +116,15 @@ typedef struct Comp {
     ec_Alloc    *A;
     ec_Module   *M;
     const ec_Ast *ast;
+    const ec_Ast *host;   /* host declarations (may be NULL) */
+    int          unit;    /* index of this file in the load */
+    ec_Module  **mods;    /* the module of each file of the load */
     FuncState   *fs;
+
+    EC_VEC(const ec_Func *) fref;  /* M->fref: own functions, then imported ones */
+    EC_VEC(ec_Module *)     gmods; /* M->gmods: files whose globals it uses */
+    ec_PtrMap            fref_of;  /* imported ec_Func* -> fref index + 1 */
+    ec_PtrMap            gmod_of;  /* ec_Module* -> gmods index + 1 */
 
     EC_VEC(ec_String *)  strings;
     EC_VEC(ec_Layout)    layouts;
@@ -538,6 +546,30 @@ static int is_const_scalar(const ec_Expr *e) {
     return e->cv.kind != CV_NONE && e->type->slots == 1;
 }
 
+/* The M->fref index of a function of this load (own or imported). */
+static int32_t func_ref(Comp *C, const ec_Sym *f) {
+    const ec_Func *fn;
+    void *v;
+    if (f->unit == C->unit || f->unit < 0) return f->index;
+    fn = &C->mods[f->unit]->funcs[f->index];
+    v = ec_ptrmap_get(&C->fref_of, fn);
+    if (v) return (int32_t)((uintptr_t)v - 1);
+    EC_VEC_PUSH(C->A, &C->fref, fn, &C->err);
+    if (C->err) return 0;
+    if (ec_ptrmap_put(&C->fref_of, fn, (void *)(uintptr_t)C->fref.count) != 0) C->err = 1;
+    return (int32_t)C->fref.count - 1;
+}
+
+/* The M->gmods index of another file's module. */
+static int32_t gmod_ref(Comp *C, ec_Module *m) {
+    void *v = ec_ptrmap_get(&C->gmod_of, m);
+    if (v) return (int32_t)((uintptr_t)v - 1);
+    EC_VEC_PUSH(C->A, &C->gmods, m, &C->err);
+    if (C->err) return 0;
+    if (ec_ptrmap_put(&C->gmod_of, m, (void *)(uintptr_t)C->gmods.count) != 0) C->err = 1;
+    return (int32_t)C->gmods.count - 1;
+}
+
 /* Compute the location of e. Non-lvalues are evaluated into a temporary. */
 static void addr_of(Comp *C, ec_Expr *e, Addr *a) {
     a->offr = -1;
@@ -551,6 +583,15 @@ static void addr_of(Comp *C, ec_Expr *e, Addr *a) {
                 a->space = A_HEAP;
                 a->objr = s->slot;
                 a->base = 0;
+                return;
+            }
+            if (s->is_global && s->unit >= 0 && s->unit != C->unit) {
+                /* another file's global: in its module's globals object */
+                a->space = A_HEAP;
+                a->objr = alloc_slots(C, 1);
+                a->base = s->slot;
+                EMIT(C, OP_LDGOBJ, a->objr, gmod_ref(C, C->mods[s->unit]),
+                     string_index(C, s->name, strlen(s->name)));
                 return;
             }
             a->space = s->is_global ? A_GLOBAL : A_FRAME;
@@ -909,7 +950,7 @@ static void expr_into(Comp *C, ec_Expr *e, int32_t dst) {
     case E_IDENT: case E_MEMBER: case E_INDEX: {
         const ec_Type *xt;
         if (e->kind == E_IDENT && e->u.ident.sym && e->u.ident.sym->kind == SYM_FUNC) {
-            EMIT(C, OP_LOADF, dst, e->u.ident.sym->index);
+            EMIT(C, OP_LOADF, dst, func_ref(C, e->u.ident.sym));
             return;
         }
         if (e->kind == E_MEMBER && e->u.member.field < 0) {
@@ -1246,7 +1287,7 @@ static void call_into(Comp *C, ec_Expr *e, int32_t dst) {
     }
     set_pos(C, e);
     if (f && f->host) EMIT(C, OP_HCALL, f->host - 1, base, base); /* result replaces the args */
-    else if (f) EMIT(C, OP_CALL, f->index, base);
+    else if (f) EMIT(C, OP_CALL, func_ref(C, f), base);
     else EMIT(C, OP_CALLI, fr, base);
     if (dst >= 0) move(C, dst, base, retslots);
 }
@@ -1878,17 +1919,15 @@ static void compile_function(Comp *C, const ec_Decl *d, ec_Func *f) {
     C->fs = NULL;
 }
 
-static void compile_init(Comp *C, ec_Func *f) {
-    FuncState fs;
+static void init_globals(Comp *C, const ec_Ast *ast) {
+    FuncState *fsp = C->fs;
     size_t i;
-    fs_init(C, &fs);
-    C->fs = &fs;
-    for (i = 0; i < C->ast->ndecls; i++) {
-        const ec_Decl *d = C->ast->decls[i];
+    for (i = 0; i < ast->ndecls; i++) {
+        const ec_Decl *d = ast->decls[i];
         const ec_Sym *s = d->sym;
-        int32_t mark = fs.top, r;
+        int32_t mark = fsp->top, r;
         if (d->kind != D_VAR || !s) continue;
-        fs.pos = d->name_span.start;
+        fsp->pos = d->name_span.start;
         if (d->u.var.init) {
             r = alloc_slots(C, s->type->slots);
             expr_into(C, d->u.var.init, r);
@@ -1899,8 +1938,19 @@ static void compile_init(Comp *C, ec_Func *f) {
             continue;
         }
         EMIT(C, OP_GST, s->slot, r, (int32_t)s->type->slots);
-        fs.top = mark;
+        fsp->top = mark;
     }
+}
+
+/* The module's global initializers: the host's globals (every module has
+ * its own copy), then its own in textual order. */
+static void compile_init(Comp *C, ec_Func *f) {
+    FuncState fs;
+    fs_init(C, &fs);
+    C->fs = &fs;
+    emitv(C, OP_INIT, NULL);
+    if (C->host) init_globals(C, C->host);
+    init_globals(C, C->ast);
     EMIT(C, OP_RET, 0, 0);
     finish_func(C, &fs, f, "<globals>", 0, 0);
     fs_free(C, &fs);
@@ -1917,62 +1967,115 @@ void ec_module_free(ec_State *S, ec_Module *m) {
     ec_mem_free(&S->alloc, m, sizeof *m);
 }
 
-int ec_compile(ec_State *S, const ec_Ast *ast, ec_Module **out) {
-    Comp C;
-    ec_Module *M;
-    uint32_t nfuncs = 0, nglobals = 0, fi = 0;
-    int32_t glay = 0;
+/* Number the globals of the host declarations (the first slots of every
+ * module); returns how many slots they take. */
+static uint32_t host_slots(const ec_Ast *host) {
+    uint32_t n = 0;
     size_t i;
-    int ok;
+    if (!host) return 0;
+    for (i = 0; i < host->ndecls; i++) {
+        ec_Decl *d = host->decls[i];
+        if (d->kind == D_VAR && d->sym) {
+            d->sym->slot = (int32_t)n;
+            n += d->sym->type->slots;
+        }
+    }
+    return n;
+}
 
-    *out = NULL;
-    M = (ec_Module *)ec_mem_alloc(&S->alloc, sizeof *M);
-    if (!M) return -1;
+/* Assign function indices and global slots (globals start after the host's
+ * `first` slots). The numbering depends only on the file's declarations, so
+ * a file compiled by an earlier load gets the same numbers again. */
+static void number_decls(const ec_Ast *ast, uint32_t first, uint32_t *nfuncs, uint32_t *nglobals,
+                         int32_t *main_index) {
+    size_t i;
+    *nfuncs = 0;
+    *nglobals = first;
+    *main_index = -1;
+    for (i = 0; i < ast->ndecls; i++) {
+        ec_Decl *d = ast->decls[i];
+        if (!d->sym) continue;
+        if (d->kind == D_FUNC) {
+            if (d->is_host) continue; /* native functions are called with OP_HCALL */
+            d->sym->index = (int32_t)(*nfuncs)++;
+            if (strcmp(d->name, "main") == 0) *main_index = d->sym->index;
+        } else if (d->kind == D_VAR) {
+            d->sym->slot = (int32_t)*nglobals;
+            *nglobals += d->sym->type->slots;
+        }
+    }
+}
+
+/* Create the module of a new file, with its functions numbered and
+ * allocated (so other files can refer to them before it is compiled). */
+static ec_Module *new_module(ec_State *S, const ec_Ast *ast, uint32_t hslots, const char *src,
+                             size_t srclen) {
+    uint32_t nfuncs, nglobals;
+    ec_Module *M = (ec_Module *)ec_mem_alloc(&S->alloc, sizeof *M);
+    if (!M) return NULL;
     memset(M, 0, sizeof *M);
     ec_arena_init(&M->arena, &S->alloc);
-    M->main_index = -1;
+    number_decls(ast, hslots, &nfuncs, &nglobals, &M->main_index);
     M->file = ec_arena_strndup(&M->arena, ast->file, strlen(ast->file));
+    M->src = ec_arena_strndup(&M->arena, src ? src : "", src ? srclen : 0);
+    M->srclen = src ? srclen : 0;
+    M->host_slots = hslots;
+    M->nfuncs = nfuncs + 1;
+    M->init_index = (int32_t)nfuncs;
+    M->nglobals = nglobals;
+    M->funcs = (ec_Func *)ec_arena_alloc(&M->arena, M->nfuncs * sizeof *M->funcs);
+    if (M->funcs) memset(M->funcs, 0, M->nfuncs * sizeof *M->funcs);
+    if (!M->funcs || !M->file || !M->src) {
+        ec_module_free(S, M);
+        return NULL;
+    }
+    return M;
+}
+
+/* Compile the bodies of a new file's module. Returns 0, or -1 on failure. */
+static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int unit,
+                          ec_Module **mods) {
+    const ec_Ast *ast = files[unit];
+    ec_Module *M = mods[unit];
+    Comp C;
+    uint32_t fi = 0, i;
+    int32_t glay = 0;
+    size_t k;
+    int ok;
 
     memset(&C, 0, sizeof C);
     C.S = S;
     C.A = &S->alloc;
     C.M = M;
     C.ast = ast;
+    C.host = host;
+    C.unit = unit;
+    C.mods = mods;
     ec_ptrmap_init(&C.layout_of, C.A);
     ec_ptrmap_init(&C.enum_of, C.A);
+    ec_ptrmap_init(&C.fref_of, C.A);
+    ec_ptrmap_init(&C.gmod_of, C.A);
 
-    /* Assign function indices and global slots. */
-    for (i = 0; i < ast->ndecls; i++) {
-        ec_Decl *d = ast->decls[i];
-        if (!d->sym) continue;
-        if (d->kind == D_FUNC) {
-            if (d->is_host) continue; /* native functions are called with OP_HCALL */
-            d->sym->index = (int32_t)nfuncs++;
-            if (strcmp(d->name, "main") == 0) M->main_index = d->sym->index;
-        } else if (d->kind == D_VAR) {
-            d->sym->slot = (int32_t)nglobals;
-            nglobals += d->sym->type->slots;
-        }
-    }
+    /* Its own functions come first in the function table. */
+    for (i = 0; i < M->nfuncs; i++) EC_VEC_PUSH(C.A, &C.fref, &M->funcs[i], &C.err);
+
     /* The layout of the globals object, for the collector. */
     {
         SlotVec slots = {NULL, 0, 0};
         glay = reserve_layout(&C);
-        for (i = 0; i < ast->ndecls && !C.err; i++) {
-            const ec_Decl *d = ast->decls[i];
+        for (k = 0; host && k < host->ndecls && !C.err; k++) {
+            const ec_Decl *d = host->decls[k];
+            if (d->kind == D_VAR && d->sym) flatten(&C, d->sym->type, &slots);
+        }
+        for (k = 0; k < ast->ndecls && !C.err; k++) {
+            const ec_Decl *d = ast->decls[k];
             if (d->kind == D_VAR && d->sym) flatten(&C, d->sym->type, &slots);
         }
         set_layout(&C, glay, &slots);
     }
-    M->nfuncs = nfuncs + 1;
-    M->init_index = (int32_t)nfuncs;
-    M->funcs = (ec_Func *)ec_arena_alloc(&M->arena, M->nfuncs * sizeof *M->funcs);
-    M->nglobals = nglobals;
-    if (!M->funcs || !M->file) C.err = 1;
-    if (M->funcs) memset(M->funcs, 0, M->nfuncs * sizeof *M->funcs);
 
-    for (i = 0; i < ast->ndecls && !C.err; i++) {
-        const ec_Decl *d = ast->decls[i];
+    for (k = 0; k < ast->ndecls && !C.err; k++) {
+        const ec_Decl *d = ast->decls[k];
         if (d->kind == D_FUNC && d->sym && !d->is_host) compile_function(&C, d, &M->funcs[fi++]);
     }
     if (!C.err) compile_init(&C, &M->funcs[M->init_index]);
@@ -1988,13 +2091,32 @@ int ec_compile(ec_State *S, const ec_Ast *ast, ec_Module **out) {
                                            C.enums.count * sizeof *C.enums.items);
     M->nfmts = (uint32_t)C.fmts.count;
     M->fmts = (ec_Fmt *)ec_arena_dup(&M->arena, C.fmts.items, C.fmts.count * sizeof *C.fmts.items);
+    M->nfref = (uint32_t)C.fref.count;
+    M->fref = (const ec_Func **)ec_arena_dup(&M->arena, (void *)C.fref.items,
+                                             C.fref.count * sizeof *C.fref.items);
+    M->ngmods = (uint32_t)C.gmods.count;
+    M->gmods = (ec_Module **)ec_arena_dup(&M->arena, (void *)C.gmods.items,
+                                          C.gmods.count * sizeof *C.gmods.items);
+    /* The files it imports are initialized before it. */
+    if (ast->nimports) {
+        M->deps = (ec_Module **)ec_arena_alloc(&M->arena, ast->nimports * sizeof *M->deps);
+        if (M->deps) {
+            for (k = 0; k < ast->nimports; k++) {
+                int j;
+                for (j = 0; files[j] != ast->imports[k]; j++) {
+                }
+                M->deps[M->ndeps++] = mods[j]; /* one per import, in order (api/load.c) */
+            }
+        }
+    }
     if (M->arena.oom) C.err = 1;
 
     /* Globals live in one heap object so they can be pointed to. */
     if (!C.err && !C.too_large) {
         int too_big = 0;
         M->globals_layout = glay;
-        M->gobj = ec_dyn_new_len(S, nglobals ? nglobals : 1, &M->layouts[glay], 1, &too_big);
+        M->gobj = ec_dyn_new_len(S, M->nglobals ? M->nglobals : 1, &M->layouts[glay], 1,
+                                 &too_big);
         if (!M->gobj) C.err = 1;
         else M->globals = M->gobj->data;
     }
@@ -2003,14 +2125,52 @@ int ec_compile(ec_State *S, const ec_Ast *ast, ec_Module **out) {
     EC_VEC_FREE(C.A, &C.layouts);
     EC_VEC_FREE(C.A, &C.enums);
     EC_VEC_FREE(C.A, &C.fmts);
+    EC_VEC_FREE(C.A, &C.fref);
+    EC_VEC_FREE(C.A, &C.gmods);
     ec_ptrmap_free(&C.layout_of);
     ec_ptrmap_free(&C.enum_of);
+    ec_ptrmap_free(&C.fref_of);
+    ec_ptrmap_free(&C.gmod_of);
 
     ok = !C.err && !C.too_large;
+    return ok ? 0 : -1;
+}
+
+int ec_compile(ec_State *S, const ec_Ast *host, ec_Ast **files, size_t nfiles,
+               const char *const *srcs, const size_t *lens, ec_Module **mods) {
+    uint32_t hslots = host_slots(host);
+    size_t i;
+    int ok = 1;
+
+    for (i = 0; i < nfiles; i++) {
+        const ec_Ast *ast = files[i];
+        if (ast->reused) {
+            /* Compiled by an earlier load: number its declarations as then. */
+            ec_Module *m = (ec_Module *)ast->module;
+            uint32_t nfuncs, nglobals;
+            int32_t main_index;
+            mods[i] = m;
+            number_decls(ast, m->host_slots, &nfuncs, &nglobals, &main_index);
+            if (nfuncs + 1 != m->nfuncs || nglobals != m->nglobals) {
+                ec_diag_add(&S->diags, EC_SEV_ERROR, ast->file, 0, 0, 0, 0,
+                            "internal error: '%s' no longer matches its compiled module",
+                            ast->file);
+                ok = 0;
+            }
+        } else {
+            mods[i] = new_module(S, ast, hslots, srcs[i], lens[i]);
+            if (!mods[i]) ok = 0;
+        }
+    }
+    for (i = 0; i < nfiles && ok; i++) {
+        if (!files[i]->reused && compile_module(S, host, files, (int)i, mods) != 0) ok = 0;
+    }
     if (!ok) {
-        ec_module_free(S, M);
+        for (i = 0; i < nfiles; i++) {
+            if (mods[i] && !files[i]->reused) ec_module_free(S, mods[i]);
+            mods[i] = NULL;
+        }
         return -1;
     }
-    *out = M;
     return 0;
 }

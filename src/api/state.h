@@ -102,8 +102,12 @@ struct ec_State {
     int          gc_force;    /* collect at the next allocation point (after OOM) */
     unsigned long gc_count;   /* collections so far */
     EC_VEC(ec_Obj *) gray;
-    /* Loaded modules, owned by the state. */
+    /* Loaded modules, owned by the state, newest first. */
     ec_Module   *modules;
+    EC_VEC(ec_Module *) initq;   /* scratch for ec_vm_run */
+    /* Import search paths (ec_Config.search_paths), copied. */
+    char       **search_paths;
+    size_t       nsearch_paths;
 
     /* Interpreter stacks. */
     ec_Value    *stack;

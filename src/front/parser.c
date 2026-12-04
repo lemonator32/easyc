@@ -242,27 +242,66 @@ static int starts_stmt(const Parser *P, const ec_Token *t) {
     }
 }
 
-static void add_typename(Parser *P, const ec_Token *t) {
-    const char *name = intern_tok(P, t);
-    if (name && ec_ptrmap_put(&P->typenames, name, (void *)name) != 0) P->arena->oom = 1;
+/* A lexical scan of the top level: collects struct, enum and typedef names
+ * (into `all`, if given) and, for module loading (ec_prescan), the imports and
+ * the exported type names. */
+typedef struct ScanOut {
+    EC_VEC(ec_ImportRef) imports;
+    EC_VEC(const char *) types;
+    int err;
+} ScanOut;
+
+static void scan_add(ec_Arena *arena, ec_Interns *in, ec_PtrMap *all, ScanOut *out,
+                     const ec_Token *t, int exported) {
+    const char *name = ec_intern(in, t->text, t->len);
+    if (!name) {
+        arena->oom = 1;
+        return;
+    }
+    if (all && ec_ptrmap_put(all, name, (void *)name) != 0) arena->oom = 1;
+    if (out && exported) EC_VEC_PUSH(arena->A, &out->types, name, &out->err);
 }
 
-/* Collect struct, enum and typedef names declared at the top level. */
-static void prescan_typenames(Parser *P, const char *src, size_t len) {
+static void scan_top(ec_Arena *arena, ec_Interns *in, const char *file, const char *src,
+                     size_t len, ec_PtrMap *all, ScanOut *out) {
     ec_DiagList scratch;
     ec_Lexer L;
     ec_Token t;
-    int depth = 0;
+    int depth = 0, exported = 0;
 
-    ec_diag_init(&scratch, P->A);
-    ec_lex_init(&L, P->file, src, len, &scratch);
+    ec_diag_init(&scratch, arena->A);
+    ec_lex_init(&L, file, src, len, &scratch);
     t = ec_lex_next(&L);
     while (t.kind != TK_EOF) {
+        int was_export = exported;
+        exported = 0;
         if (t.kind == TK_LBRACE) depth++;
         else if (t.kind == TK_RBRACE && depth > 0) depth--;
+        if (depth == 0 && t.kind == TK_KW_EXPORT) {
+            exported = 1;
+            t = ec_lex_next(&L);
+            continue;
+        }
+        if (depth == 0 && t.kind == TK_KW_IMPORT) {
+            t = ec_lex_next(&L);
+            if (t.kind == TK_STRING && out) {
+                ec_ImportRef r;
+                size_t n = 0;
+                char *buf = (char *)ec_arena_alloc(arena, t.len + 1);
+                if (!buf) return;
+                if (ec_lex_string_value(&scratch, file, &t, buf, &n) == 0) {
+                    buf[n] = '\0';
+                    r.path = buf;
+                    r.len = n;
+                    r.span = t.span;
+                    EC_VEC_PUSH(arena->A, &out->imports, r, &out->err);
+                }
+            }
+            continue;
+        }
         if (depth == 0 && (t.kind == TK_KW_STRUCT || t.kind == TK_KW_ENUM)) {
             t = ec_lex_next(&L);
-            if (t.kind == TK_IDENT) add_typename(P, &t);
+            if (t.kind == TK_IDENT) scan_add(arena, in, all, out, &t, was_export);
             continue;
         }
         if (depth == 0 && t.kind == TK_KW_TYPEDEF) {
@@ -290,12 +329,32 @@ static void prescan_typenames(Parser *P, const char *src, size_t len) {
                 if (t.kind == TK_LBRACKET && last.kind == TK_IDENT) found = 1;
                 t = ec_lex_next(&L);
             }
-            if (last.kind == TK_IDENT) add_typename(P, &last);
+            if (last.kind == TK_IDENT) scan_add(arena, in, all, out, &last, was_export);
             continue;
         }
         t = ec_lex_next(&L);
     }
     ec_diag_free(&scratch);
+}
+
+int ec_prescan(ec_Arena *arena, ec_Interns *interns, const char *file, const char *src,
+               size_t len, ec_Prescan *out) {
+    ScanOut so;
+    memset(&so, 0, sizeof so);
+    memset(out, 0, sizeof *out);
+    scan_top(arena, interns, file, src, len, NULL, &so);
+    if (so.err) arena->oom = 1;
+    out->nimports = so.imports.count;
+    if (so.imports.count)
+        out->imports = (ec_ImportRef *)ec_arena_dup(arena, so.imports.items,
+                                                    so.imports.count * sizeof *so.imports.items);
+    out->ntypes = so.types.count;
+    if (so.types.count)
+        out->types = (const char **)ec_arena_dup(arena, (void *)so.types.items,
+                                                 so.types.count * sizeof *so.types.items);
+    EC_VEC_FREE(arena->A, &so.imports);
+    EC_VEC_FREE(arena->A, &so.types);
+    return arena->oom ? -1 : 0;
 }
 
 /* ---- types -------------------------------------------------------------------- */
@@ -1404,6 +1463,7 @@ static ec_Decl *new_decl(Parser *P, ec_DeclKind k, ec_Pos start, int is_export) 
     if (d) {
         d->file = P->file;
         d->host_index = -1;
+        d->unit = -1;
     }
     if (!d) return NULL;
     d->kind = k;
@@ -1693,7 +1753,8 @@ static int parse_top_decl(Parser *P, DeclVec *out) {
 }
 
 int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const char *file,
-             const char *src, size_t len, const ec_Ast *prelude, ec_Ast *out) {
+             const char *src, size_t len, const ec_Ast *prelude, const char *const *types,
+             size_t ntypes, ec_Ast *out) {
     Parser P;
     DeclVec decls = {NULL, 0, 0};
 
@@ -1705,9 +1766,8 @@ int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const cha
     P.file = file;
     ec_ptrmap_init(&P.typenames, P.A);
 
+    memset(out, 0, sizeof *out);
     out->file = file;
-    out->decls = NULL;
-    out->ndecls = 0;
 
     {
         /* Built-in struct types are ordinary type names. */
@@ -1728,7 +1788,13 @@ int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const cha
                 arena->oom = 1;
         }
     }
-    prescan_typenames(&P, src, len);
+    {
+        /* Types exported by the imported files. */
+        size_t i;
+        for (i = 0; i < ntypes; i++)
+            if (ec_ptrmap_put(&P.typenames, types[i], (void *)types[i]) != 0) arena->oom = 1;
+    }
+    scan_top(arena, interns, file, src, len, &P.typenames, NULL);
 
     ec_lex_init(&P.lex, file, src, len, diags);
     P.next = lex_skip_errors(&P);

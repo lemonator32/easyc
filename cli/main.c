@@ -21,8 +21,12 @@ enum {
     EXIT_SOFTWARE = 70  /* uncaught EasyC error or internal failure */
 };
 
+#define MAX_SEARCH_PATHS 64
+
 typedef struct Options {
     const char *file;
+    const char *search[MAX_SEARCH_PATHS]; /* -I */
+    size_t      nsearch;
     size_t      mem_limit;
     uint64_t    max_instructions;
     int         color; /* -1 = auto */
@@ -36,6 +40,7 @@ static void usage(FILE *f) {
           "       easyc --version | --help\n"
           "\n"
           "options:\n"
+          "  -I DIR                  also look for imported files in DIR (repeatable)\n"
           "  --mem-limit=SIZE        cap interpreter memory (e.g. 64M; suffixes K, M, G)\n"
           "  --max-instructions=N    cap executed instructions\n"
           "  --color, --no-color     force or disable colored diagnostics\n",
@@ -81,10 +86,22 @@ static int parse_options(int argc, char **argv, Options *o) {
     o->mem_limit = 0;
     o->max_instructions = 0;
     o->color = -1;
+    o->nsearch = 0;
 
     for (i = 0; i < argc; i++) {
         const char *a = argv[i];
-        if (strncmp(a, "--mem-limit=", 12) == 0) {
+        if (strncmp(a, "-I", 2) == 0) {
+            const char *dir = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!dir || !dir[0]) {
+                fputs("easyc: -I needs a directory\n", stderr);
+                return -1;
+            }
+            if (o->nsearch == MAX_SEARCH_PATHS) {
+                fputs("easyc: too many -I directories\n", stderr);
+                return -1;
+            }
+            o->search[o->nsearch++] = dir;
+        } else if (strncmp(a, "--mem-limit=", 12) == 0) {
             if (parse_size(a + 12, &o->mem_limit) != 0) {
                 fprintf(stderr, "easyc: invalid --mem-limit value '%s'\n", a + 12);
                 return -1;
@@ -112,14 +129,44 @@ static int parse_options(int argc, char **argv, Options *o) {
     return i;
 }
 
-static void print_diagnostics(ec_State *S, const char *src, size_t len, int color) {
+static int read_source(void *ud, const char *path, char **data, size_t *len) {
+    (void)ud;
+    return ec_host_read_file(path, data, len);
+}
+
+static void free_source(void *ud, char *data, size_t len) {
+    (void)ud;
+    (void)len;
+    free(data);
+}
+
+/* Print diagnostics with source snippets: `src` is the main file's; other
+ * files (imports) are read again as needed. */
+static void print_diagnostics(ec_State *S, const char *file, const char *main_src,
+                              size_t main_len, int color) {
     char stack_buf[1024];
     size_t n = 0, i;
     unsigned flags = color ? EC_FORMAT_COLOR : 0u;
     const ec_Diagnostic *d = ec_diagnostics(S, &n);
+    char *other = NULL;       /* source of other_file */
+    size_t other_len = 0;
+    const char *other_file = NULL;
 
     for (i = 0; i < n; i++) {
-        size_t need = ec_diagnostic_format(&d[i], src, len, flags, stack_buf, sizeof stack_buf);
+        const char *src = main_src;
+        size_t len = main_len, need;
+        if (d[i].file && strcmp(d[i].file, file) != 0) {
+            if (!other_file || strcmp(other_file, d[i].file) != 0) {
+                free(other);
+                other = NULL;
+                other_len = 0;
+                other_file = d[i].file;
+                if (ec_host_read_file(other_file, &other, &other_len) != 0) other = NULL;
+            }
+            src = other;
+            len = other ? other_len : 0;
+        }
+        need = ec_diagnostic_format(&d[i], src, len, flags, stack_buf, sizeof stack_buf);
         if (need < sizeof stack_buf) {
             fwrite(stack_buf, 1, need, stderr);
         } else {
@@ -134,6 +181,7 @@ static void print_diagnostics(ec_State *S, const char *src, size_t len, int colo
             }
         }
     }
+    free(other);
     ec_clear_diagnostics(S);
 }
 
@@ -169,6 +217,10 @@ static int cmd_load(int argc, char **argv, int run) {
     cfg.instruction_limit = o.max_instructions;
     cfg.out = ec_host_write_stdout;
     cfg.err = ec_host_write_stderr;
+    cfg.read_file = read_source;
+    cfg.free_file = free_source;
+    cfg.search_paths = o.search;
+    cfg.nsearch_paths = o.nsearch;
 
     S = ec_new(&cfg);
     if (!S) {
@@ -202,7 +254,7 @@ static int cmd_load(int argc, char **argv, int run) {
     color = o.color >= 0 ? o.color : ec_term_stderr_color();
 
     st = ec_load(S, o.file, src, len, &m);
-    print_diagnostics(S, src, len, color);
+    print_diagnostics(S, o.file, src, len, color);
 
     if (st != EC_OK) {
         rc = (st == EC_ERR_LOAD) ? EXIT_DATAERR : EXIT_SOFTWARE;
@@ -223,10 +275,10 @@ static int cmd_load(int argc, char **argv, int run) {
             size_t i;
             for (i = 0; i < n; i++)
                 if (d[i].line != 0) reported = 1;
-            if (!reported) print_diagnostics(S, src, len, color);
+            if (!reported) print_diagnostics(S, o.file, src, len, color);
             ec_clear_diagnostics(S);
         } else {
-            print_diagnostics(S, src, len, color);
+            print_diagnostics(S, o.file, src, len, color);
         }
         if (st == EC_OK) {
             rc = code;

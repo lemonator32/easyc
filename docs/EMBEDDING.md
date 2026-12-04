@@ -71,6 +71,47 @@ function and every use of a host type, so a script that misuses the host's
 interface never runs. `ec_diagnostic_format` renders a diagnostic as
 `file:line:col: error: ...` with an optional source snippet.
 
+### Imports
+
+A script can `import "path";` other files (spec §9). Imported files are read
+through the same `cfg.read_file` callback, so they come from wherever your
+scripts come from. Without a `read_file` callback, imports fail with a
+diagnostic.
+
+An import path gets `.ec` added when its last component has no extension.
+It is looked for next to the importing file first, then in each directory of
+`cfg.search_paths`:
+
+```c
+static const char *const dirs[] = {"scripts/lib", "mods/shared"};
+cfg.search_paths = dirs;   /* copied by ec_new */
+cfg.nsearch_paths = 2;
+```
+
+For `import "util";` in `scripts/robot.ec`, EasyC asks `read_file` for
+`scripts/util.ec`, then `scripts/lib/util.ec`, then `mods/shared/util.ec`.
+Candidate paths are joined with `/` and normalized lexically (`.` and `x/..`
+are removed, `\` becomes `/`), but symbolic links are not resolved. The
+normalized path is the file's identifier: it is what `read_file` receives
+and what diagnostics name. A `read_file` that serves a virtual file system
+(an archive, embedded data) sees only these paths, and can refuse any of
+them.
+
+**Each file loads once per state.** A file imported by several scripts, in
+the same `ec_load` or in later ones, is read and compiled once. Every
+importer shares its exports and its global variables, and its global
+initializers run once, before those of the files that import it. A file
+that is already loaded is not read again (later loads check its declarations
+from a copy of its source that the state keeps). `ec_load` and
+`ec_load_file` always compile the source they are given as a new module,
+even when a file with the same name is already loaded.
+
+The returned module is the one for the source you passed. `ec_call` finds
+the functions that this file exports. Imported files belong to the state,
+and their initializers run on the first call into any module that imports
+them. If an initializer fails, the files whose initializers did not finish
+run them again on the next call.
+
 ## What the host provides
 
 A host extends the language for its scripts with four kinds of
@@ -404,7 +445,8 @@ This is how EasyC is designed to be contained, and what it does not do.
 **No ambient authority.** A script can only affect the world through the
 host. The language and its standard library have no file, network, process,
 clock or environment access; `print` writes to `cfg.out`, which the host
-controls (or discards); `ec_load_file` reads only through `cfg.read_file`.
+controls (or discards); `ec_load_file` and `import` read only through
+`cfg.read_file`.
 Everything else a script can do is a native function the host chose to
 register.
 

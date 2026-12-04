@@ -86,7 +86,8 @@ set(EC_LIB_SOURCES
     src/vm/stdlib.c
     src/vm/vm.c
     src/api/easyc.c
-    src/api/embed.c)
+    src/api/embed.c
+    src/api/load.c)
 
 # The runtime uses <math.h>; some platforms keep it in a separate libm.
 include(CheckLibraryExists)
@@ -213,6 +214,8 @@ if(EC_BUILD_TESTS)
     ec_configure_executable(ec_lang_runner)
 
     file(GLOB_RECURSE EC_LANG_TESTS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/lang/*.ec)
+    # Files in directories named _* are imported by tests, not tests themselves.
+    list(FILTER EC_LANG_TESTS EXCLUDE REGEX "/_[^/]*/")
     foreach(test_file IN LISTS EC_LANG_TESTS)
         file(RELATIVE_PATH test_rel ${PROJECT_SOURCE_DIR}/tests/lang ${test_file})
         add_test(NAME lang/${test_rel} COMMAND ec_lang_runner ${test_file})
@@ -252,6 +255,21 @@ if(EC_BUILD_TESTS)
 
         add_test(NAME cli/host-constants COMMAND easyc_cli ${PROJECT_SOURCE_DIR}/tests/cli/host_constants.ec)
         set_tests_properties(cli/host-constants PROPERTIES PASS_REGULAR_EXPRESSION "^platforms: 1")
+
+        # -I adds a directory to search for imported files.
+        add_test(NAME cli/imports
+            COMMAND easyc_cli run -I ${PROJECT_SOURCE_DIR}/tests/cli/_inc ${PROJECT_SOURCE_DIR}/tests/cli/imports.ec)
+        set_tests_properties(cli/imports PROPERTIES
+            PASS_REGULAR_EXPRESSION "^Hello, CLI, from an imported file!")
+        add_test(NAME cli/imports-not-found COMMAND easyc_cli check ${PROJECT_SOURCE_DIR}/tests/cli/imports.ec)
+        set_tests_properties(cli/imports-not-found PROPERTIES
+            PASS_REGULAR_EXPRESSION "imports\\.ec:2:8: error: cannot find imported file 'greeting'")
+
+        # Errors in an imported file show that file's source.
+        add_test(NAME cli/import-error
+            COMMAND easyc_cli check --no-color ${PROJECT_SOURCE_DIR}/tests/cli/import_error.ec)
+        set_tests_properties(cli/import-error PROPERTIES
+            PASS_REGULAR_EXPRESSION "bad_lib\\.ec:2:12: error: undeclared identifier 'missing_name'\n.*return missing_name;")
 
         add_test(NAME cli/instruction-limit
             COMMAND easyc_cli run --max-instructions=1000 ${PROJECT_SOURCE_DIR}/tests/cli/forever.ec)

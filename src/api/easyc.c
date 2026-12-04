@@ -68,6 +68,24 @@ ec_State *ec_new(const ec_Config *user) {
     S->free_file = cfg.free_file;
     S->file_ud = cfg.file_ud;
     S->interrupted = 0;
+    if (cfg.nsearch_paths) {
+        size_t i;
+        S->search_paths = (char **)ec_mem_alloc(&S->alloc, cfg.nsearch_paths * sizeof(char *));
+        if (!S->search_paths || !cfg.search_paths) {
+            ec_free(S);
+            return NULL;
+        }
+        memset(S->search_paths, 0, cfg.nsearch_paths * sizeof(char *));
+        S->nsearch_paths = cfg.nsearch_paths;
+        for (i = 0; i < cfg.nsearch_paths; i++) {
+            S->search_paths[i] =
+                ec_mem_strdup(&S->alloc, cfg.search_paths[i] ? cfg.search_paths[i] : ".");
+            if (!S->search_paths[i]) {
+                ec_free(S);
+                return NULL;
+            }
+        }
+    }
     return S;
 }
 
@@ -81,6 +99,11 @@ void ec_free(ec_State *S) {
     }
     ec_heap_free_all(S);
     ec_embed_free(S);
+    if (S->search_paths) {
+        size_t i;
+        for (i = 0; i < S->nsearch_paths; i++) ec_mem_free_str(&S->alloc, S->search_paths[i]);
+        ec_mem_free(&S->alloc, S->search_paths, S->nsearch_paths * sizeof(char *));
+    }
     ec_vm_free(S);
     ec_diag_free(&S->diags);
     A = S->alloc; /* S lives inside its own allocator; copy before freeing */
@@ -155,66 +178,6 @@ size_t ec_diagnostic_format(const ec_Diagnostic *d, const char *src, size_t src_
         return 0;
     }
     return ec_diag_format(d, src, src_len, flags, buf, buf_size);
-}
-
-ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec_Module **out) {
-    ec_Arena arena;
-    ec_Interns interns;
-    ec_Ast ast;
-    ec_Ast prelude;
-    ec_Module *m = NULL;
-    ec_Status st = EC_OK;
-    size_t errors_before;
-
-    if (out) *out = NULL;
-    if (!S || (!src && len)) return EC_ERR_ARG;
-    if (!name) name = "<input>";
-    if (!src) src = "";
-
-    errors_before = S->diags.error_count;
-    S->alloc.limit_hit = 0;
-    ec_arena_init(&arena, &S->alloc);
-    ec_interns_init(&interns, &arena);
-
-    /* The host's declarations (types, constants, native functions) come
-     * first, as if the script began with them. */
-    if (ec_parse_host_decls(S, &arena, &interns, &prelude) == 0 && !arena.oom &&
-        ec_parse(&arena, &interns, &S->diags, name, src, len, &prelude, &ast) == 0 &&
-        !arena.oom) {
-        if (prelude.ndecls) {
-            ec_Decl **all = (ec_Decl **)ec_arena_alloc(
-                &arena, (prelude.ndecls + ast.ndecls) * sizeof *all);
-            if (all) {
-                memcpy(all, prelude.decls, prelude.ndecls * sizeof *all);
-                if (ast.ndecls) memcpy(all + prelude.ndecls, ast.decls, ast.ndecls * sizeof *all);
-                ast.decls = all;
-                ast.ndecls += prelude.ndecls;
-            }
-        }
-        if (!arena.oom && ec_check(&arena, &interns, &S->diags, &ast) == 0 && !arena.oom) {
-            if (ec_compile(S, &ast, &m) != 0) m = NULL;
-        }
-    }
-    if (arena.oom || (!m && S->alloc.limit_hit)) {
-        st = EC_ERR_MEMORY;
-    } else if (!m || S->diags.error_count > errors_before) {
-        st = EC_ERR_LOAD;
-    }
-
-    ec_interns_free(&interns);
-    ec_arena_free(&arena);
-
-    if (st != EC_OK) {
-        if (m) ec_module_free(S, m);
-        if (st == EC_ERR_MEMORY)
-            ec_diag_add(&S->diags, EC_SEV_ERROR, name, 0, 0, 0, 0,
-                        "out of memory while loading (memory limit exceeded)");
-        return st;
-    }
-    m->next = S->modules;
-    S->modules = m;
-    if (out) *out = m;
-    return EC_OK;
 }
 
 ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code) {

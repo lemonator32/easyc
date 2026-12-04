@@ -837,6 +837,126 @@ EC_TEST(api_load_file) {
     ec_free(S);
 }
 
+/* Imports go through read_file: next to the importing file, then the search
+ * paths. */
+EC_TEST(api_imports_virtual_files) {
+    static const FakeFile files[] = {
+        {"game/main.ec", "import \"util\";\nimport \"shapes/box\";\n"
+                         "int main() { return twice(box_area(Box{ .w = 2, .h = 3 })); }\n"},
+        {"lib/util.ec", "export int twice(int v) { return v * 2; }\n"},
+        {"game/shapes/box.ec", "export struct Box { int w; int h; };\n"
+                               "export int box_area(Box b) { return b.w * b.h; }\n"},
+        {"game/bad.ec", "import \"nowhere\";\nint main() { return 0; }\n"},
+        {NULL, NULL}};
+    static const char *const search[] = {"lib"};
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *m = NULL;
+    int code = 0;
+    ec_config_init(&cfg);
+    cfg.read_file = fake_read;
+    cfg.free_file = fake_free;
+    cfg.file_ud = (void *)files;
+    cfg.search_paths = search;
+    cfg.nsearch_paths = 1;
+    fake_frees = 0;
+    S = ec_new(&cfg);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load_file(S, "game/main.ec", &m), EC_OK);
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 12);
+    EC_CHECK_EQ_I(fake_frees, 3);
+
+    EC_CHECK_EQ_I(ec_load_file(S, "game/bad.ec", &m), EC_ERR_LOAD);
+    EC_CHECK(has_diag(S, "cannot find imported file 'nowhere' (looked for 'game/nowhere.ec', "
+                         "'lib/nowhere.ec')"));
+    ec_free(S);
+
+    /* Without read_file, imports fail clearly. */
+    S = ec_new(NULL);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "x.ec", "import \"y\";\n", 11, &m), EC_ERR_LOAD);
+    EC_CHECK(has_diag(S, "cannot import 'y': no read_file callback is configured"));
+    ec_free(S);
+}
+
+/* A file imported by several loads is loaded once: its globals are shared,
+ * its initializers run once, and the host can call exports of any loaded
+ * file through the module that exports them. */
+EC_TEST(api_imports_shared_between_loads) {
+    static const FakeFile files[] = {
+        {"counter.ec", "export int count = 0;\n"
+                       "export int bump() { count++; return count; }\n"},
+        {NULL, NULL}};
+    const char *a = "import \"counter\";\nexport int a_bump() { return bump(); }\n";
+    const char *b = "import \"counter\";\nexport int b_count() { return count; }\n"
+                    "export int b_bump() { return bump(); }\n";
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *ma = NULL, *mb = NULL;
+    ec_config_init(&cfg);
+    cfg.read_file = fake_read;
+    cfg.free_file = fake_free;
+    cfg.file_ud = (void *)files;
+    fake_frees = 0;
+    S = ec_new(&cfg);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "a.ec", a, strlen(a), &ma), EC_OK);
+    EC_CHECK_EQ_I(ec_call(S, ma, "a_bump", 0), EC_OK);
+    EC_CHECK_EQ_I(ec_call(S, ma, "a_bump", 0), EC_OK);
+    ec_pop(S, 2);
+    /* counter.ec is not read again: b.ec uses the loaded module. */
+    EC_CHECK_EQ_I(ec_load(S, "b.ec", b, strlen(b), &mb), EC_OK);
+    EC_CHECK_EQ_I(fake_frees, 1);
+    EC_CHECK_EQ_I(ec_call(S, mb, "b_count", 0), EC_OK);
+    EC_CHECK_EQ_I(ec_to_int(S, -1), 2);
+    EC_CHECK_EQ_I(ec_call(S, mb, "b_bump", 0), EC_OK);
+    EC_CHECK_EQ_I(ec_to_int(S, -1), 3);
+    EC_CHECK_EQ_I(ec_call(S, ma, "a_bump", 0), EC_OK);
+    EC_CHECK_EQ_I(ec_to_int(S, -1), 4);
+    ec_pop(S, 3);
+    ec_collect_garbage(S);
+    EC_CHECK_EQ_I(ec_call(S, mb, "b_count", 0), EC_OK);
+    EC_CHECK_EQ_I(ec_to_int(S, -1), 4);
+    ec_free(S);
+}
+
+/* A failed initializer runs again on the next call, imported files too. */
+static int attempts;
+static ec_Status nat_attempt(ec_State *S, void *ud) {
+    (void)ud;
+    return ec_push_int(S, ++attempts);
+}
+
+EC_TEST(api_imports_failed_init_retries) {
+    static const FakeFile files[] = {
+        {"cfg.ec", "export int ready = check();\n"
+                   "int check() { int n = attempt(); if (n < 2) throw error{ \"not yet\", 1 };"
+                   " return n; }\n"},
+        {NULL, NULL}};
+    const char *src = "import \"cfg\";\nint mine = ready * 10;\n"
+                      "export int get() { return mine + attempt(); }\n";
+    ec_Config cfg;
+    ec_State *S;
+    ec_Module *m = NULL;
+    ec_config_init(&cfg);
+    cfg.read_file = fake_read;
+    cfg.free_file = fake_free;
+    cfg.file_ud = (void *)files;
+    attempts = 0;
+    S = ec_new(&cfg);
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_register_native(S, "int attempt()", nat_attempt, NULL), EC_OK);
+    EC_CHECK_EQ_I(ec_load(S, "main.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_EQ_I(ec_call(S, m, "get", 0), EC_ERR_RUNTIME);
+    EC_CHECK(has_diag(S, "not yet"));
+    EC_CHECK_EQ_I(ec_call(S, m, "get", 0), EC_OK);
+    EC_CHECK_EQ_I(ec_to_int(S, -1), 23);
+    EC_CHECK_EQ_I(ec_call(S, m, "get", 0), EC_OK); /* initializers ran once */
+    EC_CHECK_EQ_I(ec_to_int(S, -1), 24);
+    ec_free(S);
+}
+
 EC_TEST(api_value_stack) {
     ec_State *S = ec_new(NULL);
     size_t len = 0;
@@ -939,6 +1059,9 @@ static const ectest_case cases[] = {
     {"api_call_exported", api_call_exported},
     {"api_call_runtime_error", api_call_runtime_error},
     {"api_load_file", api_load_file},
+    {"api_imports_virtual_files", api_imports_virtual_files},
+    {"api_imports_shared_between_loads", api_imports_shared_between_loads},
+    {"api_imports_failed_init_retries", api_imports_failed_init_retries},
     {"api_value_stack", api_value_stack},
     {"api_native_strings_and_gc", api_native_strings_and_gc},
 };

@@ -81,6 +81,11 @@ struct ec_Sym {
     int         state;    /* globals: 0 = unresolved, 1 = in progress, 2 = done */
     int         from_host; /* declared by the host application */
     int         host;     /* SYM_FUNC: 1 + index of a native function registered by the host */
+    int         unit;     /* top-level names: the file that declares it (-1: host, built-in) */
+    int         exported; /* top-level names: marked `export` */
+    /* A name exported by two imported files: a placeholder that reports the
+     * ambiguity when used (sema/check.c). */
+    const struct ec_Sym *ambig_a, *ambig_b;
     /* SYM_FUNC */
     ec_Type   **params;
     size_t      nparams;

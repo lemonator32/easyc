@@ -563,7 +563,8 @@ int ec_parse_host_decls(ec_State *S, ec_Arena *arena, ec_Interns *interns, ec_As
     for (i = 0; i < S->hostdecls.count && ok; i++) {
         const ec_HostDecl *hd = &S->hostdecls.items[i];
         ec_Ast part;
-        if (ec_parse(arena, interns, &S->diags, hd->file, hd->src, hd->len, out, &part) != 0 ||
+        if (ec_parse(arena, interns, &S->diags, hd->file, hd->src, hd->len, out, NULL, 0,
+                     &part) != 0 ||
             arena->oom) {
             ok = 0;
             break;
@@ -646,7 +647,7 @@ static ec_Status hc_begin(ec_State *S, HostCheck *hc, int kind, int32_t index, c
             if (hc->ast.decls[i]->file != hd.file) n++;
         hc->first = n;
         hc->ast.file = hd.file;
-        if (ec_check(&hc->arena, &hc->interns, &S->diags, &hc->ast) != 0 || hc->arena.oom)
+        if (ec_check(&hc->arena, &hc->interns, &S->diags, &hc->ast, NULL, 0) != 0 || hc->arena.oom)
             st = hc->arena.oom ? EC_ERR_MEMORY : EC_ERR_ARG;
     }
     if (st == EC_OK && S->diags.error_count > hc->errors) st = EC_ERR_ARG;

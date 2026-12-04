@@ -6,6 +6,12 @@
  *   2. resolve struct layouts, enums, typedefs and function signatures
  *   3. check global initializers (textual order) and function bodies
  *
+ * Modules (spec 9): every file of a load is checked together, each with its
+ * own top-level scope. A name resolves to a local, then the file's own
+ * declarations, then the host's, then the exports of the files it imports,
+ * then the built-ins. Declarations resolved on demand (types, `auto`
+ * globals, constants) are resolved in the scope of the file declaring them.
+ *
  * Globals whose type or value is needed early (`auto` globals, constants used
  * in array sizes, enum members) are resolved on demand, with cycle detection.
  */
@@ -53,18 +59,27 @@ typedef struct JumpRec {
     size_t          depth;
 } JumpRec;
 
+/* A file of the load and its top-level scope. */
+typedef struct Unit {
+    ec_Ast   *ast;
+    ec_PtrMap own;      /* its own top-level names */
+    ec_PtrMap imported; /* exports of the files it imports (ambiguous names: placeholders) */
+} Unit;
+
 typedef struct Checker {
     ec_Arena    *arena;
     ec_Alloc    *A;
     ec_Interns  *in;
     ec_DiagList *diags;
     const char  *file;
-    ec_Ast      *ast;
 
     ec_Type     *ty;      /* builtin types, indexed by kind (arena: outlive the checker) */
     ec_Type     *error_ty;    /* struct error */
     ec_Type     *sb_ty;       /* struct StringBuilder */
-    ec_PtrMap    globals;     /* interned name -> ec_Sym */
+    ec_PtrMap    host;        /* the host's declarations: interned name -> ec_Sym */
+    Unit        *units;
+    size_t       nunits;
+    Unit        *unit;        /* the file being checked (NULL: host declarations) */
     ec_PtrMap    builtins;    /* built-in functions, types and constants (hidden by globals) */
 
     EC_VEC(LocalEntry) locals;
@@ -115,7 +130,29 @@ static void note_at(Checker *C, ec_Span sp, const char *fmt, ...) {
 
 /* The file a declaration came from (host declarations have their own). */
 static const char *decl_file(const Checker *C, const ec_Decl *d) {
-    return d && d->file ? d->file : C->ast->file;
+    return d && d->file ? d->file : C->file;
+}
+
+/* Switch to the scope of the file declaring d, to resolve it on demand. */
+typedef struct Saved {
+    Unit       *unit;
+    const char *file;
+} Saved;
+
+static Saved enter_decl(Checker *C, const ec_Decl *d) {
+    Saved sv;
+    sv.unit = C->unit;
+    sv.file = C->file;
+    if (d) {
+        C->unit = d->unit >= 0 && (size_t)d->unit < C->nunits ? &C->units[d->unit] : NULL;
+        C->file = decl_file(C, d);
+    }
+    return sv;
+}
+
+static void leave_decl(Checker *C, Saved sv) {
+    C->unit = sv.unit;
+    C->file = sv.file;
 }
 
 typedef struct TN {
@@ -206,6 +243,7 @@ static ec_Sym *new_sym(Checker *C, ec_SymKind k, const char *name, ec_Span sp) {
     s->span = sp;
     s->slot = -1;
     s->index = -1;
+    s->unit = -1;
     return s;
 }
 
@@ -354,10 +392,30 @@ static ec_Sym *lookup_local(Checker *C, const char *name) {
     return NULL;
 }
 
+/* A top-level name visible in the current file (not built-ins). */
+static ec_Sym *lookup_global(Checker *C, const char *name) {
+    ec_Sym *s = C->unit ? (ec_Sym *)ec_ptrmap_get(&C->unit->own, name) : NULL;
+    if (!s) s = (ec_Sym *)ec_ptrmap_get(&C->host, name);
+    if (!s && C->unit) s = (ec_Sym *)ec_ptrmap_get(&C->unit->imported, name);
+    return s;
+}
+
 static ec_Sym *lookup(Checker *C, const char *name) {
     ec_Sym *s = lookup_local(C, name);
-    if (!s) s = (ec_Sym *)ec_ptrmap_get(&C->globals, name);
+    if (!s) s = lookup_global(C, name);
     return s ? s : (ec_Sym *)ec_ptrmap_get(&C->builtins, name);
+}
+
+static const char *unit_file(const Checker *C, const ec_Sym *s) {
+    return s->unit >= 0 && (size_t)s->unit < C->nunits ? C->units[s->unit].ast->file : "?";
+}
+
+/* Using a name that two imported files export. */
+static void report_ambiguous(Checker *C, ec_Span sp, const ec_Sym *s) {
+    error_at(C, sp,
+             "'%s' is ambiguous: it is exported by both '%s' and '%s' (declare it in this file "
+             "to choose, or rename one)",
+             s->name, unit_file(C, s->ambig_a), unit_file(C, s->ambig_b));
 }
 
 static void declare_local(Checker *C, ec_Sym *s) {
@@ -416,11 +474,21 @@ static const char *suggest_name(Checker *C, const char *name, int want_types) {
         for (i = 0; i < C->locals.count; i++)
             consider(name, C->locals.items[i].name, &best, &best_d);
     }
-    for (i = 0; i < C->globals.cap; i++) {
-        const ec_Sym *s = (const ec_Sym *)C->globals.vals[i];
-        if (!C->globals.keys[i]) continue;
-        if (want_types != (s->kind == SYM_TYPE)) continue;
-        consider(name, s->name, &best, &best_d);
+    {
+        const ec_PtrMap *maps[3];
+        size_t m;
+        maps[0] = &C->host;
+        maps[1] = C->unit ? &C->unit->own : NULL;
+        maps[2] = C->unit ? &C->unit->imported : NULL;
+        for (m = 0; m < 3; m++) {
+            if (!maps[m]) continue;
+            for (i = 0; i < maps[m]->cap; i++) {
+                const ec_Sym *s = (const ec_Sym *)maps[m]->vals[i];
+                if (!maps[m]->keys[i]) continue;
+                if (want_types != (s->kind == SYM_TYPE)) continue;
+                consider(name, s->name, &best, &best_d);
+            }
+        }
     }
     for (i = 0; i < C->builtins.cap; i++) {
         const ec_Sym *s = (const ec_Sym *)C->builtins.vals[i];
@@ -805,8 +873,12 @@ static ec_Type *make_type(Checker *C, ec_TypeKind k) {
 }
 
 static ec_Type *lookup_type_name(Checker *C, const char *name, ec_Span sp) {
-    ec_Sym *s = (ec_Sym *)ec_ptrmap_get(&C->globals, name);
+    ec_Sym *s = lookup_global(C, name);
     if (!s) s = (ec_Sym *)ec_ptrmap_get(&C->builtins, name);
+    if (s && s->ambig_a) {
+        report_ambiguous(C, sp, s);
+        return err_ty(C);
+    }
     if (!s || s->kind != SYM_TYPE) {
         const char *sug = suggest_name(C, name, 1);
         if (sug) error_at(C, sp, "unknown type '%s'; did you mean '%s'?", name, sug);
@@ -969,12 +1041,14 @@ static ec_Type *resolve_te(Checker *C, ec_TypeExpr *te) {
 static ec_Type *resolve_typedef(Checker *C, ec_Sym *s) {
     const ec_Decl *d = s->decl;
     ec_Type *t;
+    Saved sv;
     if (s->type) return s->type;
     if (s->state == 1) {
         error_at(C, s->span, "typedef '%s' refers to itself", s->name);
         return s->type = err_ty(C);
     }
     s->state = 1;
+    sv = enter_decl(C, d);
     if (d->u.typedef_.te->base == TK_KW_AUTO) {
         error_at(C, d->u.typedef_.te->span, "'auto' cannot be used in a typedef");
         t = err_ty(C);
@@ -985,6 +1059,7 @@ static ec_Type *resolve_typedef(Checker *C, ec_Sym *s) {
         error_at(C, d->u.typedef_.te->span, "cannot typedef 'void'");
         t = err_ty(C);
     }
+    leave_decl(C, sv);
     s->state = 2;
     s->type = t ? t : err_ty(C);
     return s->type;
@@ -993,11 +1068,11 @@ static ec_Type *resolve_typedef(Checker *C, ec_Sym *s) {
 static void resolve_struct_in(Checker *C, ec_Type *t);
 
 static void resolve_struct(Checker *C, ec_Type *t) {
-    const char *file = C->file;
+    Saved sv;
     if (t->state == 2) return;
-    C->file = decl_file(C, t->decl);
+    sv = enter_decl(C, t->decl);
     resolve_struct_in(C, t);
-    C->file = file;
+    leave_decl(C, sv);
 }
 
 static void resolve_struct_in(Checker *C, ec_Type *t) {
@@ -1074,9 +1149,11 @@ static void resolve_enum(Checker *C, ec_Type *t) {
     const ec_Decl *d = t->decl;
     int64_t next = 0;
     size_t i;
+    Saved sv;
     if (t->state == 2) return;
     if (t->state == 1) return; /* member values refer to each other; reported below */
     t->state = 1;
+    sv = enter_decl(C, d);
     for (i = 0; i < t->nmembers; i++) {
         ec_Sym *m = t->members[i];
         ec_EnumItem *it = &((ec_Decl *)d)->u.enum_.items[i];
@@ -1094,6 +1171,7 @@ static void resolve_enum(Checker *C, ec_Type *t) {
         m->state = 2;
         next = v + 1;
     }
+    leave_decl(C, sv);
     t->state = 2;
 }
 
@@ -1119,12 +1197,14 @@ static void resolve_global(Checker *C, ec_Sym *s, ec_Span use) {
         size_t saved_targets = C->targets.count;
         ec_Sym *saved_func = C->cur_func;
         ec_Type *saved_ret = C->cur_ret;
+        Saved sv = enter_decl(C, (const ec_Decl *)s->decl);
         C->locals.count = 0;
         C->scopes.count = 0;
         C->targets.count = 0;
         C->cur_func = NULL;
         C->cur_ret = NULL;
         check_var_init(C, v, s);
+        leave_decl(C, sv);
         C->locals.count = saved_locals;
         C->scopes.count = saved_scopes;
         C->targets.count = saved_targets;
@@ -1772,6 +1852,10 @@ static ec_Type *check_ident(Checker *C, ec_Expr *e) {
         }
         return set_type(e, err_ty(C));
     }
+    if (s->ambig_a) {
+        report_ambiguous(C, e->span, s);
+        return set_type(e, err_ty(C));
+    }
     e->u.ident.sym = s;
     switch (s->kind) {
     case SYM_VAR:
@@ -2168,6 +2252,7 @@ static ec_Type *check_call(Checker *C, ec_Expr *e) {
     size_t i, n = e->u.call.nargs;
 
     s = callee->kind == E_IDENT ? lookup(C, callee->u.ident.name) : NULL;
+    if (s && s->ambig_a) s = NULL; /* check_ident reports it */
     if (!s || (s->kind != SYM_FUNC && s->kind != SYM_BUILTIN)) {
         /* A call through a function pointer. */
         ec_Type *ft;
@@ -3412,8 +3497,11 @@ static int reserved_builtin(const ec_Sym *b) {
 }
 
 static void declare_global(Checker *C, const char *name, ec_Span sp, ec_Sym *s) {
-    ec_Sym *prev = (ec_Sym *)ec_ptrmap_get(&C->globals, name);
+    ec_PtrMap *scope = C->unit ? &C->unit->own : &C->host;
+    ec_Sym *prev = (ec_Sym *)ec_ptrmap_get(scope, name);
     ec_Sym *b = (ec_Sym *)ec_ptrmap_get(&C->builtins, name);
+    if (!prev && C->unit) prev = (ec_Sym *)ec_ptrmap_get(&C->host, name);
+    s->unit = C->unit ? (int)(C->unit - C->units) : -1;
     if (b && reserved_builtin(b)) {
         error_at(C, sp, "'%s' is a built-in %s and cannot be redefined", name,
                  b->kind == SYM_TYPE ? "type" : "function");
@@ -3432,19 +3520,22 @@ static void declare_global(Checker *C, const char *name, ec_Span sp, ec_Sym *s) 
         note_at(C, prev->span, "'%s' was previously declared here", name);
         return;
     }
-    if (ec_ptrmap_put(&C->globals, name, s) != 0) C->arena->oom = 1;
+    if (ec_ptrmap_put(scope, name, s) != 0) C->arena->oom = 1;
 }
 
-static void declare_pass(Checker *C) {
+static void declare_decls(Checker *C, ec_Ast *ast) {
     size_t i, j;
-    for (i = 0; i < C->ast->ndecls; i++) {
-        ec_Decl *d = C->ast->decls[i];
+    for (i = 0; i < ast->ndecls; i++) {
+        ec_Decl *d = ast->decls[i];
         ec_Sym *s;
         C->file = decl_file(C, d);
         switch (d->kind) {
         case D_IMPORT:
-            error_at(C, d->span, "'import' is not supported yet (modules are planned for a later "
-                                 "milestone)");
+            if (!C->unit)
+                error_at(C, d->span, "host declarations cannot import files");
+            else if (d->is_export)
+                error_at(C, d->span, "imports cannot be exported (each file imports what it "
+                                     "uses)");
             continue;
         case D_FUNC:
             s = new_sym(C, SYM_FUNC, d->name, d->name_span);
@@ -3482,6 +3573,7 @@ static void declare_pass(Checker *C) {
                     if (!m) return;
                     m->type = t;
                     m->from_host = d->is_host;
+                    m->exported = d->is_export;
                     it->sym = m;
                     t->members[j] = m;
                     declare_global(C, it->name, it->name_span, m);
@@ -3498,15 +3590,49 @@ static void declare_pass(Checker *C) {
         if (!s) return;
         s->decl = d;
         s->from_host = d->is_host;
+        s->exported = d->is_export;
         d->sym = s;
         declare_global(C, d->name, d->name_span, s);
     }
 }
 
-static void signature_pass(Checker *C) {
+/* The names a file imports: the exports of each file it imports. */
+static void import_names(Checker *C, Unit *u) {
+    size_t i, j, k;
+    for (i = 0; i < u->ast->nimports; i++) {
+        const ec_Ast *from = u->ast->imports[i];
+        const Unit *t = NULL;
+        for (k = 0; k < C->nunits; k++)
+            if (C->units[k].ast == from) t = &C->units[k];
+        if (!t || t == u) continue;
+        for (k = 0; k < i; k++)
+            if (u->ast->imports[k] == from) break;
+        if (k < i) continue; /* imported twice */
+        for (j = 0; j < t->own.cap; j++) {
+            ec_Sym *s = (ec_Sym *)t->own.vals[j];
+            ec_Sym *prev;
+            if (!t->own.keys[j] || !s->exported) continue;
+            prev = (ec_Sym *)ec_ptrmap_get(&u->imported, s->name);
+            if (!prev) {
+                if (ec_ptrmap_put(&u->imported, s->name, s) != 0) C->arena->oom = 1;
+            } else if (prev != s && !prev->ambig_a) {
+                ec_Span none;
+                ec_Sym *amb;
+                memset(&none, 0, sizeof none);
+                amb = new_sym(C, s->kind, s->name, none);
+                if (!amb) return;
+                amb->ambig_a = prev;
+                amb->ambig_b = s;
+                if (ec_ptrmap_put(&u->imported, s->name, amb) != 0) C->arena->oom = 1;
+            }
+        }
+    }
+}
+
+static void signature_decls(Checker *C, ec_Ast *ast) {
     size_t i, j;
-    for (i = 0; i < C->ast->ndecls; i++) {
-        ec_Decl *d = C->ast->decls[i];
+    for (i = 0; i < ast->ndecls; i++) {
+        ec_Decl *d = ast->decls[i];
         ec_Sym *s = d->sym;
         if (!s) continue;
         C->file = decl_file(C, d);
@@ -3601,40 +3727,81 @@ static void check_function(Checker *C, ec_Decl *d) {
     C->cur_ret = NULL;
 }
 
-int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *ast) {
+/* Calls fn(C, ast) for the host declarations and then each file, with the
+ * matching scope current. */
+static void each_ast(Checker *C, ec_Ast *host, void (*fn)(Checker *, ec_Ast *)) {
+    size_t u;
+    if (host) {
+        C->unit = NULL;
+        fn(C, host);
+    }
+    for (u = 0; u < C->nunits; u++) {
+        C->unit = &C->units[u];
+        fn(C, C->units[u].ast);
+    }
+    C->unit = NULL;
+}
+
+static void resolve_globals(Checker *C, ec_Ast *ast) {
+    size_t i;
+    for (i = 0; i < ast->ndecls; i++) {
+        ec_Decl *d = ast->decls[i];
+        C->file = decl_file(C, d);
+        if (d->kind == D_VAR && d->sym) resolve_global(C, d->sym, d->name_span);
+    }
+}
+
+static void check_functions(Checker *C, ec_Ast *ast) {
+    size_t i;
+    if (ast->reused) return; /* compiled by an earlier load: only its declarations matter */
+    for (i = 0; i < ast->ndecls; i++) {
+        ec_Decl *d = ast->decls[i];
+        C->file = decl_file(C, d);
+        if (d->kind == D_FUNC) check_function(C, d);
+    }
+}
+
+int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *host,
+             ec_Ast **files, size_t nfiles) {
     Checker C;
     size_t i;
+    const char *first = nfiles ? files[0]->file : host ? host->file : "<input>";
 
     memset(&C, 0, sizeof C);
     C.arena = arena;
     C.A = arena->A;
     C.in = interns;
     C.diags = diags;
-    C.file = ast->file;
-    C.ast = ast;
+    C.file = first;
     if (!init_builtin_types(&C)) return -1;
-    ec_ptrmap_init(&C.globals, C.A);
+    ec_ptrmap_init(&C.host, C.A);
     ec_ptrmap_init(&C.builtins, C.A);
+    if (nfiles) {
+        C.units = (Unit *)alloc(&C, nfiles * sizeof *C.units);
+        if (!C.units) {
+            ec_ptrmap_free(&C.host);
+            ec_ptrmap_free(&C.builtins);
+            return -1;
+        }
+        C.nunits = nfiles;
+        for (i = 0; i < nfiles; i++) {
+            C.units[i].ast = files[i];
+            ec_ptrmap_init(&C.units[i].own, C.A);
+            ec_ptrmap_init(&C.units[i].imported, C.A);
+        }
+    }
 
     declare_builtins(&C);
-    declare_pass(&C);
-    signature_pass(&C);
-
-    for (i = 0; i < ast->ndecls; i++) {
-        ec_Decl *d = ast->decls[i];
-        C.file = decl_file(&C, d);
-        if (d->kind == D_VAR && d->sym) resolve_global(&C, d->sym, d->name_span);
-    }
-    for (i = 0; i < ast->ndecls; i++) {
-        ec_Decl *d = ast->decls[i];
-        C.file = decl_file(&C, d);
-        if (d->kind == D_FUNC) check_function(&C, d);
-    }
-    C.file = ast->file;
+    each_ast(&C, host, declare_decls);
+    for (i = 0; i < C.nunits; i++) import_names(&C, &C.units[i]);
+    each_ast(&C, host, signature_decls);
+    each_ast(&C, host, resolve_globals);
+    each_ast(&C, host, check_functions);
+    C.file = first;
 
     if (C.vec_err) arena->oom = 1;
     if (C.errors > MAX_ERRORS) {
-        ec_diag_add(diags, EC_SEV_ERROR, ast->file, 0, 0, 0, 0, "too many errors; stopping");
+        ec_diag_add(diags, EC_SEV_ERROR, first, 0, 0, 0, 0, "too many errors; stopping");
     }
     EC_VEC_FREE(C.A, &C.locals);
     EC_VEC_FREE(C.A, &C.scopes);
@@ -3642,7 +3809,11 @@ int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *a
     EC_VEC_FREE(C.A, &C.blocks);
     EC_VEC_FREE(C.A, &C.labels);
     EC_VEC_FREE(C.A, &C.gotos);
-    ec_ptrmap_free(&C.globals);
+    for (i = 0; i < C.nunits; i++) {
+        ec_ptrmap_free(&C.units[i].own);
+        ec_ptrmap_free(&C.units[i].imported);
+    }
+    ec_ptrmap_free(&C.host);
     ec_ptrmap_free(&C.builtins);
     return C.errors ? -1 : 0;
 }

@@ -6,6 +6,10 @@
  *   // expect: TEXT        one line of expected stdout (in order)
  *   // error: L:C TEXT     a load-time error at line L, column C whose message
  *                          contains TEXT (all load errors must be expected)
+ *   // error: F:L:C TEXT   the same, in an imported file whose path ends with F
+ *
+ * Imports are read from disk relative to the test file. Helper files live in
+ * directories whose names start with '_', which CMake does not run as tests.
  *   // throws: TEXT        main ends with an uncaught error containing TEXT
  *   // exit: N             expected return value of main (default 0)
  *   // skip: REASON        skip this test (exit code 77, which CTest reports as skipped)
@@ -62,6 +66,7 @@ static void sink_err(void *ud, const char *data, size_t len) {
 }
 
 typedef struct ExpectedError {
+    const char *file; /* NULL: the test file */
     unsigned    line, col;
     const char *text;
     int         matched;
@@ -114,6 +119,18 @@ static int parse_expectations(char *text, Expectations *E, const char *path) {
                     return -1;
                 }
                 e = &E->errors[E->n_errors];
+                e->file = NULL;
+                if (*v < '0' || *v > '9') {
+                    /* FILE:L:C - cut the file name off at its last ':' before the digits */
+                    char *colon = strchr(v, ':');
+                    if (!colon) {
+                        fprintf(stderr, "%s:%u: malformed error directive\n", path, lineno);
+                        return -1;
+                    }
+                    *colon = '\0';
+                    e->file = v;
+                    v = colon + 1;
+                }
                 if (sscanf(v, "%u:%u%n", &e->line, &e->col, &consumed) != 2) {
                     fprintf(stderr, "%s:%u: malformed error directive (want L:C TEXT)\n", path,
                             lineno);
@@ -140,17 +157,28 @@ static int parse_expectations(char *text, Expectations *E, const char *path) {
     return 0;
 }
 
-static void dump_diagnostics(ec_State *S, const char *src, size_t len) {
+static void dump_diagnostics(ec_State *S, const char *path, const char *src, size_t len) {
     size_t n = 0, i;
     const ec_Diagnostic *d = ec_diagnostics(S, &n);
     for (i = 0; i < n; i++) {
         char buf[2048];
-        ec_diagnostic_format(&d[i], src, len, 0, buf, sizeof buf);
+        int here = !d[i].file || strcmp(d[i].file, path) == 0;
+        ec_diagnostic_format(&d[i], here ? src : NULL, here ? len : 0, 0, buf, sizeof buf);
         fprintf(stderr, "  %s", buf);
     }
 }
 
-static int check_load_errors(ec_State *S, Expectations *E) {
+static int ends_with(const char *s, const char *suffix) {
+    size_t n = strlen(s), m = strlen(suffix);
+    return n >= m && strcmp(s + n - m, suffix) == 0 && (n == m || s[n - m - 1] == '/');
+}
+
+static int same_file(const ExpectedError *e, const ec_Diagnostic *d, const char *path) {
+    if (!e->file) return !d->file || strcmp(d->file, path) == 0;
+    return d->file && ends_with(d->file, e->file);
+}
+
+static int check_load_errors(ec_State *S, Expectations *E, const char *path) {
     size_t n = 0, i, j;
     const ec_Diagnostic *d = ec_diagnostics(S, &n);
     int ok = 1;
@@ -160,25 +188,38 @@ static int check_load_errors(ec_State *S, Expectations *E) {
         if (d[i].severity != EC_SEV_ERROR) continue;
         for (j = 0; j < E->n_errors; j++) {
             ExpectedError *e = &E->errors[j];
-            if (e->line == d[i].line && e->col == d[i].col && strstr(d[i].message, e->text)) {
+            if (e->line == d[i].line && e->col == d[i].col && same_file(e, &d[i], path) &&
+                strstr(d[i].message, e->text)) {
                 e->matched = 1;
                 found = 1;
             }
         }
         if (!found) {
-            fprintf(stderr, "FAIL unexpected error %u:%u: %s\n", (unsigned)d[i].line,
-                    (unsigned)d[i].col, d[i].message);
+            fprintf(stderr, "FAIL unexpected error %s:%u:%u: %s\n", d[i].file ? d[i].file : "",
+                    (unsigned)d[i].line, (unsigned)d[i].col, d[i].message);
             ok = 0;
         }
     }
     for (j = 0; j < E->n_errors; j++) {
         if (!E->errors[j].matched) {
-            fprintf(stderr, "FAIL missing expected error %u:%u: %s\n", E->errors[j].line,
-                    E->errors[j].col, E->errors[j].text);
+            fprintf(stderr, "FAIL missing expected error %s%s%u:%u: %s\n",
+                    E->errors[j].file ? E->errors[j].file : "", E->errors[j].file ? ":" : "",
+                    E->errors[j].line, E->errors[j].col, E->errors[j].text);
             ok = 0;
         }
     }
     return ok;
+}
+
+static int read_file(void *ud, const char *p, char **data, size_t *len) {
+    (void)ud;
+    return ec_host_read_file(p, data, len);
+}
+
+static void free_file(void *ud, char *data, size_t len) {
+    (void)ud;
+    (void)len;
+    free(data);
 }
 
 int main(int argc, char **argv) {
@@ -230,6 +271,8 @@ int main(int argc, char **argv) {
     cfg.out = sink_out;
     cfg.err = sink_err;
     cfg.io_ud = &cap;
+    cfg.read_file = read_file;
+    cfg.free_file = free_file;
     S = ec_new(&cfg);
     if (!S) {
         fputs("lang_runner: ec_new failed\n", stderr);
@@ -244,13 +287,13 @@ int main(int argc, char **argv) {
                     ec_status_name(st));
             ok = 0;
         }
-        if (!check_load_errors(S, E)) {
+        if (!check_load_errors(S, E, path)) {
             ok = 0;
-            dump_diagnostics(S, src, len);
+            dump_diagnostics(S, path, src, len);
         }
     } else if (st != EC_OK) {
         fprintf(stderr, "FAIL ec_load returned %s\n", ec_status_name(st));
-        dump_diagnostics(S, src, len);
+        dump_diagnostics(S, path, src, len);
         ok = 0;
     } else {
         int code = 0;

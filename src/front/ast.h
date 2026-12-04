@@ -240,6 +240,8 @@ typedef struct ec_Decl {
      * ec_register_native index of a native function, or -1. */
     int         is_host;
     int32_t     host_index;
+    int         unit;       /* index of the file in the load (api/load.c); -1 for host
+                               declarations */
     const char *name;
     ec_Span     name_span;
     union {
@@ -266,6 +268,13 @@ typedef struct ec_Ast {
     const char *file;
     ec_Decl   **decls;
     size_t      ndecls;
+    /* Modules (api/load.c): the files this one imports, and whether it was
+     * compiled by an earlier load (then it is checked for its declarations
+     * but not compiled again; `module` is its ec_Module). */
+    struct ec_Ast **imports;
+    size_t          nimports;
+    int             reused;
+    void           *module;
 } ec_Ast;
 
 #endif /* EC_FRONT_AST_H */

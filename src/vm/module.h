@@ -45,13 +45,28 @@ typedef struct ec_EnumInfo {
     uint32_t    count;
 } ec_EnumInfo;
 
+/* Where a module is in running its global initializers (vm/vm.c). */
+enum { EC_INIT_NONE, EC_INIT_QUEUED, EC_INIT_RUNNING, EC_INIT_DONE };
+
+/* The compiled form of one file (spec 9: each file is a module). */
 struct ec_Module {
     struct ec_Module *next;
     ec_Arena          arena;  /* owns everything below except heap objects */
-    const char       *file;
+    const char       *file;   /* its canonical identifier (api/load.c) */
+    char             *src;    /* its source, for checking later loads that import it */
+    size_t            srclen;
 
     ec_Func          *funcs;
     uint32_t          nfuncs;
+    /* Functions its code calls or takes the address of (OP_CALL, OP_LOADF):
+     * its own funcs, in order, then those of the files it imports. */
+    const ec_Func   **fref;
+    uint32_t          nfref;
+    struct ec_Module **gmods;     /* other files whose globals it uses (OP_LDGOBJ) */
+    uint32_t          ngmods;
+    struct ec_Module **deps;      /* the module of each import, in order (may be itself):
+                                     initialized before it */
+    uint32_t          ndeps;
     int32_t           main_index; /* -1 if there is no main */
     int32_t           init_index; /* global initializers */
 
@@ -69,7 +84,9 @@ struct ec_Module {
     ec_Value         *globals;
     uint32_t          nglobals;
     int32_t           globals_layout;
-    int               initialized;
+    uint32_t          host_slots; /* the host's globals come first (api/embed.c) */
+    int               init_state; /* EC_INIT_* */
+    size_t            init_depth; /* frame depth of the run that queued its initializers */
 };
 
 #endif /* EC_VM_MODULE_H */

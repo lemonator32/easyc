@@ -21,6 +21,8 @@
     X(ZINIT, 2)    /* d layout: zero value of a composite that needs initialization */     \
     X(GLD, 3)      /* d g n */                                                             \
     X(GST, 3)      /* g s n */                                                             \
+    X(LDGOBJ, 3)   /* d mod name: d <- the globals object of gmods[mod] (name: for errors) */ \
+    X(INIT, 0)     /* first instruction of a module's global initializers */               \
     X(LDF, 4)      /* d base offr n: d <- frame[base + R[offr]] */                         \
     X(STF, 4)      /* base offr s n */                                                     \
     X(LDG, 4)      /* d g offr n */                                                        \
@@ -41,7 +43,7 @@
     X(TOENUM, 3)   /* d s enum: check an int32 is a member of the enum */                  \
     X(JMP, 1)      /* target */                                                            \
     X(JT, 2) X(JF, 2) /* r target */                                                       \
-    X(CALL, 2)     /* func base */                                                         \
+    X(CALL, 2)     /* func base: call fref[func] */                                        \
     X(RET, 2)      /* s n */                                                               \
     X(TRAP, 1)     /* str: throw an internal error */                                      \
     X(CONCAT, 3)   /* d a b */                                                             \
@@ -65,7 +67,7 @@
     X(SIDXS, 5)    /* offr s idx esz sgn: bounds-check slice s; offr = s.off + idx*esz */  \
     X(SUBSL, 4)    /* d lo hi esz: narrow slice d to [lo:hi] (signed regs, -1 = absent) */ \
     X(DSLICE, 2)   /* d obj: slice over a whole dynamic array */                           \
-    X(LOADF, 2)    /* d func: function pointer */                                          \
+    X(LOADF, 2)    /* d func: function pointer to fref[func] */                            \
     X(CALLI, 2)    /* f base: call through the function pointer in R[f] */                \
     X(THROW, 1)    /* r: raise the error value R[r..r+2] */                                \
     X(NATIVE, 3)   /* fn base d: library function; args at base, result at d (-1 none) */  \

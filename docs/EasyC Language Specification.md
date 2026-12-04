@@ -360,11 +360,11 @@ throw error{ .message = "bad input", .code = 12 };
 There are no namespaces. Each file is a module, and a file's top level is one flat scope.
 
 - Declarations are **private unless marked `export`**: `export int f() {}`, `export struct S {};`, `export typedef int (*Op)(int);`, `export const int X = 1;`.
-- `import "path";` imports all exports of a file into the current file's top-level scope. It may only appear at top level.
+- `import "path";` imports all exports of a file into the current file's top-level scope. It may only appear at top level. Imports are not re-exported: a file sees the exports of the files it imports, not of the files they import, and `export import` is an error.
 - A name declared in the importing file hides an imported name. If two imported files export the same name, using that name is a load-time error that names both files; declaring the name locally resolves it. Use a name prefix (`geo_dist`) to keep related names apart, as C libraries do.
-- Paths must be string literals. They resolve relative to the importing file, then through host-configured search paths, with a default `.ec` extension. The host may replace the loader entirely (for virtual file systems or sandboxing).
+- Paths must be string literals. They resolve relative to the importing file, then through host-configured search paths, with a default `.ec` extension (added when the last path component has no extension). A candidate path is normalized lexically (`.` and `dir/..` components are removed, `\` becomes `/`); the result is the file's canonical identifier. The host may replace the loader entirely (for virtual file systems or sandboxing).
 - **Each file loads once**, keyed by its canonical identifier. Every import of it shares the same exports and global state. Its global initializers run at first load, after the initializers of the files it imports.
-- **Circular imports** are allowed. Declarations are collected before any initializer runs. If an initializer reads a global of a file in the cycle that has not been initialized yet, it throws an `error`.
+- **Circular imports** are allowed. Declarations are collected before any initializer runs. In a cycle, the file reached first through the imports is initialized last. If an initializer reads or writes a global of a file in the cycle that has not been initialized yet, directly or through a function of that file, it throws an `error`. Calling such a function is allowed as long as it does not use its file's globals.
 - The entry function is `int main()` or `int main(string args[])`, invoked only for the entry file. Imported files' `main` functions are never run, and the host may call any exported function.
 - Host-provided constants (`ec_define_const`, 10.2) appear as global `const` values in every file.
 

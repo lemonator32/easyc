@@ -18,10 +18,16 @@
 /* Is `name` a built-in function, type or constant? */
 int ec_check_is_builtin(const char *name);
 
-/* Returns 0 if the module type-checks, -1 if errors were reported.
- * Declarations marked is_host (the host's declarations and native function
- * prototypes, api/embed.c) are checked like the program's own, except that
- * native functions have no body. Diagnostics name each declaration's file. */
-int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *ast);
+/* Check the files of one load together (spec 9), each in its own top-level
+ * scope; `host` (may be NULL) holds the host's declarations and native
+ * function prototypes (api/embed.c), visible in every file and checked like
+ * the program's own, except that native functions have no body. Each file's
+ * `imports` say whose exports it sees, and every declaration's `unit` is the
+ * index of its file in `files`. Files marked `reused` were compiled by an
+ * earlier load: their declarations are checked, their function bodies are
+ * not. Returns 0 if everything type-checks, -1 if errors were reported.
+ * Diagnostics name each declaration's file. */
+int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *host,
+             ec_Ast **files, size_t nfiles);
 
 #endif /* EC_SEMA_CHECK_H */
