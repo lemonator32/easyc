@@ -742,6 +742,46 @@ EC_TEST(api_call_exported) {
     ec_free(S);
 }
 
+/* ec_call finds every function of a module with many functions (its name
+ * index has collisions), and never the global initializers. */
+EC_TEST(api_call_many_functions) {
+    char *src = (char *)malloc(300 * 64);
+    char name[16];
+    size_t len = 0;
+    int i;
+    ec_State *S = ec_new(NULL);
+    ec_Module *m = NULL;
+    if (!S || !src) {
+        free(src);
+        ec_free(S);
+        return;
+    }
+    len += (size_t)sprintf(src + len, "int g = 1;\n");
+    for (i = 0; i < 300; i++)
+        len += (size_t)sprintf(src + len, "%sint f%d() { return %d; }\n",
+                               i % 3 ? "export " : "", i, i);
+    EC_CHECK_EQ_I(ec_load(S, "many.ec", src, len, &m), EC_OK);
+    for (i = 0; i < 300; i++) {
+        sprintf(name, "f%d", i);
+        if (i % 3) {
+            EC_CHECK_EQ_I(ec_call(S, m, name, 0), EC_OK);
+            EC_CHECK_EQ_I((int)ec_to_int(S, -1), i);
+            ec_pop(S, 1);
+        } else {
+            EC_CHECK_EQ_I(ec_call(S, m, name, 0), EC_ERR_ARG);
+            EC_CHECK(has_diag(S, "is not exported"));
+        }
+    }
+    EC_CHECK_EQ_I(ec_call(S, m, "f300", 0), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "module has no function named 'f300'"));
+    EC_CHECK_EQ_I(ec_call(S, m, "<globals>", 0), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "module has no function named '<globals>'"));
+    EC_CHECK_EQ_I(ec_call(S, m, "", 0), EC_ERR_ARG);
+    EC_CHECK_EQ_I(ec_get_top(S), 0);
+    free(src);
+    ec_free(S);
+}
+
 EC_TEST(api_call_runtime_error) {
     const char *src = "export int div(int a, int b) {\n"
                       "    return a / b;\n"
@@ -1368,6 +1408,7 @@ static const ectest_case cases[] = {
     {"api_native_bad_results", api_native_bad_results},
     {"api_native_reenter", api_native_reenter},
     {"api_call_exported", api_call_exported},
+    {"api_call_many_functions", api_call_many_functions},
     {"api_call_runtime_error", api_call_runtime_error},
     {"api_load_file", api_load_file},
     {"api_imports_virtual_files", api_imports_virtual_files},

@@ -1,6 +1,6 @@
 # Design: function handles for calling scripts from C
 
-*Status: approved, December 2026. Not implemented yet.*
+*Status: approved, December 2026. Part A is implemented; Part B is not yet.*
 
 This note proposes a faster way for host applications to call script
 functions: look a function up once, then call it through a handle. It
@@ -40,6 +40,20 @@ name. `ec_call` looks the name up in constant time and stops at the match.
 
 Every existing host benefits without changing a line, and the cost no longer
 depends on how many functions the module has.
+
+*Done.* The index (`func_table` in `src/vm/module.h`) holds every function
+of the module except its global initializers, and `ec_call` checks
+`is_export` on the match, so its error messages are unchanged. Function
+names are unique within a module, so a name has at most one match. Measured
+with the embedding comparison host (best of 7 runs):
+
+| Module | Before | After |
+| --- | --- | --- |
+| 3 functions | 94.5 ns | 87.9 ns |
+| 203 functions | 806 ns | 93.1 ns |
+
+The rest of the gap to Lua, Wren and Janet is mostly the parsing of the
+signature on each call, which Part B removes.
 
 ## Part B: function handles
 

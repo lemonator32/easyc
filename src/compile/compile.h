@@ -18,6 +18,11 @@ typedef struct ec_State ec_State;
 int ec_compile(ec_State *S, const ec_Ast *host, ec_Ast **files, size_t nfiles,
                const char *const *srcs, const size_t *lens, ec_Module **mods);
 
+/* The index of the function named `name` in m->funcs, or -1 if there is
+ * none (the global initializers are never found). Names are unique within a
+ * module, so there is at most one match. */
+int32_t ec_module_find_func(const ec_Module *m, const char *name);
+
 /* Release a module's memory (not its heap objects). */
 void ec_module_free(ec_State *S, ec_Module *m);
 

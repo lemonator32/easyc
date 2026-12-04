@@ -10,6 +10,7 @@
  */
 #include "api/embed.h"
 
+#include "compile/compile.h"
 #include "core/arena.h"
 #include "front/intern.h"
 #include "front/parser.h"
@@ -1224,9 +1225,7 @@ int ec_suspended_check(ec_State *S, const char *file, const char *what) {
 }
 
 ec_Status ec_call(ec_State *S, ec_Module *m, const char *name, int nargs) {
-    const ec_Func *f = NULL;
-    uint32_t fi = 0, i;
-    int hidden = 0;
+    int32_t fi;
 
     if (!S || !m || !name || nargs < 0) return EC_ERR_ARG;
     if (ec_suspended_check(S, m->file, "ec_call")) {
@@ -1236,24 +1235,14 @@ ec_Status ec_call(ec_State *S, ec_Module *m, const char *name, int nargs) {
     if ((size_t)nargs > S->hstack.count - S->hbase)
         return call_error(S, m->file, 0, "ec_call: %d arguments requested but the stack holds %d",
                           nargs, ec_get_top(S));
-    for (i = 0; i < m->nfuncs; i++) {
-        if ((int32_t)i == m->init_index || strcmp(m->funcs[i].name, name) != 0) continue;
-        if (!m->funcs[i].is_export) {
-            hidden = 1;
-            continue;
-        }
-        f = &m->funcs[i];
-        fi = i;
-    }
-    if (!f) {
-        if (hidden)
-            return call_error(S, m->file, nargs,
-                              "function '%s' is not exported (declare it with 'export' to "
-                              "call it from C)",
-                              name);
-        return call_error(S, m->file, nargs, "module has no function named '%s'", name);
-    }
-    return invoke(S, m, fi, nargs, name);
+    fi = ec_module_find_func(m, name);
+    if (fi < 0) return call_error(S, m->file, nargs, "module has no function named '%s'", name);
+    if (!m->funcs[fi].is_export)
+        return call_error(S, m->file, nargs,
+                          "function '%s' is not exported (declare it with 'export' to "
+                          "call it from C)",
+                          name);
+    return invoke(S, m, (uint32_t)fi, nargs, name);
 }
 
 ec_Status ec_call_value(ec_State *S, int fn_index, int nargs) {

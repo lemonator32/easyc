@@ -28,6 +28,7 @@
 #include "compile/xsig.h"
 #include "core/ptrmap.h"
 #include "core/vec.h"
+#include "front/intern.h"
 #include "sema/check.h"
 #include "sema/types.h"
 #include "vm/stdlib.h"
@@ -2262,6 +2263,36 @@ static ec_Module *new_module(ec_State *S, const ec_Ast *ast, uint32_t hslots, co
     return M;
 }
 
+/* Build the module's table of functions by name (module.h), once their
+ * names are set. Allocated in its arena: on failure arena.oom is set. */
+static void index_funcs(ec_Module *M) {
+    uint32_t cap = 8, i;
+    while (cap < 2 * M->nfuncs) cap *= 2; /* load factor at most 1/2 */
+    M->func_table = (uint32_t *)ec_arena_alloc(&M->arena, cap * sizeof *M->func_table);
+    if (!M->func_table) return;
+    M->func_cap = cap;
+    for (i = 0; i < M->nfuncs; i++) {
+        const char *name = M->funcs[i].name;
+        uint32_t j;
+        if ((int32_t)i == M->init_index || !name) continue;
+        j = ec_hash_bytes(name, strlen(name)) & (cap - 1);
+        while (M->func_table[j]) j = (j + 1) & (cap - 1);
+        M->func_table[j] = i + 1;
+    }
+}
+
+int32_t ec_module_find_func(const ec_Module *m, const char *name) {
+    uint32_t j, cap = m->func_cap;
+    if (!cap) return -1;
+    j = ec_hash_bytes(name, strlen(name)) & (cap - 1);
+    while (m->func_table[j]) {
+        uint32_t fi = m->func_table[j] - 1;
+        if (strcmp(m->funcs[fi].name, name) == 0) return (int32_t)fi;
+        j = (j + 1) & (cap - 1);
+    }
+    return -1;
+}
+
 /* Compile the bodies of a new file's module. Returns 0, or -1 on failure. */
 static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int unit,
                           ec_Module **mods) {
@@ -2312,6 +2343,7 @@ static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int u
     }
     if (!C.err) compile_init(&C, &M->funcs[M->init_index]);
     if (C.debug && !C.err) record_globals(&C, ast);
+    if (!C.err) index_funcs(M);
 
     M->nstrings = (uint32_t)C.strings.count;
     M->strings = (ec_String **)ec_arena_dup(&M->arena, (void *)C.strings.items,

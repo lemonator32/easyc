@@ -86,6 +86,11 @@ struct ec_Module {
     uint32_t          ndeps;
     int32_t           main_index; /* -1 if there is no main */
     int32_t           init_index; /* global initializers */
+    /* Its functions by name, for ec_call (compile/compile.h): an
+     * open-addressing table of func_cap entries (a power of two), each a
+     * function index + 1, or 0 if the entry is empty. */
+    uint32_t         *func_table;
+    uint32_t          func_cap;
 
     ec_String       **strings;    /* constant strings (pinned heap objects) */
     uint32_t          nstrings;
