@@ -4,7 +4,7 @@
 
 ## 1. Overview
 
-EasyC is an early-stage language design and interpreter project. The interpreter is not yet functional, so this document describes a proposal rather than a working implementation. EasyC is intended to be a small, statically typed, **C-inspired scripting language** for native applications, with traditional C-style syntax, automatic memory management by default, explicit control where it is needed, checked operations, and a first-class C embedding API. A source file is proposed to be parsed, name-resolved, and type-checked at **load time**, then executed on a bytecode VM at **run time**.
+EasyC is an early-stage language with a working interpreter. The interpreter implements this draft except for arenas (§4.4), which are specified but not yet implemented. EasyC is a small, statically typed, **C-inspired scripting language** for native applications, with traditional C-style syntax, automatic memory management by default, explicit control where it is needed, checked operations, and a first-class C embedding API. A source file is parsed, name-resolved, and type-checked at **load time**, then executed on a bytecode VM at **run time**.
 
 EasyC is C-inspired, not C-compatible. Its intended points of familiarity are:
 
