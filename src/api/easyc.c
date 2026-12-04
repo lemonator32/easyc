@@ -2,6 +2,10 @@
  * easyc.c - implementation of the public API in include/easyc.h.
  */
 #include "api/state.h"
+#include "compile/compile.h"
+#include "front/parser.h"
+#include "sema/check.h"
+#include "vm/vm.h"
 
 #include <string.h>
 
@@ -65,6 +69,13 @@ ec_State *ec_new(const ec_Config *user) {
 void ec_free(ec_State *S) {
     ec_Alloc A;
     if (!S) return;
+    while (S->modules) {
+        ec_Module *next = S->modules->next;
+        ec_module_free(S, S->modules);
+        S->modules = next;
+    }
+    ec_heap_free_all(S);
+    ec_vm_free(S);
     ec_diag_free(&S->diags);
     A = S->alloc; /* S lives inside its own allocator; copy before freeing */
     ec_mem_free(&A, S, sizeof *S);
@@ -105,20 +116,67 @@ size_t ec_diagnostic_format(const ec_Diagnostic *d, const char *src, size_t src_
 }
 
 ec_Status ec_load(ec_State *S, const char *name, const char *src, size_t len, ec_Module **out) {
+    ec_Arena arena;
+    ec_Interns interns;
+    ec_Ast ast;
+    ec_Module *m = NULL;
+    ec_Status st = EC_OK;
+    size_t errors_before;
+
     if (out) *out = NULL;
     if (!S || (!src && len)) return EC_ERR_ARG;
     if (!name) name = "<input>";
+    if (!src) src = "";
 
-    /* Milestone 0: the front end does not exist yet. */
-    if (ec_diag_add(&S->diags, EC_SEV_ERROR, name, 1, 1, 0, 0, "%s",
-                    "the EasyC compiler is not implemented yet") != 0) {
-        return EC_ERR_MEMORY;
+    errors_before = S->diags.error_count;
+    S->alloc.limit_hit = 0;
+    ec_arena_init(&arena, &S->alloc);
+    ec_interns_init(&interns, &arena);
+
+    if (ec_parse(&arena, &interns, &S->diags, name, src, len, &ast) == 0 && !arena.oom) {
+        if (ec_check(&arena, &interns, &S->diags, &ast) == 0 && !arena.oom) {
+            if (ec_compile(S, &ast, &m) != 0) m = NULL;
+        }
     }
-    return EC_ERR_LOAD;
+    if (arena.oom || (!m && S->alloc.limit_hit)) {
+        st = EC_ERR_MEMORY;
+    } else if (!m || S->diags.error_count > errors_before) {
+        st = EC_ERR_LOAD;
+    }
+
+    ec_interns_free(&interns);
+    ec_arena_free(&arena);
+
+    if (st != EC_OK) {
+        if (m) ec_module_free(S, m);
+        if (st == EC_ERR_MEMORY)
+            ec_diag_add(&S->diags, EC_SEV_ERROR, name, 0, 0, 0, 0,
+                        "out of memory while loading (memory limit exceeded)");
+        return st;
+    }
+    m->next = S->modules;
+    S->modules = m;
+    if (out) *out = m;
+    return EC_OK;
 }
 
 ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code) {
+    ec_Value result;
+    ec_Status st;
     if (exit_code) *exit_code = 0;
     if (!S || !m) return EC_ERR_ARG;
-    return EC_ERR_RUNTIME; /* unreachable until ec_load can produce modules */
+    if (!m->initialized) {
+        st = ec_vm_run(S, m, (uint32_t)m->init_index, NULL, 0);
+        if (st != EC_OK) return st;
+        m->initialized = 1;
+    }
+    if (m->main_index < 0) {
+        ec_diag_add(&S->diags, EC_SEV_ERROR, m->file, 0, 0, 0, 0,
+                    "program has no 'int main()' function");
+        return EC_ERR_RUNTIME;
+    }
+    result.u = 0;
+    st = ec_vm_run(S, m, (uint32_t)m->main_index, &result, 1);
+    if (st == EC_OK && exit_code) *exit_code = (int)result.i;
+    return st;
 }

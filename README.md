@@ -8,7 +8,7 @@
 
 EasyC is aimed first at **scripting and extending native applications**: a statically typed, C-inspired language that C developers can embed without learning a radically different syntax such as Lua's. It is also meant for education and tinkering. The runtime and C API are designed together as first-class parts of the project; resource limits and host-provided functionality are part of that direction. EasyC is not meant to replace C, Go, or Rust.
 
-> **Project status:** EasyC is in early development. The build system, CI matrix, public API skeleton, allocator, diagnostics, and test harness are in place (milestone 0), but the interpreter cannot run programs yet. The specification is a draft proposal, and claims about usability, performance, and advantages over other embeddable languages are unvalidated until a runnable interpreter and a small embedded host example exist.
+> **Project status:** EasyC is in early development. Milestone 1 is in place: the interpreter type-checks and runs single-file programs with functions, primitive types, structs, enums, strings, fixed and dynamic arrays, and control flow, and it reports compile-time and runtime errors with source positions. Pointers, garbage collection, `defer`, error handling, modules, and the host binding API are not implemented yet. The specification is a draft proposal, and claims about usability, performance, and advantages over other embeddable languages are unvalidated until a runnable interpreter and a small embedded host example exist.
 
 ## What is kept from C, and what is different
 

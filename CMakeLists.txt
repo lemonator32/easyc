@@ -68,10 +68,29 @@ endfunction()
 
 set(EC_LIB_SOURCES
     src/core/alloc.c
+    src/core/arena.c
     src/core/diag.c
+    src/core/ptrmap.c
+    src/core/vec.c
+    src/front/intern.c
+    src/front/lexer.c
+    src/front/parser.c
+    src/sema/types.c
+    src/sema/check.c
+    src/compile/compile.c
+    src/vm/object.c
+    src/vm/format.c
+    src/vm/vm.c
     src/api/easyc.c)
 
+# The runtime uses <math.h>; some platforms keep it in a separate libm.
+include(CheckLibraryExists)
+check_library_exists(m floor "" EC_HAVE_LIBM)
+
 function(ec_configure_library target)
+    if(EC_HAVE_LIBM)
+        target_link_libraries(${target} PUBLIC m)
+    endif()
     target_include_directories(${target}
         PUBLIC  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
         PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -190,8 +209,27 @@ if(EC_BUILD_TESTS)
             WILL_FAIL TRUE)
 
         add_test(NAME cli/check-reports-diagnostics
-            COMMAND easyc_cli check --no-color ${PROJECT_SOURCE_DIR}/tests/lang/harness/not_implemented.ec)
+            COMMAND easyc_cli check --no-color ${PROJECT_SOURCE_DIR}/tests/cli/type_error.ec)
         set_tests_properties(cli/check-reports-diagnostics PROPERTIES
-            PASS_REGULAR_EXPRESSION "not_implemented\\.ec:1:1: error: .*not implemented")
+            PASS_REGULAR_EXPRESSION "type_error\\.ec:3:13: error: cannot convert 'string' to 'int'")
+
+        add_test(NAME cli/check-ok COMMAND easyc_cli check ${PROJECT_SOURCE_DIR}/tests/cli/hello.ec)
+
+        add_test(NAME cli/run COMMAND easyc_cli ${PROJECT_SOURCE_DIR}/tests/cli/hello.ec)
+        set_tests_properties(cli/run PROPERTIES PASS_REGULAR_EXPRESSION "^Hello, EasyC!")
+
+        # main's return value is the process exit code.
+        add_test(NAME cli/exit-code COMMAND easyc_cli run ${PROJECT_SOURCE_DIR}/tests/cli/exit3.ec)
+        set_tests_properties(cli/exit-code PROPERTIES WILL_FAIL TRUE)
+
+        # An uncaught error prints the message and a stack trace.
+        add_test(NAME cli/runtime-error COMMAND easyc_cli ${PROJECT_SOURCE_DIR}/tests/cli/runtime_error.ec)
+        set_tests_properties(cli/runtime-error PROPERTIES
+            PASS_REGULAR_EXPRESSION "runtime_error\\.ec:4:12: error: division by zero.*at divide.*at main")
+
+        add_test(NAME cli/instruction-limit
+            COMMAND easyc_cli run --max-instructions=1000 ${PROJECT_SOURCE_DIR}/tests/cli/forever.ec)
+        set_tests_properties(cli/instruction-limit PROPERTIES
+            PASS_REGULAR_EXPRESSION "instruction limit exceeded")
     endif()
 endif()

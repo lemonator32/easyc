@@ -1,0 +1,2704 @@
+/*
+ * check.c - name resolution, type checking and constant folding.
+ *
+ * Passes:
+ *   1. declare every top-level name (order-independent, spec 5)
+ *   2. resolve struct layouts, enums, typedefs and function signatures
+ *   3. check global initializers (textual order) and function bodies
+ *
+ * Globals whose type or value is needed early (`auto` globals, constants used
+ * in array sizes, enum members) are resolved on demand, with cycle detection.
+ */
+#include "sema/check.h"
+
+#include "core/ckd.h"
+#include "core/fmt.h"
+#include "core/ptrmap.h"
+#include "core/vec.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define MAX_ERRORS 100
+
+typedef struct LocalEntry {
+    const char *name;
+    ec_Sym     *sym;
+} LocalEntry;
+
+typedef struct Target {
+    ec_Stmt    *stmt;
+    const char *label;
+    int         is_loop;
+} Target;
+
+typedef struct Checker {
+    ec_Arena    *arena;
+    ec_Alloc    *A;
+    ec_Interns  *in;
+    ec_DiagList *diags;
+    const char  *file;
+    ec_Ast      *ast;
+
+    ec_Type     *ty;      /* builtin types, indexed by kind (arena: outlive the checker) */
+    ec_PtrMap    globals; /* interned name -> ec_Sym */
+
+    EC_VEC(LocalEntry) locals;
+    EC_VEC(size_t)     scopes;  /* locals.count at each scope start */
+    EC_VEC(Target)     targets; /* enclosing loops and switches */
+
+    ec_Sym  *cur_func;
+    ec_Type *cur_ret;
+    int      errors;
+    int      vec_err;
+} Checker;
+
+/* ---- diagnostics ------------------------------------------------------------ */
+
+static void verr(Checker *C, ec_Severity sev, ec_Span sp, const char *fmt, va_list ap) {
+    if (sev == EC_SEV_ERROR) {
+        C->errors++;
+        if (C->errors > MAX_ERRORS) return;
+    } else if (C->errors > MAX_ERRORS) {
+        return;
+    }
+    ec_diag_addv(C->diags, sev, C->file, sp.start.line, sp.start.col, sp.end.line, sp.end.col, fmt,
+                 ap);
+}
+
+static void error_at(Checker *C, ec_Span sp, const char *fmt, ...) EC_PRINTF_LIKE(3, 4);
+static void error_at(Checker *C, ec_Span sp, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    verr(C, EC_SEV_ERROR, sp, fmt, ap);
+    va_end(ap);
+}
+
+static void note_at(Checker *C, ec_Span sp, const char *fmt, ...) EC_PRINTF_LIKE(3, 4);
+static void note_at(Checker *C, ec_Span sp, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    verr(C, EC_SEV_NOTE, sp, fmt, ap);
+    va_end(ap);
+}
+
+typedef struct TN {
+    char s[160];
+} TN;
+
+static TN tname(const ec_Type *t) {
+    TN n;
+    ec_ty_name(t, n.s, sizeof n.s);
+    return n;
+}
+
+/* ---- allocation and types ------------------------------------------------------ */
+
+static void *alloc(Checker *C, size_t n) {
+    return ec_arena_alloc(C->arena, n);
+}
+
+static ec_Type *ty(Checker *C, ec_TypeKind k) {
+    return &C->ty[k];
+}
+
+static ec_Type *err_ty(Checker *C) {
+    return &C->ty[TY_ERROR];
+}
+
+static int is_err(const ec_Type *t) {
+    return !t || t->kind == TY_ERROR;
+}
+
+static int init_builtin_types(Checker *C) {
+    static const struct {
+        ec_TypeKind k;
+        const char *name;
+    } names[] = {
+        {TY_ERROR, "<error>"}, {TY_VOID, "void"},  {TY_BOOL, "bool"},     {TY_I8, "int8"},
+        {TY_I16, "int16"},     {TY_I32, "int"},    {TY_I64, "long"},      {TY_U8, "byte"},
+        {TY_U16, "uint16"},    {TY_U32, "uint"},   {TY_U64, "ulong"},     {TY_F32, "float"},
+        {TY_F64, "double"},    {TY_CHAR, "char"},  {TY_STRING, "string"},
+        {TY_UNTYPED_INT, "integer constant"},     {TY_UNTYPED_FLOAT, "floating-point constant"},
+    };
+    size_t i;
+    C->ty = (ec_Type *)alloc(C, TY__BUILTIN_COUNT * sizeof *C->ty);
+    if (!C->ty) return 0;
+    for (i = 0; i < sizeof names / sizeof names[0]; i++) {
+        ec_Type *t = &C->ty[names[i].k];
+        t->kind = names[i].k;
+        t->name = names[i].name;
+        t->slots = names[i].k == TY_VOID ? 0 : 1;
+        t->plain = names[i].k != TY_STRING;
+        t->state = 2;
+    }
+    return 1;
+}
+
+static ec_Type *builtin_for_tok(Checker *C, ec_TokKind k) {
+    switch (k) {
+    case TK_KW_VOID: return ty(C, TY_VOID);
+    case TK_KW_BOOL: return ty(C, TY_BOOL);
+    case TK_KW_STRING: return ty(C, TY_STRING);
+    case TK_KW_CHAR_T: return ty(C, TY_CHAR);
+    case TK_KW_INT8: return ty(C, TY_I8);
+    case TK_KW_INT16: return ty(C, TY_I16);
+    case TK_KW_INT32: case TK_KW_INT: return ty(C, TY_I32);
+    case TK_KW_INT64: case TK_KW_LONG: return ty(C, TY_I64);
+    case TK_KW_UINT8: case TK_KW_BYTE: return ty(C, TY_U8);
+    case TK_KW_UINT16: return ty(C, TY_U16);
+    case TK_KW_UINT32: case TK_KW_UINT: return ty(C, TY_U32);
+    case TK_KW_UINT64: case TK_KW_ULONG: return ty(C, TY_U64);
+    case TK_KW_FLOAT: return ty(C, TY_F32);
+    case TK_KW_DOUBLE: return ty(C, TY_F64);
+    default: return NULL;
+    }
+}
+
+static int is_scalar(const ec_Type *t) {
+    return t->kind >= TY_BOOL && t->kind <= TY_STRING ? 1 : t->kind == TY_ENUM;
+}
+
+/* ---- symbols and scopes -------------------------------------------------------- */
+
+static ec_Sym *new_sym(Checker *C, ec_SymKind k, const char *name, ec_Span sp) {
+    ec_Sym *s = (ec_Sym *)alloc(C, sizeof *s);
+    if (!s) return NULL;
+    s->kind = k;
+    s->name = name;
+    s->span = sp;
+    s->slot = -1;
+    s->index = -1;
+    return s;
+}
+
+static const struct {
+    const char *name;
+    ec_Builtin  b;
+} builtin_funcs[] = {
+    {"print", BI_PRINT},
+    {"to_string", BI_TO_STRING},
+    {"assert", BI_ASSERT},
+    {"array_push", BI_ARRAY_PUSH},
+    {"array_pop", BI_ARRAY_POP},
+    {"array_insert", BI_ARRAY_INSERT},
+    {"array_remove", BI_ARRAY_REMOVE},
+    {"array_clear", BI_ARRAY_CLEAR},
+    {"wrapping_add", BI_WRAPPING_ADD},
+    {"wrapping_sub", BI_WRAPPING_SUB},
+    {"wrapping_mul", BI_WRAPPING_MUL},
+};
+
+/* Reserved for later milestones; using them gives a clear message. */
+static const char *const future_builtins[] = {
+    "parse_int", "parse_double", "copy", "arena_create", "arena_reset", "arena_destroy",
+};
+
+static void declare_builtins(Checker *C) {
+    size_t i;
+    for (i = 0; i < sizeof builtin_funcs / sizeof builtin_funcs[0]; i++) {
+        const char *name = ec_intern(C->in, builtin_funcs[i].name, strlen(builtin_funcs[i].name));
+        ec_Span none;
+        ec_Sym *s;
+        memset(&none, 0, sizeof none);
+        if (!name) return;
+        s = new_sym(C, SYM_BUILTIN, name, none);
+        if (!s) return;
+        s->builtin = builtin_funcs[i].b;
+        if (ec_ptrmap_put(&C->globals, name, s) != 0) C->arena->oom = 1;
+    }
+}
+
+static void push_scope(Checker *C) {
+    EC_VEC_PUSH(C->A, &C->scopes, C->locals.count, &C->vec_err);
+}
+
+static void pop_scope(Checker *C) {
+    if (C->scopes.count) C->locals.count = C->scopes.items[--C->scopes.count];
+}
+
+static ec_Sym *lookup_local(Checker *C, const char *name) {
+    size_t i = C->locals.count;
+    while (i-- > 0) {
+        if (C->locals.items[i].name == name) return C->locals.items[i].sym;
+    }
+    return NULL;
+}
+
+static ec_Sym *lookup(Checker *C, const char *name) {
+    ec_Sym *s = lookup_local(C, name);
+    return s ? s : (ec_Sym *)ec_ptrmap_get(&C->globals, name);
+}
+
+static void declare_local(Checker *C, ec_Sym *s) {
+    size_t start = C->scopes.count ? C->scopes.items[C->scopes.count - 1] : 0, i;
+    LocalEntry e;
+    for (i = start; i < C->locals.count; i++) {
+        if (C->locals.items[i].name == s->name) {
+            error_at(C, s->span, "redefinition of '%s'", s->name);
+            note_at(C, C->locals.items[i].sym->span, "'%s' was previously declared here",
+                    s->name);
+            return;
+        }
+    }
+    e.name = s->name;
+    e.sym = s;
+    EC_VEC_PUSH(C->A, &C->locals, e, &C->vec_err);
+}
+
+/* Edit distance for "did you mean" suggestions. */
+static size_t edit_distance(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b), i, j;
+    size_t row[64];
+    if (la >= 63 || lb >= 63) return 99;
+    for (j = 0; j <= lb; j++) row[j] = j;
+    for (i = 1; i <= la; i++) {
+        size_t prev = row[0];
+        row[0] = i;
+        for (j = 1; j <= lb; j++) {
+            size_t cur = row[j];
+            size_t best = prev + (a[i - 1] == b[j - 1] ? 0 : 1);
+            if (row[j] + 1 < best) best = row[j] + 1;
+            if (row[j - 1] + 1 < best) best = row[j - 1] + 1;
+            row[j] = best;
+            prev = cur;
+        }
+    }
+    return row[lb];
+}
+
+static void consider(const char *name, const char *cand, const char **best, size_t *best_d) {
+    size_t d, limit;
+    if (!cand || cand == name) return;
+    d = edit_distance(name, cand);
+    limit = strlen(name) / 3 + 1;
+    if (limit > 3) limit = 3;
+    if (d <= limit && d < *best_d) {
+        *best = cand;
+        *best_d = d;
+    }
+}
+
+static const char *suggest_name(Checker *C, const char *name, int want_types) {
+    const char *best = NULL;
+    size_t best_d = 99, i;
+    if (!want_types) {
+        for (i = 0; i < C->locals.count; i++)
+            consider(name, C->locals.items[i].name, &best, &best_d);
+    }
+    for (i = 0; i < C->globals.cap; i++) {
+        const ec_Sym *s = (const ec_Sym *)C->globals.vals[i];
+        if (!C->globals.keys[i]) continue;
+        if (want_types != (s->kind == SYM_TYPE)) continue;
+        consider(name, s->name, &best, &best_d);
+    }
+    return best;
+}
+
+static const char *suggest_field(const ec_Type *t, const char *name) {
+    const char *best = NULL;
+    size_t best_d = 99, i;
+    for (i = 0; i < t->nfields; i++) consider(name, t->fields[i].name, &best, &best_d);
+    return best;
+}
+
+/* ---- constants ------------------------------------------------------------------- */
+
+static void set_int_const(ec_Expr *e, uint64_t bits) {
+    memset(&e->cv, 0, sizeof e->cv);
+    e->cv.kind = CV_INT;
+    e->cv.bits = bits;
+}
+
+/* Normalize raw bits to the canonical representation of integer type t
+ * (sign- or zero-extended from its width). */
+static uint64_t normalize_bits(uint64_t bits, const ec_Type *t) {
+    unsigned b = ec_ty_int_bits(t);
+    if (b == 0 || b == 64) return bits;
+    if (ec_ty_is_signed(t)) {
+        uint64_t m = (uint64_t)1 << (b - 1);
+        bits &= ((uint64_t)1 << b) - 1;
+        return (bits ^ m) - m;
+    }
+    return bits & (((uint64_t)1 << b) - 1);
+}
+
+/* Describe a constant integer for messages. */
+static void const_int_str(const ec_Const *cv, int is_signed, char *buf, size_t n) {
+    if (is_signed && !cv->big) snprintf(buf, n, "%lld", (long long)(int64_t)cv->bits);
+    else snprintf(buf, n, "%llu", (unsigned long long)cv->bits);
+}
+
+static int const_is_signed(const ec_Expr *e) {
+    return e->type->kind == TY_UNTYPED_INT ? !e->cv.big : ec_ty_is_signed(e->type);
+}
+
+/* Convert constant `e` (already type-checked) to type `to` in place.
+ * Returns 0 if the value does not fit (caller reports). */
+static int const_convert(Checker *C, ec_Expr *e, ec_Type *to) {
+    ec_Type *from = e->type;
+    ec_Const *cv = &e->cv;
+    (void)C;
+    if (cv->kind == CV_NONE) return 1;
+
+    if (cv->kind == CV_INT || cv->kind == CV_CHAR || cv->kind == CV_BOOL) {
+        int sgn = (cv->kind == CV_INT) ? const_is_signed(e) : 0;
+        if (ec_ty_is_int(to) || to->kind == TY_ENUM) {
+            const ec_Type *range = to->kind == TY_ENUM ? &C->ty[TY_I32] : to;
+            if (!ec_int_fits(cv->bits, sgn, range)) return 0;
+            cv->kind = CV_INT;
+            cv->bits = normalize_bits(cv->bits, range);
+            cv->big = 0;
+            return 1;
+        }
+        if (to->kind == TY_CHAR) {
+            if ((sgn && (int64_t)cv->bits < 0) || cv->bits > 0x10FFFF ||
+                (cv->bits >= 0xD800 && cv->bits <= 0xDFFF))
+                return 0;
+            cv->kind = CV_CHAR;
+            return 1;
+        }
+        if (ec_ty_is_float(to) || to->kind == TY_UNTYPED_FLOAT) {
+            double d = sgn ? (double)(int64_t)cv->bits : (double)cv->bits;
+            if (to->kind == TY_F32) d = (double)(float)d;
+            cv->kind = CV_FLOAT;
+            cv->f = d;
+            return 1;
+        }
+        if (to->kind == TY_BOOL) {
+            cv->kind = CV_BOOL;
+            return 1;
+        }
+        return 1;
+    }
+    if (cv->kind == CV_FLOAT) {
+        if (ec_ty_is_int(to)) {
+            double d = cv->f, t = d < 0 ? ceil(d) : floor(d);
+            if (d != d) return 0;
+            if (ec_ty_is_signed(to)) {
+                if (t < -9223372036854775808.0 || t >= 9223372036854775808.0) return 0;
+                if (!ec_int_fits((uint64_t)(int64_t)t, 1, to)) return 0;
+                cv->bits = normalize_bits((uint64_t)(int64_t)t, to);
+            } else {
+                if (t < 0 || t >= 18446744073709551616.0) return 0;
+                if (!ec_int_fits((uint64_t)t, 0, to)) return 0;
+                cv->bits = (uint64_t)t;
+            }
+            cv->kind = CV_INT;
+            return 1;
+        }
+        if (to->kind == TY_F32) {
+            float f = (float)cv->f;
+            if (isinf(f) && !isinf(cv->f)) return 0;
+            cv->f = (double)f;
+        }
+        return 1;
+    }
+    (void)from;
+    return 1;
+}
+
+/* ---- conversions -------------------------------------------------------------------- */
+
+/* Implicit conversions that cannot lose information (spec 3.4). */
+static int implicit_ok(const ec_Type *from, const ec_Type *to) {
+    if (ec_ty_equal(from, to)) return 1;
+    if (ec_ty_is_int(from) && ec_ty_is_int(to)) {
+        unsigned fb = ec_ty_int_bits(from), tb = ec_ty_int_bits(to);
+        if (ec_ty_is_signed(from) == ec_ty_is_signed(to)) return fb < tb;
+        return ec_ty_is_unsigned(from) && fb < tb; /* unsigned -> wider signed */
+    }
+    if (ec_ty_is_int(from) && to->kind == TY_F64) return ec_ty_int_bits(from) <= 32;
+    if (from->kind == TY_F32 && to->kind == TY_F64) return 1;
+    return 0;
+}
+
+static int explicit_ok(const ec_Type *from, const ec_Type *to) {
+    if (ec_ty_equal(from, to)) return 1;
+    if (ec_ty_is_numeric(from) && ec_ty_is_numeric(to)) return 1;
+    if ((from->kind == TY_CHAR && ec_ty_is_int(to)) || (ec_ty_is_int(from) && to->kind == TY_CHAR))
+        return 1;
+    if ((from->kind == TY_ENUM && ec_ty_is_int(to)) || (ec_ty_is_int(from) && to->kind == TY_ENUM))
+        return 1;
+    if (from->kind == TY_BOOL && ec_ty_is_int(to)) return 1;
+    return 0;
+}
+
+static ec_Expr *wrap_conv(Checker *C, ec_Expr *e, ec_Type *to) {
+    ec_Expr *c = (ec_Expr *)alloc(C, sizeof *c);
+    if (!c) return e;
+    c->kind = E_CONV;
+    c->span = e->span;
+    c->type = to;
+    c->u.conv.x = e;
+    if (e->cv.kind != CV_NONE) {
+        c->cv = e->cv;
+        c->type = e->type; /* const_convert reads the source type */
+        if (!const_convert(C, c, to)) c->cv.kind = CV_NONE;
+        c->type = to;
+    }
+    return c;
+}
+
+static void conversion_hint(const ec_Type *from, const ec_Type *to, char *buf, size_t n) {
+    buf[0] = '\0';
+    if (to->kind == TY_STRING && (ec_ty_is_numeric(from) || from->kind == TY_BOOL ||
+                                  from->kind == TY_CHAR || ec_ty_is_untyped(from))) {
+        snprintf(buf, n, " (use to_string() to format a value as text)");
+    } else if (ec_ty_is_int(from) && ec_ty_is_int(to) &&
+               ec_ty_is_signed(from) != ec_ty_is_signed(to)) {
+        snprintf(buf, n, " (mixing signed and unsigned integers needs an explicit cast)");
+    } else if (to->kind == TY_BOOL && (ec_ty_is_numeric(from) || ec_ty_is_untyped(from))) {
+        snprintf(buf, n, " (conditions must be bool; compare explicitly, e.g. x != 0)");
+    } else if (explicit_ok(from, to) || (ec_ty_is_untyped(from) && ec_ty_is_numeric(to))) {
+        TN t = tname(to);
+        snprintf(buf, n, " (use an explicit cast: (%s)value)", t.s);
+    }
+}
+
+/* Convert *ep to `to`, reporting an error mentioning `ctx` on failure.
+ * Returns 1 on success. */
+static int coerce(Checker *C, ec_Expr **ep, ec_Type *to, const char *ctx) {
+    ec_Expr *e = *ep;
+    ec_Type *from;
+    char hint[128];
+    if (!e) return 0;
+    from = e->type;
+    if (is_err(from) || is_err(to)) return 0;
+    if (ec_ty_equal(from, to)) return 1;
+
+    if (from->kind == TY_UNTYPED_INT) {
+        char v[32];
+        if (ec_ty_is_int(to) || ec_ty_is_float(to)) {
+            if (const_convert(C, e, to)) {
+                e->type = to;
+                return 1;
+            }
+            const_int_str(&e->cv, !e->cv.big, v, sizeof v);
+            {
+                TN t = tname(to);
+                error_at(C, e->span, "integer constant %s does not fit in '%s'", v, t.s);
+            }
+            return 0;
+        }
+    } else if (from->kind == TY_UNTYPED_FLOAT) {
+        if (ec_ty_is_float(to)) {
+            if (const_convert(C, e, to)) {
+                e->type = to;
+                return 1;
+            }
+            {
+                TN t = tname(to);
+                error_at(C, e->span, "floating-point constant is out of range for '%s'", t.s);
+            }
+            return 0;
+        }
+        if (ec_ty_is_int(to)) {
+            TN t = tname(to);
+            error_at(C, e->span,
+                     "cannot implicitly convert a floating-point constant to '%s' %s (use an "
+                     "explicit cast, which truncates)",
+                     t.s, ctx);
+            return 0;
+        }
+    } else if (implicit_ok(from, to)) {
+        *ep = wrap_conv(C, e, to);
+        return 1;
+    }
+    conversion_hint(from, to, hint, sizeof hint);
+    {
+        TN f = tname(from), t = tname(to);
+        /* untyped constants read better unquoted: "cannot convert integer constant to ..." */
+        error_at(C, e->span, ec_ty_is_untyped(from) ? "cannot convert %s to '%s' %s%s"
+                                                    : "cannot convert '%s' to '%s' %s%s",
+                 f.s, t.s, ctx, hint);
+    }
+    return 0;
+}
+
+/* Give an untyped constant its default type (int, long, ulong or double). */
+static void default_type(Checker *C, ec_Expr **ep) {
+    ec_Expr *e = *ep;
+    if (!e || !e->type) return;
+    if (e->type->kind == TY_UNTYPED_INT) {
+        ec_Type *t = ty(C, TY_I32);
+        if (e->cv.big) t = ty(C, TY_U64);
+        else if (!ec_int_fits(e->cv.bits, 1, t)) t = ty(C, TY_I64);
+        coerce(C, ep, t, "");
+    } else if (e->type->kind == TY_UNTYPED_FLOAT) {
+        coerce(C, ep, ty(C, TY_F64), "");
+    }
+}
+
+/* ---- type expressions --------------------------------------------------------------- */
+
+static ec_Type *check_expr(Checker *C, ec_Expr **ep);
+static int check_expr_to(Checker *C, ec_Expr **ep, ec_Type *to, const char *ctx);
+static void resolve_struct(Checker *C, ec_Type *t);
+static void resolve_enum(Checker *C, ec_Type *t);
+static ec_Type *resolve_typedef(Checker *C, ec_Sym *s);
+
+/* Make sure a type's size is known (structs embedded by value). */
+static void ensure_layout(Checker *C, ec_Type *t) {
+    if (t->kind == TY_STRUCT) resolve_struct(C, t);
+    else if (t->kind == TY_ARRAY) ensure_layout(C, t->elem);
+}
+
+/* Evaluate a constant integer expression (array sizes, enum values). */
+static int const_int_expr(Checker *C, ec_Expr **ep, const char *what, int64_t *out) {
+    ec_Type *t = check_expr(C, ep);
+    ec_Expr *e = *ep;
+    if (is_err(t)) return 0;
+    if (!(t->kind == TY_UNTYPED_INT || ec_ty_is_int(t)) || e->cv.kind != CV_INT) {
+        error_at(C, e->span, "%s must be a constant integer expression", what);
+        return 0;
+    }
+    if (e->cv.big || (ec_ty_is_unsigned(t) && e->cv.bits > (uint64_t)INT64_MAX)) {
+        error_at(C, e->span, "%s is too large", what);
+        return 0;
+    }
+    *out = (int64_t)e->cv.bits;
+    return 1;
+}
+
+static ec_Type *make_type(Checker *C, ec_TypeKind k) {
+    ec_Type *t = (ec_Type *)alloc(C, sizeof *t);
+    if (!t) return NULL;
+    t->kind = k;
+    t->state = 2;
+    return t;
+}
+
+static ec_Type *lookup_type_name(Checker *C, const char *name, ec_Span sp) {
+    ec_Sym *s = (ec_Sym *)ec_ptrmap_get(&C->globals, name);
+    if (!s || s->kind != SYM_TYPE) {
+        const char *sug = suggest_name(C, name, 1);
+        if (sug) error_at(C, sp, "unknown type '%s'; did you mean '%s'?", name, sug);
+        else error_at(C, sp, "unknown type '%s'", name);
+        return err_ty(C);
+    }
+    if (!s->type) return resolve_typedef(C, s);
+    return s->type;
+}
+
+/* Resolve a written type. `auto` returns NULL (callers handle inference). */
+static ec_Type *resolve_te(Checker *C, ec_TypeExpr *te) {
+    ec_Type *base, *t;
+    if (!te) return err_ty(C);
+    if (te->resolved) return te->resolved;
+    if (te->base == TK_KW_AUTO) {
+        if (te->array != ARR_NONE || te->ptr_depth) {
+            error_at(C, te->span, "'auto' cannot be combined with array or pointer declarators");
+            return te->resolved = err_ty(C);
+        }
+        return NULL;
+    }
+    base = te->base == TK_IDENT ? lookup_type_name(C, te->name, te->span)
+                                : builtin_for_tok(C, te->base);
+    if (!base) base = err_ty(C);
+    if (te->is_funcptr) {
+        error_at(C, te->span, "function pointer types are not supported yet (planned for "
+                              "milestone 2)");
+        return te->resolved = err_ty(C);
+    }
+    if (te->ptr_depth) {
+        error_at(C, te->ptr_span, "pointer types are not supported yet (planned for milestone 2)");
+        return te->resolved = err_ty(C);
+    }
+    t = base;
+    if (te->array != ARR_NONE && !is_err(base)) {
+        if (base->kind == TY_VOID) {
+            error_at(C, te->span, "arrays of 'void' are not allowed");
+            return te->resolved = err_ty(C);
+        }
+        if (base->kind == TY_ARRAY || base->kind == TY_DYNARRAY) {
+            error_at(C, te->array_span, "arrays of arrays are not supported; use an array of "
+                                        "structs");
+            return te->resolved = err_ty(C);
+        }
+        switch (te->array) {
+        case ARR_FIXED: {
+            int64_t n;
+            if (!const_int_expr(C, &te->array_len, "array size", &n)) return te->resolved = err_ty(C);
+            if (n <= 0) {
+                error_at(C, te->array_len->span, "array size must be positive (got %lld)",
+                         (long long)n);
+                return te->resolved = err_ty(C);
+            }
+            ensure_layout(C, base);
+            if (is_err(base) || (base->kind == TY_STRUCT && base->state != 2))
+                return te->resolved = err_ty(C);
+            if ((uint64_t)n * base->slots > EC_MAX_TYPE_SLOTS) {
+                error_at(C, te->array_span,
+                         "array is too large for a fixed-size array; use a dynamic array "
+                         "(T name[..]) instead");
+                return te->resolved = err_ty(C);
+            }
+            t = make_type(C, TY_ARRAY);
+            if (!t) return err_ty(C);
+            t->elem = base;
+            t->len = (uint32_t)n;
+            t->slots = (uint32_t)n * base->slots;
+            t->plain = base->plain;
+            t->has_dyn = base->has_dyn;
+            break;
+        }
+        case ARR_SLICE:
+            error_at(C, te->array_span,
+                     "slices (T name[]) are not supported yet (planned for milestone 2); use a "
+                     "fixed-size array T name[N] or a dynamic array T name[..]");
+            return te->resolved = err_ty(C);
+        case ARR_DYN:
+            t = make_type(C, TY_DYNARRAY);
+            if (!t) return err_ty(C);
+            t->elem = base;
+            t->slots = 1;
+            t->plain = 0;
+            t->has_dyn = 1;
+            break;
+        default:
+            break;
+        }
+    }
+    te->resolved = t;
+    return t;
+}
+
+static ec_Type *resolve_typedef(Checker *C, ec_Sym *s) {
+    const ec_Decl *d = s->decl;
+    ec_Type *t;
+    if (s->type) return s->type;
+    if (s->state == 1) {
+        error_at(C, s->span, "typedef '%s' refers to itself", s->name);
+        return s->type = err_ty(C);
+    }
+    s->state = 1;
+    if (d->u.typedef_.te->base == TK_KW_AUTO) {
+        error_at(C, d->u.typedef_.te->span, "'auto' cannot be used in a typedef");
+        t = err_ty(C);
+    } else {
+        t = resolve_te(C, d->u.typedef_.te);
+    }
+    if (t && t->kind == TY_VOID) {
+        error_at(C, d->u.typedef_.te->span, "cannot typedef 'void'");
+        t = err_ty(C);
+    }
+    s->state = 2;
+    s->type = t ? t : err_ty(C);
+    return s->type;
+}
+
+static void resolve_struct(Checker *C, ec_Type *t) {
+    const ec_Decl *d = t->decl;
+    size_t i, j;
+    uint64_t offset = 0;
+    int plain = 1, has_dyn = 0;
+
+    if (t->state == 2) return;
+    if (t->state == 1) {
+        error_at(C, d->name_span,
+                 "struct '%s' contains itself by value (use a dynamic array or, later, a "
+                 "pointer)",
+                 t->name);
+        return;
+    }
+    t->state = 1;
+    t->nfields = d->u.struct_.nfields;
+    t->fields = (ec_Field *)alloc(C, (t->nfields ? t->nfields : 1) * sizeof *t->fields);
+    if (!t->fields) {
+        t->state = 2;
+        return;
+    }
+    for (i = 0; i < t->nfields; i++) {
+        const ec_FieldDecl *fd = &d->u.struct_.fields[i];
+        ec_Field *f = &t->fields[i];
+        ec_Type *ft;
+        f->name = fd->name;
+        f->span = fd->name_span;
+        for (j = 0; j < i; j++) {
+            if (t->fields[j].name == f->name) {
+                error_at(C, fd->name_span, "duplicate member '%s' in struct '%s'", f->name,
+                         t->name);
+            }
+        }
+        if (fd->te->is_const) {
+            error_at(C, fd->te->span, "struct members cannot be const");
+        }
+        ft = resolve_te(C, fd->te);
+        if (!ft) {
+            error_at(C, fd->te->span, "struct members cannot be declared 'auto'");
+            ft = err_ty(C);
+        }
+        if (ft->kind == TY_VOID) {
+            error_at(C, fd->te->span, "struct member '%s' cannot have type 'void'", f->name);
+            ft = err_ty(C);
+        }
+        ensure_layout(C, ft);
+        if (ft->kind == TY_STRUCT && ft->state != 2) {
+            /* cycle already reported by the inner call */
+            if (ft == t) {
+                error_at(C, fd->name_span, "struct '%s' contains itself by value", t->name);
+            }
+            ft = err_ty(C);
+        }
+        f->type = ft;
+        f->offset = (uint32_t)offset;
+        offset += ft->slots;
+        if (offset > EC_MAX_TYPE_SLOTS) {
+            error_at(C, d->name_span, "struct '%s' is too large", t->name);
+            offset = 0;
+        }
+        if (!ft->plain) plain = 0;
+        if (ft->has_dyn) has_dyn = 1;
+    }
+    t->slots = (uint32_t)offset;
+    t->plain = plain;
+    t->has_dyn = has_dyn;
+    t->state = 2;
+}
+
+static void resolve_enum(Checker *C, ec_Type *t) {
+    const ec_Decl *d = t->decl;
+    int64_t next = 0;
+    size_t i;
+    if (t->state == 2) return;
+    if (t->state == 1) return; /* member values refer to each other; reported below */
+    t->state = 1;
+    for (i = 0; i < t->nmembers; i++) {
+        ec_Sym *m = t->members[i];
+        ec_EnumItem *it = &((ec_Decl *)d)->u.enum_.items[i];
+        int64_t v = next;
+        if (it->value) {
+            if (!const_int_expr(C, &it->value, "enum value", &v)) v = next;
+        }
+        if (v < INT32_MIN || v > INT32_MAX) {
+            error_at(C, it->name_span, "enum value %lld of '%s' does not fit in 'int'",
+                     (long long)v, m->name);
+            v = 0;
+        }
+        m->cv.kind = CV_INT;
+        m->cv.bits = (uint64_t)v;
+        m->state = 2;
+        next = v + 1;
+    }
+    t->state = 2;
+}
+
+/* ---- globals on demand --------------------------------------------------------------- */
+
+static void check_var_init(Checker *C, ec_VarDecl *v, ec_Sym *s);
+
+/* Make sure a global variable has a type (and, for constants, a value). */
+static void resolve_global(Checker *C, ec_Sym *s, ec_Span use) {
+    ec_VarDecl *v;
+    if (s->state == 2) return;
+    if (s->state == 1) {
+        error_at(C, use, "'%s' is used in its own initializer", s->name);
+        s->type = err_ty(C);
+        return;
+    }
+    v = &((ec_Decl *)s->decl)->u.var;
+    s->state = 1;
+    {
+        /* Initializers are checked in the global scope: hide any locals of
+         * the function whose body triggered this resolution. */
+        size_t saved_locals = C->locals.count, saved_scopes = C->scopes.count;
+        size_t saved_targets = C->targets.count;
+        ec_Sym *saved_func = C->cur_func;
+        ec_Type *saved_ret = C->cur_ret;
+        C->locals.count = 0;
+        C->scopes.count = 0;
+        C->targets.count = 0;
+        C->cur_func = NULL;
+        C->cur_ret = NULL;
+        check_var_init(C, v, s);
+        C->locals.count = saved_locals;
+        C->scopes.count = saved_scopes;
+        C->targets.count = saved_targets;
+        C->cur_func = saved_func;
+        C->cur_ret = saved_ret;
+    }
+    s->state = 2;
+}
+
+/* ---- format strings ------------------------------------------------------------------- */
+
+static ec_Fmt *parse_format(Checker *C, ec_Expr *fmt_e) {
+    const char *s = fmt_e->cv.s;
+    size_t n = fmt_e->cv.slen, i = 0;
+    EC_VEC(ec_FmtPiece) pieces = {NULL, 0, 0};
+    ec_Fmt *f = (ec_Fmt *)alloc(C, sizeof *f);
+    if (!f) return NULL;
+
+    while (i < n) {
+        ec_FmtPiece p;
+        memset(&p, 0, sizeof p);
+        if (s[i] != '%' || (i + 1 < n && s[i + 1] == '%')) {
+            size_t start = i;
+            if (s[i] == '%') {
+                p.text = s + i;
+                p.len = 1;
+                i += 2;
+            } else {
+                while (i < n && s[i] != '%') i++;
+                p.text = s + start;
+                p.len = (uint32_t)(i - start);
+            }
+            EC_VEC_PUSH(C->A, &pieces, p, &C->vec_err);
+            continue;
+        }
+        i++;
+        p.is_arg = 1;
+        p.width = -1;
+        p.prec = -1;
+        for (; i < n; i++) {
+            if (s[i] == '-') p.flags |= EC_FMT_MINUS;
+            else if (s[i] == '+') p.flags |= EC_FMT_PLUS;
+            else if (s[i] == ' ') p.flags |= EC_FMT_SPACE;
+            else if (s[i] == '0') p.flags |= EC_FMT_ZERO;
+            else if (s[i] == '#') p.flags |= EC_FMT_HASH;
+            else break;
+        }
+        if (i < n && s[i] >= '1' && s[i] <= '9') {
+            p.width = 0;
+            while (i < n && s[i] >= '0' && s[i] <= '9' && p.width < 1000)
+                p.width = p.width * 10 + (s[i++] - '0');
+        }
+        if (i < n && s[i] == '.') {
+            i++;
+            p.prec = 0;
+            while (i < n && s[i] >= '0' && s[i] <= '9' && p.prec < 1000)
+                p.prec = p.prec * 10 + (s[i++] - '0');
+        }
+        if (i >= n || !strchr("diuxXofFeEgGsc", s[i]) || s[i] == '\0') {
+            if (i < n && (s[i] == 'l' || s[i] == 'h' || s[i] == 'z')) {
+                error_at(C, fmt_e->span,
+                         "length modifiers like '%%%c' are not needed in EasyC formats; '%%d' "
+                         "accepts any integer type",
+                         s[i]);
+            } else if (i < n && s[i] == '*') {
+                error_at(C, fmt_e->span, "'*' width and precision are not supported in formats");
+            } else if (i < n) {
+                error_at(C, fmt_e->span, "unknown format specifier '%%%c'", s[i]);
+            } else {
+                error_at(C, fmt_e->span, "incomplete format specifier at end of format string");
+            }
+            EC_VEC_FREE(C->A, &pieces);
+            return NULL;
+        }
+        p.conv = s[i++];
+        f->nargs++;
+        EC_VEC_PUSH(C->A, &pieces, p, &C->vec_err);
+    }
+    f->count = (uint32_t)pieces.count;
+    f->pieces = pieces.count ? (ec_FmtPiece *)ec_arena_dup(C->arena, pieces.items,
+                                                           pieces.count * sizeof *pieces.items)
+                             : NULL;
+    EC_VEC_FREE(C->A, &pieces);
+    return f;
+}
+
+/* ---- expressions ----------------------------------------------------------------------- */
+
+static ec_Type *set_type(ec_Expr *e, ec_Type *t) {
+    e->type = t;
+    return t;
+}
+
+static int const_bool(const ec_Expr *e) {
+    return e->cv.kind == CV_BOOL ? (int)e->cv.bits : -1;
+}
+
+/* Fold an integer binary operation. Returns 1 if folded, 0 if not foldable,
+ * -1 after reporting an error. */
+static int fold_int(Checker *C, ec_Expr *e, ec_TokKind op, ec_Expr *l, ec_Expr *r, ec_Type *t) {
+    int untyped = t->kind == TY_UNTYPED_INT;
+    int sgn = untyped || ec_ty_is_signed(t);
+    unsigned bits = untyped ? 64 : ec_ty_int_bits(t);
+    uint64_t a = l->cv.bits, b = r->cv.bits, res = 0;
+    int ovf = 0;
+    TN tn = tname(t);
+
+    if (untyped && (l->cv.big || r->cv.big)) {
+        error_at(C, e->span, "integer constant is too large for arithmetic (cast it to "
+                             "'ulong' first)");
+        return -1;
+    }
+    switch (op) {
+    case TK_PLUS: case TK_MINUS: case TK_STAR:
+        if (sgn) {
+            int64_t ri;
+            ovf = op == TK_PLUS   ? ec_ckd_add_i64(&ri, (int64_t)a, (int64_t)b)
+                  : op == TK_MINUS ? ec_ckd_sub_i64(&ri, (int64_t)a, (int64_t)b)
+                                   : ec_ckd_mul_i64(&ri, (int64_t)a, (int64_t)b);
+            res = (uint64_t)ri;
+        } else {
+            if (op == TK_PLUS) {
+                res = a + b;
+                ovf = res < a;
+            } else if (op == TK_MINUS) {
+                res = a - b;
+                ovf = a < b;
+            } else {
+                res = a * b;
+                ovf = a != 0 && res / a != b;
+            }
+        }
+        break;
+    case TK_SLASH: case TK_PERCENT:
+        if (b == 0) {
+            error_at(C, e->span, "division by zero in constant expression");
+            return -1;
+        }
+        if (sgn) {
+            int64_t x = (int64_t)a, y = (int64_t)b;
+            if (x == INT64_MIN && y == -1) {
+                ovf = 1;
+                break;
+            }
+            res = (uint64_t)(op == TK_SLASH ? x / y : x % y);
+        } else {
+            res = op == TK_SLASH ? a / b : a % b;
+        }
+        break;
+    case TK_AMP: res = a & b; break;
+    case TK_PIPE: res = a | b; break;
+    case TK_CARET: res = a ^ b; break;
+    case TK_SHL: case TK_SHR: {
+        int rs = ec_ty_is_signed(r->type) || r->type->kind == TY_UNTYPED_INT;
+        if ((rs && (int64_t)b < 0) || b >= bits) {
+            error_at(C, e->span, "shift count %lld is out of range for '%s'",
+                     rs ? (long long)(int64_t)b : (long long)b, tn.s);
+            return -1;
+        }
+        if (op == TK_SHL) {
+            res = a << b;
+            if (sgn) {
+                int64_t back = (int64_t)res >> b;
+                ovf = back != (int64_t)a;
+            }
+        } else {
+            res = sgn ? (uint64_t)((int64_t)a >> b) : a >> b;
+        }
+        break;
+    }
+    case TK_EQ: case TK_NE: case TK_LT: case TK_LE: case TK_GT: case TK_GE: {
+        int c;
+        if (sgn) c = (int64_t)a < (int64_t)b ? -1 : (int64_t)a > (int64_t)b;
+        else c = a < b ? -1 : a > b;
+        memset(&e->cv, 0, sizeof e->cv);
+        e->cv.kind = CV_BOOL;
+        e->cv.bits = op == TK_EQ ? c == 0 : op == TK_NE ? c != 0 : op == TK_LT ? c < 0
+                     : op == TK_LE ? c <= 0 : op == TK_GT ? c > 0 : c >= 0;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+    if (!ovf && !untyped && !ec_int_fits(res, sgn, t)) ovf = 1;
+    if (ovf) {
+        error_at(C, e->span, "constant expression overflows '%s'", untyped ? "long" : tn.s);
+        return -1;
+    }
+    set_int_const(e, res);
+    return 1;
+}
+
+static int fold_float(Checker *C, ec_Expr *e, ec_TokKind op, double a, double b, ec_Type *t) {
+    double r;
+    (void)C;
+    switch (op) {
+    case TK_PLUS: r = a + b; break;
+    case TK_MINUS: r = a - b; break;
+    case TK_STAR: r = a * b; break;
+    case TK_SLASH: r = a / b; break;
+    case TK_EQ: case TK_NE: case TK_LT: case TK_LE: case TK_GT: case TK_GE:
+        memset(&e->cv, 0, sizeof e->cv);
+        e->cv.kind = CV_BOOL;
+        e->cv.bits = op == TK_EQ ? a == b : op == TK_NE ? a != b : op == TK_LT ? a < b
+                     : op == TK_LE ? a <= b : op == TK_GT ? a > b : a >= b;
+        return 1;
+    default: return 0;
+    }
+    if (t->kind == TY_F32) r = (double)(float)r;
+    memset(&e->cv, 0, sizeof e->cv);
+    e->cv.kind = CV_FLOAT;
+    e->cv.f = r;
+    return 1;
+}
+
+static const char *op_name(ec_TokKind op) {
+    return ec_tok_spelling(op);
+}
+
+static int is_comparison(ec_TokKind op) {
+    return op == TK_EQ || op == TK_NE || op == TK_LT || op == TK_LE || op == TK_GT ||
+           op == TK_GE;
+}
+
+/* Bring both operands of a binary operator to a common type. */
+static ec_Type *unify(Checker *C, ec_Expr *e, ec_Expr **lp, ec_Expr **rp, ec_TokKind op) {
+    ec_Type *lt = (*lp)->type, *rt = (*rp)->type;
+    char hint[128];
+    if (ec_ty_is_untyped(lt) && ec_ty_is_untyped(rt)) {
+        if (lt->kind == TY_UNTYPED_FLOAT || rt->kind == TY_UNTYPED_FLOAT) {
+            ec_Type *f = ty(C, TY_UNTYPED_FLOAT);
+            if (lt->kind == TY_UNTYPED_INT) {
+                const_convert(C, *lp, f);
+                (*lp)->type = f;
+            }
+            if (rt->kind == TY_UNTYPED_INT) {
+                const_convert(C, *rp, f);
+                (*rp)->type = f;
+            }
+            return f;
+        }
+        return lt;
+    }
+    if (ec_ty_is_untyped(lt) && (ec_ty_is_numeric(rt))) {
+        return coerce(C, lp, rt, "in this expression") ? rt : err_ty(C);
+    }
+    if (ec_ty_is_untyped(rt) && (ec_ty_is_numeric(lt))) {
+        return coerce(C, rp, lt, "in this expression") ? lt : err_ty(C);
+    }
+    if (ec_ty_equal(lt, rt)) return lt;
+    if (implicit_ok(rt, lt)) {
+        *rp = wrap_conv(C, *rp, lt);
+        return lt;
+    }
+    if (implicit_ok(lt, rt)) {
+        *lp = wrap_conv(C, *lp, rt);
+        return rt;
+    }
+    conversion_hint(lt, rt, hint, sizeof hint);
+    if (ec_ty_is_untyped(lt) || ec_ty_is_untyped(rt)) hint[0] = '\0';
+    {
+        TN a = tname(lt), b = tname(rt);
+        error_at(C, e->span, "mismatched types '%s' and '%s' for '%s'%s", a.s, b.s, op_name(op),
+                 hint);
+    }
+    return err_ty(C);
+}
+
+static int op_allowed(ec_TokKind op, const ec_Type *t) {
+    switch (op) {
+    case TK_PLUS: return ec_ty_is_numeric(t) || ec_ty_is_untyped(t) || t->kind == TY_STRING;
+    case TK_MINUS: case TK_STAR: case TK_SLASH:
+        return ec_ty_is_numeric(t) || ec_ty_is_untyped(t);
+    case TK_PERCENT: case TK_AMP: case TK_PIPE: case TK_CARET: case TK_SHL: case TK_SHR:
+        return ec_ty_is_int(t) || t->kind == TY_UNTYPED_INT;
+    case TK_EQ: case TK_NE:
+        return ec_ty_is_numeric(t) || ec_ty_is_untyped(t) || t->kind == TY_BOOL ||
+               t->kind == TY_CHAR || t->kind == TY_STRING || t->kind == TY_ENUM ||
+               (t->kind == TY_STRUCT && t->plain);
+    case TK_LT: case TK_LE: case TK_GT: case TK_GE:
+        return ec_ty_is_numeric(t) || ec_ty_is_untyped(t) || t->kind == TY_CHAR ||
+               t->kind == TY_STRING;
+    default: return 0;
+    }
+}
+
+static void report_bad_operands(Checker *C, ec_Expr *e, ec_TokKind op, const ec_Type *t) {
+    TN n = tname(t);
+    if (t->kind == TY_STRUCT && (op == TK_EQ || op == TK_NE)) {
+        error_at(C, e->span,
+                 "'%s' is not defined for struct '%s' because it contains strings or dynamic "
+                 "arrays; compare members instead",
+                 op_name(op), n.s);
+    } else if (op == TK_PERCENT && ec_ty_is_float(t)) {
+        error_at(C, e->span, "'%%' requires integer operands, not '%s'", n.s);
+    } else if (t->kind == TY_STRING && op != TK_PLUS) {
+        error_at(C, e->span, "operator '%s' cannot be applied to strings", op_name(op));
+    } else if (t->kind == TY_CHAR && (op == TK_PLUS || op == TK_MINUS)) {
+        error_at(C, e->span,
+                 "arithmetic on 'char' needs explicit casts, e.g. (char)((int)c + 1)");
+    } else {
+        error_at(C, e->span, "operator '%s' cannot be applied to '%s'", op_name(op), n.s);
+    }
+}
+
+static ec_Type *check_binary(Checker *C, ec_Expr *e) {
+    ec_TokKind op = e->u.binary.op;
+    ec_Type *lt = check_expr(C, &e->u.binary.l);
+    ec_Type *rt = check_expr(C, &e->u.binary.r);
+    ec_Expr *l, *r;
+    ec_Type *t;
+
+    if (is_err(lt) || is_err(rt)) return set_type(e, err_ty(C));
+
+    if (op == TK_ANDAND || op == TK_OROR) {
+        int ok = coerce(C, &e->u.binary.l, ty(C, TY_BOOL), "as an operand of a logical operator");
+        ok &= coerce(C, &e->u.binary.r, ty(C, TY_BOOL), "as an operand of a logical operator");
+        if (!ok) return set_type(e, err_ty(C));
+        l = e->u.binary.l;
+        r = e->u.binary.r;
+        if (const_bool(l) >= 0 && const_bool(r) >= 0) {
+            memset(&e->cv, 0, sizeof e->cv);
+            e->cv.kind = CV_BOOL;
+            e->cv.bits = op == TK_ANDAND ? (l->cv.bits && r->cv.bits) : (l->cv.bits || r->cv.bits);
+        }
+        e->u.binary.optype = ty(C, TY_BOOL);
+        return set_type(e, ty(C, TY_BOOL));
+    }
+
+    if (op == TK_SHL || op == TK_SHR) {
+        if (!(rt->kind == TY_UNTYPED_INT || ec_ty_is_int(rt))) {
+            TN n = tname(rt);
+            error_at(C, e->u.binary.r->span, "shift count must be an integer, not '%s'", n.s);
+            return set_type(e, err_ty(C));
+        }
+        if (!(lt->kind == TY_UNTYPED_INT && rt->kind == TY_UNTYPED_INT)) {
+            default_type(C, &e->u.binary.l);
+            default_type(C, &e->u.binary.r);
+        }
+        t = e->u.binary.l->type;
+        if (!op_allowed(op, t)) {
+            report_bad_operands(C, e, op, t);
+            return set_type(e, err_ty(C));
+        }
+        l = e->u.binary.l;
+        r = e->u.binary.r;
+        if (l->cv.kind == CV_INT && r->cv.kind == CV_INT && fold_int(C, e, op, l, r, t) < 0)
+            return set_type(e, err_ty(C));
+        e->u.binary.optype = t;
+        return set_type(e, t);
+    }
+
+    t = unify(C, e, &e->u.binary.l, &e->u.binary.r, op);
+    if (is_err(t)) return set_type(e, t);
+    if (t->kind == TY_ENUM && !ec_ty_equal(e->u.binary.l->type, e->u.binary.r->type)) {
+        TN a = tname(e->u.binary.l->type), b = tname(e->u.binary.r->type);
+        error_at(C, e->span, "cannot compare '%s' with '%s'", a.s, b.s);
+        return set_type(e, err_ty(C));
+    }
+    if (!op_allowed(op, t)) {
+        report_bad_operands(C, e, op, t);
+        return set_type(e, err_ty(C));
+    }
+    l = e->u.binary.l;
+    r = e->u.binary.r;
+    e->u.binary.optype = t;
+
+    /* constant folding */
+    if (l->cv.kind != CV_NONE && r->cv.kind != CV_NONE) {
+        if (l->cv.kind == CV_INT && r->cv.kind == CV_INT) {
+            if (fold_int(C, e, op, l, r, t) < 0) return set_type(e, err_ty(C));
+        } else if (l->cv.kind == CV_FLOAT && r->cv.kind == CV_FLOAT) {
+            fold_float(C, e, op, l->cv.f, r->cv.f, t);
+        } else if ((l->cv.kind == CV_BOOL || l->cv.kind == CV_CHAR) && l->cv.kind == r->cv.kind &&
+                   is_comparison(op)) {
+            uint64_t a = l->cv.bits, b = r->cv.bits;
+            memset(&e->cv, 0, sizeof e->cv);
+            e->cv.kind = CV_BOOL;
+            e->cv.bits = op == TK_EQ ? a == b : op == TK_NE ? a != b : op == TK_LT ? a < b
+                         : op == TK_LE ? a <= b : op == TK_GT ? a > b : a >= b;
+        } else if (l->cv.kind == CV_STR && r->cv.kind == CV_STR) {
+            if (op == TK_PLUS) {
+                char *buf = (char *)alloc(C, l->cv.slen + r->cv.slen + 1);
+                if (buf) {
+                    memcpy(buf, l->cv.s, l->cv.slen);
+                    memcpy(buf + l->cv.slen, r->cv.s, r->cv.slen);
+                    memset(&e->cv, 0, sizeof e->cv);
+                    e->cv.kind = CV_STR;
+                    e->cv.s = buf;
+                    e->cv.slen = l->cv.slen + r->cv.slen;
+                }
+            } else if (is_comparison(op)) {
+                size_t m = l->cv.slen < r->cv.slen ? l->cv.slen : r->cv.slen;
+                int c = memcmp(l->cv.s, r->cv.s, m);
+                if (c == 0) c = l->cv.slen < r->cv.slen ? -1 : l->cv.slen > r->cv.slen;
+                memset(&e->cv, 0, sizeof e->cv);
+                e->cv.kind = CV_BOOL;
+                e->cv.bits = op == TK_EQ ? c == 0 : op == TK_NE ? c != 0 : op == TK_LT ? c < 0
+                             : op == TK_LE ? c <= 0 : op == TK_GT ? c > 0 : c >= 0;
+            }
+        }
+    }
+    if (is_comparison(op)) {
+        /* Untyped operands of a comparison get their default type. */
+        if (ec_ty_is_untyped(t)) {
+            default_type(C, &e->u.binary.l);
+            default_type(C, &e->u.binary.r);
+            e->u.binary.optype = e->u.binary.l->type;
+        }
+        return set_type(e, ty(C, TY_BOOL));
+    }
+    return set_type(e, t);
+}
+
+static ec_Type *check_unary(Checker *C, ec_Expr *e) {
+    ec_TokKind op = e->u.unary.op;
+    ec_Type *t;
+    ec_Expr *x;
+    if (op == TK_AMP || op == TK_STAR) {
+        check_expr(C, &e->u.unary.x);
+        error_at(C, e->span, "%s is not supported yet (pointers are planned for milestone 2)",
+                 op == TK_AMP ? "taking an address with '&'" : "dereferencing with '*'");
+        return set_type(e, err_ty(C));
+    }
+    t = check_expr(C, &e->u.unary.x);
+    x = e->u.unary.x;
+    if (is_err(t)) return set_type(e, t);
+    switch (op) {
+    case TK_BANG:
+        if (!coerce(C, &e->u.unary.x, ty(C, TY_BOOL), "as the operand of '!'"))
+            return set_type(e, err_ty(C));
+        x = e->u.unary.x;
+        if (x->cv.kind == CV_BOOL) {
+            e->cv = x->cv;
+            e->cv.bits = !x->cv.bits;
+        }
+        return set_type(e, ty(C, TY_BOOL));
+    case TK_MINUS: case TK_PLUS:
+        if (!(ec_ty_is_numeric(t) || ec_ty_is_untyped(t))) {
+            TN n = tname(t);
+            error_at(C, e->span, "unary '%s' cannot be applied to '%s'", op_name(op), n.s);
+            return set_type(e, err_ty(C));
+        }
+        if (op == TK_MINUS && ec_ty_is_unsigned(t)) {
+            TN n = tname(t);
+            error_at(C, e->span, "cannot negate a value of unsigned type '%s'", n.s);
+            return set_type(e, err_ty(C));
+        }
+        if (op == TK_MINUS && x->cv.kind == CV_INT) {
+            if (t->kind == TY_UNTYPED_INT && x->cv.big) {
+                if (x->cv.bits == (uint64_t)1 << 63) {
+                    set_int_const(e, x->cv.bits); /* INT64_MIN */
+                } else {
+                    error_at(C, e->span, "integer constant is too large");
+                    return set_type(e, err_ty(C));
+                }
+            } else if ((int64_t)x->cv.bits == INT64_MIN ||
+                       (t->kind != TY_UNTYPED_INT && !ec_int_fits((uint64_t)-(int64_t)x->cv.bits, 1, t))) {
+                TN n = tname(t);
+                error_at(C, e->span, "constant expression overflows '%s'", n.s);
+                return set_type(e, err_ty(C));
+            } else {
+                set_int_const(e, (uint64_t)-(int64_t)x->cv.bits);
+            }
+        } else if (op == TK_MINUS && x->cv.kind == CV_FLOAT) {
+            e->cv = x->cv;
+            e->cv.f = -x->cv.f;
+        } else if (op == TK_PLUS) {
+            e->cv = x->cv;
+        }
+        return set_type(e, t);
+    case TK_TILDE:
+        if (!(ec_ty_is_int(t) || t->kind == TY_UNTYPED_INT)) {
+            TN n = tname(t);
+            error_at(C, e->span, "'~' requires an integer operand, not '%s'", n.s);
+            return set_type(e, err_ty(C));
+        }
+        if (x->cv.kind == CV_INT) {
+            set_int_const(e, t->kind == TY_UNTYPED_INT ? ~x->cv.bits : normalize_bits(~x->cv.bits, t));
+        }
+        return set_type(e, t);
+    default:
+        return set_type(e, err_ty(C));
+    }
+}
+
+/* Checks that `e` can be assigned to. Reports and returns 0 if not. */
+static int check_assignable(Checker *C, ec_Expr *e, const char *what) {
+    switch (e->kind) {
+    case E_IDENT: {
+        ec_Sym *s = e->u.ident.sym;
+        if (!s) return 0;
+        if (s->kind == SYM_ENUM_MEMBER) {
+            error_at(C, e->span, "cannot %s enum member '%s'", what, s->name);
+            return 0;
+        }
+        if (s->kind != SYM_VAR) {
+            error_at(C, e->span, "cannot %s '%s'", what, s->name);
+            return 0;
+        }
+        if (s->is_const) {
+            error_at(C, e->span, "cannot %s constant '%s'", what, s->name);
+            note_at(C, s->span, "'%s' is declared const here", s->name);
+            return 0;
+        }
+        return 1;
+    }
+    case E_MEMBER:
+        if (e->u.member.field < 0) {
+            error_at(C, e->span, "cannot %s '.len' (use array_push, array_pop and friends to "
+                                 "change a dynamic array's length)",
+                     what);
+            return 0;
+        }
+        return check_assignable(C, e->u.member.x, what);
+    case E_INDEX: {
+        ec_Type *xt = e->u.index.x->type;
+        if (xt->kind == TY_DYNARRAY) return 1;
+        if (xt->kind == TY_STRING) {
+            error_at(C, e->span, "cannot %s a byte of a string: strings are immutable "
+                                 "(build text with + or to_string)",
+                     what);
+            return 0;
+        }
+        return check_assignable(C, e->u.index.x, what);
+    }
+    default:
+        error_at(C, e->span, "cannot %s this expression (it is not a variable, member or "
+                             "element)",
+                 what);
+        return 0;
+    }
+}
+
+static int check_init(Checker *C, ec_InitList *il, ec_Type *t, ec_Span sp);
+
+static ec_Type *check_ident(Checker *C, ec_Expr *e) {
+    const char *name = e->u.ident.name;
+    ec_Sym *s = lookup(C, name);
+    if (!s) {
+        size_t i;
+        for (i = 0; i < sizeof future_builtins / sizeof future_builtins[0]; i++) {
+            if (strcmp(name, future_builtins[i]) == 0) {
+                error_at(C, e->span, "'%s' is not available yet (planned for a later milestone)",
+                         name);
+                return set_type(e, err_ty(C));
+            }
+        }
+        {
+            const char *sug = suggest_name(C, name, 0);
+            if (sug) error_at(C, e->span, "undeclared identifier '%s'; did you mean '%s'?", name, sug);
+            else error_at(C, e->span, "undeclared identifier '%s'", name);
+        }
+        return set_type(e, err_ty(C));
+    }
+    e->u.ident.sym = s;
+    switch (s->kind) {
+    case SYM_VAR:
+        /* `auto` globals need their initializer for a type and constants
+         * for their value; other globals are typed in the signature pass and
+         * may refer to each other freely. */
+        if (s->is_global && s->state != 2 &&
+            (!s->type || s->decl->u.var.te->is_const))
+            resolve_global(C, s, e->span);
+        if (!s->type) return set_type(e, err_ty(C));
+        if (s->is_const && s->cv.kind != CV_NONE) e->cv = s->cv;
+        return set_type(e, s->type);
+    case SYM_ENUM_MEMBER:
+        if (s->type->state != 2) resolve_enum(C, s->type);
+        if (s->state != 2) {
+            error_at(C, e->span, "enum member '%s' is used before its value is known", s->name);
+            return set_type(e, err_ty(C));
+        }
+        e->cv = s->cv;
+        return set_type(e, s->type);
+    case SYM_FUNC: case SYM_BUILTIN:
+        error_at(C, e->span, "function '%s' used as a value (function pointers are not "
+                             "supported yet)",
+                 s->name);
+        return set_type(e, err_ty(C));
+    case SYM_TYPE:
+        error_at(C, e->span, "'%s' is a type, not a value", s->name);
+        return set_type(e, err_ty(C));
+    }
+    return set_type(e, err_ty(C));
+}
+
+static int check_args_count(Checker *C, ec_Expr *e, const char *name, size_t want_min,
+                            size_t want_max) {
+    size_t n = e->u.call.nargs;
+    if (n < want_min || n > want_max) {
+        if (want_min == want_max)
+            error_at(C, e->span, "'%s' expects %u argument%s but %u %s given", name,
+                     (unsigned)want_min, want_min == 1 ? "" : "s", (unsigned)n,
+                     n == 1 ? "was" : "were");
+        else
+            error_at(C, e->span, "'%s' expects %u to %u arguments but %u %s given", name,
+                     (unsigned)want_min, (unsigned)want_max, (unsigned)n, n == 1 ? "was" : "were");
+        return 0;
+    }
+    return 1;
+}
+
+static ec_Type *check_print(Checker *C, ec_Expr *e) {
+    ec_Expr **args = e->u.call.args;
+    size_t n = e->u.call.nargs, i, ai;
+    ec_Fmt *f;
+    if (n == 0) {
+        error_at(C, e->span, "'print' expects a format string");
+        return set_type(e, err_ty(C));
+    }
+    for (i = 0; i < n; i++) check_expr(C, &args[i]);
+    for (i = 0; i < n; i++)
+        if (is_err(args[i]->type)) return set_type(e, err_ty(C));
+    if (args[0]->type->kind != TY_STRING || args[0]->cv.kind != CV_STR) {
+        error_at(C, args[0]->span,
+                 args[0]->type->kind == TY_STRING
+                     ? "the format passed to 'print' must be a string literal (to print a "
+                       "string variable, use print(\"%%s\", value))"
+                     : "the first argument of 'print' must be a format string literal");
+        return set_type(e, err_ty(C));
+    }
+    f = parse_format(C, args[0]);
+    if (!f) return set_type(e, err_ty(C));
+    if (f->nargs != n - 1) {
+        error_at(C, e->span, "format string expects %u argument%s but %u %s given",
+                 (unsigned)f->nargs, f->nargs == 1 ? "" : "s", (unsigned)(n - 1),
+                 n - 1 == 1 ? "was" : "were");
+        return set_type(e, err_ty(C));
+    }
+    ai = 1;
+    for (i = 0; i < f->count; i++) {
+        ec_FmtPiece *p = &f->pieces[i];
+        ec_Expr **ap;
+        ec_Type *at;
+        if (!p->is_arg) continue;
+        ap = &args[ai++];
+        switch (p->conv) {
+        case 'd': case 'i': case 'u': case 'x': case 'X': case 'o':
+            default_type(C, ap);
+            at = (*ap)->type;
+            if (!ec_ty_is_int(at)) {
+                TN tn = tname(at);
+                const char *hint = ec_ty_is_float(at) ? " (use %f, %g or %e for floating-point)"
+                                   : at->kind == TY_STRING ? " (use %s for strings)"
+                                   : at->kind == TY_CHAR ? " (use %c for characters)"
+                                   : at->kind == TY_ENUM ? " (cast enum values with (int))"
+                                   : "";
+                error_at(C, (*ap)->span, "'%%%c' expects an integer but the argument is '%s'%s",
+                         p->conv, tn.s, hint);
+            }
+            break;
+        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G':
+            if ((*ap)->type->kind == TY_UNTYPED_INT || (*ap)->type->kind == TY_UNTYPED_FLOAT)
+                coerce(C, ap, ty(C, TY_F64), "");
+            at = (*ap)->type;
+            if (!ec_ty_is_float(at)) {
+                TN tn = tname(at);
+                error_at(C, (*ap)->span,
+                         "'%%%c' expects a float or double but the argument is '%s'%s", p->conv,
+                         tn.s, ec_ty_is_int(at) ? " (use %d for integers)" : "");
+            }
+            break;
+        case 's':
+            at = (*ap)->type;
+            if (at->kind != TY_STRING && at->kind != TY_BOOL) {
+                TN tn = tname(at);
+                default_type(C, ap);
+                error_at(C, (*ap)->span, "'%%s' expects a string or bool but the argument is "
+                                         "'%s'",
+                         tn.s);
+            }
+            break;
+        case 'c':
+            at = (*ap)->type;
+            if (at->kind != TY_CHAR) {
+                TN tn = tname(at);
+                default_type(C, ap);
+                error_at(C, (*ap)->span, "'%%c' expects a char but the argument is '%s'", tn.s);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    e->u.call.fmt = f;
+    return set_type(e, ty(C, TY_VOID));
+}
+
+static ec_Type *check_dynarr_arg(Checker *C, ec_Expr **ap, const char *fname) {
+    ec_Type *t = check_expr(C, ap);
+    if (is_err(t)) return t;
+    if (t->kind != TY_DYNARRAY) {
+        TN n = tname(t);
+        error_at(C, (*ap)->span, "'%s' needs a dynamic array (declared T name[..]), not '%s'",
+                 fname, n.s);
+        return err_ty(C);
+    }
+    return t;
+}
+
+static int check_index_arg(Checker *C, ec_Expr **ap, const char *what) {
+    ec_Type *t = check_expr(C, ap);
+    if (is_err(t)) return 0;
+    default_type(C, ap);
+    t = (*ap)->type;
+    if (!ec_ty_is_int(t)) {
+        TN n = tname(t);
+        error_at(C, (*ap)->span, "%s must be an integer, not '%s'", what, n.s);
+        return 0;
+    }
+    return 1;
+}
+
+static ec_Type *check_builtin_call(Checker *C, ec_Expr *e, ec_Builtin b, const char *name) {
+    ec_Expr **args = e->u.call.args;
+    ec_Type *t;
+    e->u.call.builtin = b;
+    switch (b) {
+    case BI_PRINT:
+        return check_print(C, e);
+    case BI_TO_STRING:
+        if (!check_args_count(C, e, name, 1, 1)) return set_type(e, err_ty(C));
+        t = check_expr(C, &args[0]);
+        if (is_err(t)) return set_type(e, err_ty(C));
+        default_type(C, &args[0]);
+        t = args[0]->type;
+        if (!(ec_ty_is_numeric(t) || t->kind == TY_BOOL || t->kind == TY_CHAR ||
+              t->kind == TY_STRING)) {
+            TN n = tname(t);
+            error_at(C, args[0]->span, "to_string cannot format a value of type '%s'%s", n.s,
+                     t->kind == TY_ENUM ? " (cast enum values with (int))" : "");
+            return set_type(e, err_ty(C));
+        }
+        return set_type(e, ty(C, TY_STRING));
+    case BI_ASSERT:
+        if (!check_args_count(C, e, name, 1, 2)) return set_type(e, err_ty(C));
+        check_expr_to(C, &args[0], ty(C, TY_BOOL), "as the condition of 'assert'");
+        if (e->u.call.nargs == 2)
+            check_expr_to(C, &args[1], ty(C, TY_STRING), "as the message of 'assert'");
+        return set_type(e, ty(C, TY_VOID));
+    case BI_ARRAY_PUSH:
+        if (!check_args_count(C, e, name, 2, 2)) return set_type(e, err_ty(C));
+        t = check_dynarr_arg(C, &args[0], name);
+        if (is_err(t)) return set_type(e, err_ty(C));
+        check_expr_to(C, &args[1], t->elem, "in argument 2 of 'array_push'");
+        return set_type(e, ty(C, TY_VOID));
+    case BI_ARRAY_POP:
+        if (!check_args_count(C, e, name, 1, 1)) return set_type(e, err_ty(C));
+        t = check_dynarr_arg(C, &args[0], name);
+        if (is_err(t)) return set_type(e, err_ty(C));
+        return set_type(e, t->elem);
+    case BI_ARRAY_INSERT:
+        if (!check_args_count(C, e, name, 3, 3)) return set_type(e, err_ty(C));
+        t = check_dynarr_arg(C, &args[0], name);
+        check_index_arg(C, &args[1], "the index");
+        if (is_err(t)) return set_type(e, err_ty(C));
+        check_expr_to(C, &args[2], t->elem, "in argument 3 of 'array_insert'");
+        return set_type(e, ty(C, TY_VOID));
+    case BI_ARRAY_REMOVE:
+        if (!check_args_count(C, e, name, 2, 2)) return set_type(e, err_ty(C));
+        t = check_dynarr_arg(C, &args[0], name);
+        check_index_arg(C, &args[1], "the index");
+        return set_type(e, ty(C, TY_VOID));
+    case BI_ARRAY_CLEAR:
+        if (!check_args_count(C, e, name, 1, 1)) return set_type(e, err_ty(C));
+        check_dynarr_arg(C, &args[0], name);
+        return set_type(e, ty(C, TY_VOID));
+    case BI_WRAPPING_ADD: case BI_WRAPPING_SUB: case BI_WRAPPING_MUL: {
+        ec_Type *lt, *rt;
+        if (!check_args_count(C, e, name, 2, 2)) return set_type(e, err_ty(C));
+        lt = check_expr(C, &args[0]);
+        rt = check_expr(C, &args[1]);
+        if (is_err(lt) || is_err(rt)) return set_type(e, err_ty(C));
+        t = unify(C, e, &args[0], &args[1], TK_PLUS);
+        if (is_err(t)) return set_type(e, t);
+        if (ec_ty_is_untyped(t)) {
+            default_type(C, &args[0]);
+            default_type(C, &args[1]);
+            t = args[0]->type;
+        }
+        if (!ec_ty_is_int(t)) {
+            TN n = tname(t);
+            error_at(C, e->span, "'%s' needs integer operands, not '%s'", name, n.s);
+            return set_type(e, err_ty(C));
+        }
+        return set_type(e, t);
+    }
+    default:
+        return set_type(e, err_ty(C));
+    }
+}
+
+static ec_Type *check_call(Checker *C, ec_Expr *e) {
+    ec_Expr *callee = e->u.call.callee;
+    ec_Sym *s;
+    size_t i, n = e->u.call.nargs;
+
+    if (callee->kind != E_IDENT) {
+        size_t k;
+        check_expr(C, &e->u.call.callee);
+        for (k = 0; k < n; k++) check_expr(C, &e->u.call.args[k]);
+        if (!is_err(e->u.call.callee->type))
+            error_at(C, callee->span, "only named functions can be called (function pointers "
+                                      "are not supported yet)");
+        return set_type(e, err_ty(C));
+    }
+    s = lookup(C, callee->u.ident.name);
+    if (!s || (s->kind != SYM_FUNC && s->kind != SYM_BUILTIN)) {
+        if (!s) {
+            check_ident(C, callee); /* reports undeclared + suggestion */
+        } else {
+            error_at(C, callee->span, "'%s' is not a function", s->name);
+        }
+        for (i = 0; i < n; i++) check_expr(C, &e->u.call.args[i]);
+        return set_type(e, err_ty(C));
+    }
+    callee->u.ident.sym = s;
+    if (s->kind == SYM_BUILTIN) return check_builtin_call(C, e, s->builtin, s->name);
+
+    e->u.call.func = s;
+    if (n != s->nparams) {
+        error_at(C, e->span, "'%s' expects %u argument%s but %u %s given", s->name,
+                 (unsigned)s->nparams, s->nparams == 1 ? "" : "s", (unsigned)n,
+                 n == 1 ? "was" : "were");
+        note_at(C, s->span, "'%s' is declared here", s->name);
+        for (i = 0; i < n; i++) check_expr(C, &e->u.call.args[i]);
+        return set_type(e, s->type ? s->type : err_ty(C));
+    }
+    for (i = 0; i < n; i++) {
+        char ctx[96];
+        snprintf(ctx, sizeof ctx, "in argument %u of '%s'", (unsigned)(i + 1), s->name);
+        check_expr_to(C, &e->u.call.args[i], s->params[i] ? s->params[i] : err_ty(C), ctx);
+    }
+    return set_type(e, s->type ? s->type : err_ty(C));
+}
+
+static ec_Type *check_member(Checker *C, ec_Expr *e) {
+    ec_Type *t = check_expr(C, &e->u.member.x);
+    const char *name = e->u.member.name;
+    size_t i;
+    if (is_err(t)) return set_type(e, t);
+    if (e->u.member.arrow) {
+        error_at(C, e->span, "'->' needs a pointer (pointers are not supported yet); use '.' "
+                             "to access members of a struct value");
+        return set_type(e, err_ty(C));
+    }
+    if (t->kind == TY_STRUCT) {
+        for (i = 0; i < t->nfields; i++) {
+            if (t->fields[i].name == name) {
+                e->u.member.field = (int)i;
+                return set_type(e, t->fields[i].type);
+            }
+        }
+        {
+            const char *sug = suggest_field(t, name);
+            if (sug)
+                error_at(C, e->u.member.name_span,
+                         "struct '%s' has no member named '%s'; did you mean '%s'?", t->name,
+                         name, sug);
+            else
+                error_at(C, e->u.member.name_span, "struct '%s' has no member named '%s'",
+                         t->name, name);
+        }
+        return set_type(e, err_ty(C));
+    }
+    if ((t->kind == TY_ARRAY || t->kind == TY_DYNARRAY || t->kind == TY_STRING) &&
+        strcmp(name, "len") == 0) {
+        e->u.member.field = -1;
+        if (t->kind == TY_ARRAY) set_int_const(e, t->len);
+        else if (t->kind == TY_STRING && e->u.member.x->cv.kind == CV_STR)
+            set_int_const(e, e->u.member.x->cv.slen);
+        return set_type(e, ty(C, TY_I32));
+    }
+    {
+        TN n = tname(t);
+        if (t->kind == TY_ARRAY || t->kind == TY_DYNARRAY || t->kind == TY_STRING)
+            error_at(C, e->u.member.name_span, "'%s' has no member named '%s' (only '.len')", n.s,
+                     name);
+        else
+            error_at(C, e->u.member.name_span, "'%s' has no members (it is not a struct)", n.s);
+    }
+    return set_type(e, err_ty(C));
+}
+
+static ec_Type *check_index(Checker *C, ec_Expr *e) {
+    ec_Type *t = check_expr(C, &e->u.index.x);
+    int ok = check_index_arg(C, &e->u.index.idx, "an array index");
+    ec_Expr *idx = e->u.index.idx;
+    if (is_err(t) || !ok) return set_type(e, err_ty(C));
+    if (t->kind == TY_ARRAY || t->kind == TY_DYNARRAY || t->kind == TY_STRING) {
+        if (idx->cv.kind == CV_INT) {
+            int neg = ec_ty_is_signed(idx->type) && (int64_t)idx->cv.bits < 0;
+            if (neg || (t->kind == TY_ARRAY && idx->cv.bits >= t->len)) {
+                TN n = tname(t);
+                error_at(C, idx->span, "index %lld is out of range for '%s'",
+                         (long long)(int64_t)idx->cv.bits, n.s);
+                return set_type(e, err_ty(C));
+            }
+        }
+        if (t->kind == TY_STRING) return set_type(e, ty(C, TY_U8));
+        return set_type(e, t->elem);
+    }
+    {
+        TN n = tname(t);
+        error_at(C, e->span, "cannot index a value of type '%s'", n.s);
+    }
+    return set_type(e, err_ty(C));
+}
+
+static ec_Type *check_slice(Checker *C, ec_Expr *e) {
+    ec_Type *t = check_expr(C, &e->u.slice.x);
+    int ok = 1;
+    if (e->u.slice.lo) ok &= check_index_arg(C, &e->u.slice.lo, "a slice bound");
+    if (e->u.slice.hi) ok &= check_index_arg(C, &e->u.slice.hi, "a slice bound");
+    if (is_err(t) || !ok) return set_type(e, err_ty(C));
+    if (t->kind == TY_STRING) return set_type(e, t);
+    if (t->kind == TY_ARRAY || t->kind == TY_DYNARRAY) {
+        error_at(C, e->span, "array slices are not supported yet (planned for milestone 2)");
+        return set_type(e, err_ty(C));
+    }
+    {
+        TN n = tname(t);
+        error_at(C, e->span, "cannot slice a value of type '%s'", n.s);
+    }
+    return set_type(e, err_ty(C));
+}
+
+static ec_Type *check_cast(Checker *C, ec_Expr *e) {
+    ec_Type *to = resolve_te(C, e->u.cast.te);
+    ec_Type *from;
+    ec_Expr *x;
+    if (!to) {
+        error_at(C, e->u.cast.te->span, "cannot cast to 'auto'");
+        to = err_ty(C);
+    }
+    from = check_expr(C, &e->u.cast.x);
+    if (is_err(to) || is_err(from)) return set_type(e, err_ty(C));
+    x = e->u.cast.x;
+
+    if (ec_ty_is_untyped(from) && !(from->kind == TY_UNTYPED_FLOAT && to->kind == TY_ENUM)) {
+        /* (T)constant: convert and range-check now rather than at run time. */
+        if (ec_ty_is_numeric(to) || to->kind == TY_CHAR || to->kind == TY_ENUM) {
+            if (from->kind == TY_UNTYPED_FLOAT && to->kind == TY_CHAR) {
+                error_at(C, e->span, "cannot cast a floating-point constant to 'char'");
+                return set_type(e, err_ty(C));
+            }
+            goto fold;
+        }
+    }
+    if (ec_ty_is_untyped(from)) {
+        default_type(C, &e->u.cast.x);
+        x = e->u.cast.x;
+        from = x->type;
+    }
+    if (!explicit_ok(from, to)) {
+        TN f = tname(from), t = tname(to);
+        const char *hint = "";
+        if (to->kind == TY_STRING) hint = " (use to_string() to format a value as text)";
+        else if (from->kind == TY_STRING && ec_ty_is_numeric(to))
+            hint = " (parse_int and parse_double are planned for milestone 2)";
+        else if (to->kind == TY_BOOL && ec_ty_is_numeric(from))
+            hint = " (compare explicitly instead, e.g. x != 0)";
+        error_at(C, e->span, "cannot cast '%s' to '%s'%s", f.s, t.s, hint);
+        return set_type(e, err_ty(C));
+    }
+    if (x->cv.kind == CV_NONE) return set_type(e, to);
+
+fold:
+    e->cv = x->cv;
+    e->type = from;
+    if (!const_convert(C, e, to)) {
+        TN n = tname(to);
+        char v[40];
+        if (x->cv.kind == CV_INT) {
+            const_int_str(&x->cv, const_is_signed(x), v, sizeof v);
+            error_at(C, e->span, "constant %s does not fit in '%s'", v, n.s);
+        } else {
+            error_at(C, e->span, "constant value is out of range for '%s'", n.s);
+        }
+        return set_type(e, err_ty(C));
+    }
+    if (to->kind == TY_ENUM) {
+        size_t i;
+        int found = 0;
+        resolve_enum(C, to);
+        for (i = 0; i < to->nmembers; i++)
+            if (to->members[i]->cv.bits == e->cv.bits) found = 1;
+        if (!found) {
+            error_at(C, e->span, "%lld is not a value of enum '%s'",
+                     (long long)(int64_t)e->cv.bits, to->name);
+            return set_type(e, err_ty(C));
+        }
+    }
+    /* The operand is never evaluated, but keep it fully typed. */
+    if (ec_ty_is_untyped(x->type)) {
+        ec_Const keep = e->cv;
+        e->type = to;
+        default_type(C, &e->u.cast.x);
+        e->cv = keep;
+    }
+    return set_type(e, to);
+}
+
+static ec_Type *check_cond(Checker *C, ec_Expr *e) {
+    ec_Type *at, *bt, *t;
+    check_expr_to(C, &e->u.cond.c, ty(C, TY_BOOL), "as the condition of '?:'");
+    at = check_expr(C, &e->u.cond.a);
+    bt = check_expr(C, &e->u.cond.b);
+    if (is_err(at) || is_err(bt) || is_err(e->u.cond.c->type)) return set_type(e, err_ty(C));
+    if (ec_ty_equal(at, bt)) {
+        t = at;
+    } else {
+        t = unify(C, e, &e->u.cond.a, &e->u.cond.b, TK_QUESTION);
+        if (is_err(t)) return set_type(e, t);
+    }
+    if (ec_ty_is_untyped(t)) {
+        default_type(C, &e->u.cond.a);
+        default_type(C, &e->u.cond.b);
+        t = e->u.cond.a->type;
+        if (!ec_ty_equal(t, e->u.cond.b->type)) {
+            t = unify(C, e, &e->u.cond.a, &e->u.cond.b, TK_QUESTION);
+        }
+    }
+    if (t->kind == TY_VOID) {
+        error_at(C, e->span, "'?:' branches cannot be void");
+        return set_type(e, err_ty(C));
+    }
+    {
+        int c = const_bool(e->u.cond.c);
+        if (c >= 0) {
+            ec_Expr *pick = c ? e->u.cond.a : e->u.cond.b;
+            if (pick->cv.kind != CV_NONE) e->cv = pick->cv;
+        }
+    }
+    return set_type(e, t);
+}
+
+static ec_Type *check_assign(Checker *C, ec_Expr *e) {
+    ec_TokKind op = e->u.assign.op;
+    ec_Type *lt = check_expr(C, &e->u.assign.lhs);
+    ec_Type *rt;
+    if (is_err(lt)) {
+        if (e->u.assign.rhs->kind != E_INITLIST) check_expr(C, &e->u.assign.rhs);
+        return set_type(e, err_ty(C));
+    }
+    if (!check_assignable(C, e->u.assign.lhs, "assign to")) {
+        if (e->u.assign.rhs->kind != E_INITLIST) check_expr(C, &e->u.assign.rhs);
+        return set_type(e, err_ty(C));
+    }
+    e->u.assign.optype = lt;
+    if (op == TK_ASSIGN) {
+        check_expr_to(C, &e->u.assign.rhs, lt, "in assignment");
+        return set_type(e, lt);
+    }
+    rt = check_expr(C, &e->u.assign.rhs);
+    if (is_err(rt)) return set_type(e, err_ty(C));
+    {
+        ec_TokKind bop;
+        switch (op) {
+        case TK_PLUS_ASSIGN: bop = TK_PLUS; break;
+        case TK_MINUS_ASSIGN: bop = TK_MINUS; break;
+        case TK_STAR_ASSIGN: bop = TK_STAR; break;
+        case TK_SLASH_ASSIGN: bop = TK_SLASH; break;
+        case TK_PERCENT_ASSIGN: bop = TK_PERCENT; break;
+        case TK_AMP_ASSIGN: bop = TK_AMP; break;
+        case TK_PIPE_ASSIGN: bop = TK_PIPE; break;
+        case TK_CARET_ASSIGN: bop = TK_CARET; break;
+        case TK_SHL_ASSIGN: bop = TK_SHL; break;
+        default: bop = TK_SHR; break;
+        }
+        if (!op_allowed(bop, lt)) {
+            report_bad_operands(C, e, bop, lt);
+            return set_type(e, err_ty(C));
+        }
+        if (bop == TK_SHL || bop == TK_SHR) {
+            default_type(C, &e->u.assign.rhs);
+            if (!ec_ty_is_int(e->u.assign.rhs->type)) {
+                TN n = tname(e->u.assign.rhs->type);
+                error_at(C, e->u.assign.rhs->span, "shift count must be an integer, not '%s'",
+                         n.s);
+                return set_type(e, err_ty(C));
+            }
+        } else {
+            char ctx[48];
+            snprintf(ctx, sizeof ctx, "in '%s'", op_name(op));
+            if (!coerce(C, &e->u.assign.rhs, lt, ctx)) return set_type(e, err_ty(C));
+        }
+    }
+    return set_type(e, lt);
+}
+
+static ec_Type *check_expr_inner(Checker *C, ec_Expr *e) {
+    switch (e->kind) {
+    case E_INT:
+        memset(&e->cv, 0, sizeof e->cv);
+        e->cv.kind = CV_INT;
+        e->cv.bits = e->u.ilit.value;
+        e->cv.big = e->u.ilit.value > (uint64_t)INT64_MAX;
+        return set_type(e, ty(C, TY_UNTYPED_INT));
+    case E_FLOAT:
+        memset(&e->cv, 0, sizeof e->cv);
+        e->cv.kind = CV_FLOAT;
+        e->cv.f = e->u.flit.value;
+        return set_type(e, ty(C, TY_UNTYPED_FLOAT));
+    case E_CHAR:
+        memset(&e->cv, 0, sizeof e->cv);
+        e->cv.kind = CV_CHAR;
+        e->cv.bits = e->u.clit.value;
+        return set_type(e, ty(C, TY_CHAR));
+    case E_STRING:
+        memset(&e->cv, 0, sizeof e->cv);
+        e->cv.kind = CV_STR;
+        e->cv.s = e->u.slit.s;
+        e->cv.slen = e->u.slit.len;
+        return set_type(e, ty(C, TY_STRING));
+    case E_BOOL:
+        memset(&e->cv, 0, sizeof e->cv);
+        e->cv.kind = CV_BOOL;
+        e->cv.bits = (uint64_t)e->u.blit.value;
+        return set_type(e, ty(C, TY_BOOL));
+    case E_NULL:
+        error_at(C, e->span, "NULL is not supported yet (pointers are planned for milestone 2)");
+        return set_type(e, err_ty(C));
+    case E_IDENT: return check_ident(C, e);
+    case E_UNARY: return check_unary(C, e);
+    case E_INCDEC: {
+        ec_Type *t = check_expr(C, &e->u.incdec.x);
+        const char *what = e->u.incdec.op == TK_INC ? "increment" : "decrement";
+        if (is_err(t)) return set_type(e, t);
+        if (!ec_ty_is_numeric(t)) {
+            TN n = tname(t);
+            error_at(C, e->span, "cannot %s a value of type '%s'", what, n.s);
+            return set_type(e, err_ty(C));
+        }
+        if (!check_assignable(C, e->u.incdec.x, what)) return set_type(e, err_ty(C));
+        return set_type(e, t);
+    }
+    case E_BINARY: return check_binary(C, e);
+    case E_ASSIGN: return check_assign(C, e);
+    case E_COND: return check_cond(C, e);
+    case E_CALL: return check_call(C, e);
+    case E_MEMBER: return check_member(C, e);
+    case E_INDEX: return check_index(C, e);
+    case E_SLICE: return check_slice(C, e);
+    case E_CAST: return check_cast(C, e);
+    case E_COMPOUND: {
+        ec_Type *t = resolve_te(C, e->u.compound.te);
+        if (!t) {
+            error_at(C, e->span, "compound literals need a type, not 'auto'");
+            return set_type(e, err_ty(C));
+        }
+        if (is_err(t)) return set_type(e, t);
+        if (!check_init(C, &e->u.compound.init, t, e->span)) return set_type(e, err_ty(C));
+        return set_type(e, t);
+    }
+    case E_INITLIST:
+        error_at(C, e->span, "this initializer list has no type here; write it as "
+                             "TypeName{...}");
+        return set_type(e, err_ty(C));
+    case E_SIZEOF:
+        error_at(C, e->span, "sizeof is not supported yet (planned for milestone 2)");
+        return set_type(e, err_ty(C));
+    case E_NEW:
+        error_at(C, e->span, "'new' is not supported yet (planned for milestone 2)");
+        return set_type(e, err_ty(C));
+    case E_CONV:
+        return e->type;
+    }
+    return set_type(e, err_ty(C));
+}
+
+static ec_Type *check_expr(Checker *C, ec_Expr **ep) {
+    ec_Expr *e = *ep;
+    if (!e) return err_ty(C);
+    if (e->type) return e->type; /* already checked (e.g. hoisted) */
+    return check_expr_inner(C, e);
+}
+
+/* Check an expression whose type must be `to` (initializers, arguments, ...).
+ * Brace initializer lists take their type from `to`. */
+static int check_expr_to(Checker *C, ec_Expr **ep, ec_Type *to, const char *ctx) {
+    ec_Expr *e = *ep;
+    if (!e) return 0;
+    if (e->kind == E_INITLIST) {
+        if (is_err(to)) return 0;
+        if (!check_init(C, &e->u.initlist, to, e->span)) {
+            e->type = err_ty(C);
+            return 0;
+        }
+        e->type = to;
+        return 1;
+    }
+    if (is_err(check_expr(C, ep))) return 0;
+    return coerce(C, ep, to, ctx);
+}
+
+static int check_init(Checker *C, ec_InitList *il, ec_Type *t, ec_Span sp) {
+    size_t i;
+    int ok = 1;
+    if (t->kind == TY_STRUCT) {
+        unsigned char *seen;
+        size_t next = 0;
+        resolve_struct(C, t);
+        seen = (unsigned char *)alloc(C, t->nfields + 1);
+        if (!seen) return 0;
+        for (i = 0; i < il->count; i++) {
+            ec_InitItem *it = &il->items[i];
+            size_t fi;
+            char ctx[96];
+            if (it->desig == DESIG_INDEX) {
+                error_at(C, it->desig_span, "'[index] =' designators are for arrays; use "
+                                            "'.member =' in a struct initializer");
+                ok = 0;
+                continue;
+            }
+            if (it->desig == DESIG_FIELD) {
+                for (fi = 0; fi < t->nfields; fi++)
+                    if (t->fields[fi].name == it->field) break;
+                if (fi == t->nfields) {
+                    const char *sug = suggest_field(t, it->field);
+                    if (sug)
+                        error_at(C, it->desig_span,
+                                 "struct '%s' has no member named '%s'; did you mean '%s'?",
+                                 t->name, it->field, sug);
+                    else
+                        error_at(C, it->desig_span, "struct '%s' has no member named '%s'",
+                                 t->name, it->field);
+                    ok = 0;
+                    continue;
+                }
+            } else {
+                fi = next;
+                if (fi >= t->nfields) {
+                    error_at(C, it->value->span, "too many initializers for struct '%s'",
+                             t->name);
+                    ok = 0;
+                    break;
+                }
+            }
+            if (seen[fi]) {
+                error_at(C, it->desig ? it->desig_span : it->value->span,
+                         "member '%s' is initialized more than once", t->fields[fi].name);
+                ok = 0;
+            }
+            seen[fi] = 1;
+            next = fi + 1;
+            it->slot = (int64_t)fi;
+            snprintf(ctx, sizeof ctx, "for member '%s'", t->fields[fi].name);
+            ok &= check_expr_to(C, &it->value, t->fields[fi].type, ctx);
+        }
+        return ok;
+    }
+    if (t->kind == TY_ARRAY || t->kind == TY_DYNARRAY) {
+        int64_t next = 0;
+        for (i = 0; i < il->count; i++) {
+            ec_InitItem *it = &il->items[i];
+            int64_t idx = next;
+            if (it->desig == DESIG_FIELD) {
+                error_at(C, it->desig_span, "'.member =' designators are for structs");
+                ok = 0;
+                continue;
+            }
+            if (it->desig == DESIG_INDEX) {
+                if (t->kind == TY_DYNARRAY) {
+                    error_at(C, it->desig_span, "dynamic array initializers cannot use "
+                                                "'[index] =' designators");
+                    ok = 0;
+                    continue;
+                }
+                if (!const_int_expr(C, &it->index, "array designator", &idx)) {
+                    ok = 0;
+                    continue;
+                }
+            }
+            if (t->kind == TY_ARRAY && (idx < 0 || idx >= (int64_t)t->len)) {
+                TN n = tname(t);
+                if (it->desig == DESIG_INDEX)
+                    error_at(C, it->desig_span, "index %lld is out of range for '%s'",
+                             (long long)idx, n.s);
+                else
+                    error_at(C, it->value->span, "too many initializers for '%s'", n.s);
+                ok = 0;
+                break;
+            }
+            it->slot = idx;
+            next = idx + 1;
+            ok &= check_expr_to(C, &it->value, t->elem, "in array initializer");
+        }
+        return ok;
+    }
+    {
+        TN n = tname(t);
+        if (il->count == 1 && il->items[0].desig == DESIG_NONE)
+            error_at(C, sp, "braces are not needed around an initializer for '%s'", n.s);
+        else
+            error_at(C, sp, "cannot initialize a value of type '%s' with a brace list", n.s);
+    }
+    return 0;
+}
+
+/* ---- statements -------------------------------------------------------------------------- */
+
+static void check_stmt(Checker *C, ec_Stmt *s);
+
+static void check_condition(Checker *C, ec_Expr **ep, const char *what) {
+    ec_Expr *e = *ep;
+    char ctx[64];
+    if (!e) return;
+    if (e->kind == E_ASSIGN && e->u.assign.op == TK_ASSIGN) {
+        check_expr(C, ep);
+        error_at(C, e->span, "assignment cannot be used as a condition; did you mean '=='?");
+        return;
+    }
+    snprintf(ctx, sizeof ctx, "as the condition of '%s'", what);
+    check_expr_to(C, ep, ty(C, TY_BOOL), ctx);
+}
+
+/* Shared by local and global variable declarations. */
+static void check_var_init(Checker *C, ec_VarDecl *v, ec_Sym *s) {
+    ec_Type *t = resolve_te(C, v->te);
+    if (!t) { /* auto */
+        if (!v->init) {
+            error_at(C, v->name_span, "'auto' variable '%s' needs an initializer", v->name);
+            t = err_ty(C);
+        } else if (v->init->kind == E_INITLIST) {
+            error_at(C, v->init->span, "cannot infer a type from an initializer list; write the "
+                                       "type explicitly");
+            t = err_ty(C);
+        } else {
+            check_expr(C, &v->init);
+            default_type(C, &v->init);
+            t = v->init->type;
+            if (t->kind == TY_VOID) {
+                error_at(C, v->init->span, "cannot declare a variable from a void expression");
+                t = err_ty(C);
+            }
+        }
+        s->type = t;
+    } else {
+        s->type = t;
+        if (t->kind == TY_VOID) {
+            error_at(C, v->te->span, "variable '%s' cannot have type 'void'", v->name);
+            s->type = t = err_ty(C);
+        }
+        if (v->init) {
+            char ctx[96];
+            snprintf(ctx, sizeof ctx, "in the initialization of '%s'", v->name);
+            check_expr_to(C, &v->init, t, ctx);
+        }
+    }
+    if (v->te->is_const) {
+        s->is_const = 1;
+        if (!v->init) error_at(C, v->name_span, "constant '%s' needs an initializer", v->name);
+        if (t->kind == TY_DYNARRAY) {
+            error_at(C, v->te->span, "const dynamic arrays are not supported yet");
+        }
+        if (v->init && v->init->cv.kind != CV_NONE && is_scalar(t)) s->cv = v->init->cv;
+    }
+}
+
+static void check_local_decls(Checker *C, ec_Stmt *s) {
+    size_t i;
+    for (i = 0; i < s->u.decls.count; i++) {
+        ec_VarDecl *v = &s->u.decls.items[i];
+        ec_Sym *sym = new_sym(C, SYM_VAR, v->name, v->name_span);
+        if (!sym) return;
+        v->sym = sym;
+        check_var_init(C, v, sym);
+        declare_local(C, sym);
+    }
+}
+
+static Target *find_target(Checker *C, const char *label, int want_loop) {
+    size_t i = C->targets.count;
+    while (i-- > 0) {
+        Target *t = &C->targets.items[i];
+        if (label ? t->label == label : (!want_loop || t->is_loop)) return t;
+    }
+    return NULL;
+}
+
+static void push_target(Checker *C, ec_Stmt *s, int is_loop) {
+    Target t;
+    if (s->label) {
+        size_t i;
+        for (i = 0; i < C->targets.count; i++) {
+            if (C->targets.items[i].label == s->label) {
+                error_at(C, s->label_span, "label '%s' is already used by an enclosing statement",
+                         s->label);
+            }
+        }
+    }
+    t.stmt = s;
+    t.label = s->label;
+    t.is_loop = is_loop;
+    EC_VEC_PUSH(C->A, &C->targets, t, &C->vec_err);
+}
+
+static void pop_target(Checker *C) {
+    if (C->targets.count) C->targets.count--;
+}
+
+/* Does control never fall off the end of `s`? */
+static int no_fallthrough(const ec_Stmt *s) {
+    size_t i;
+    if (!s) return 0;
+    switch (s->kind) {
+    case S_RETURN: case S_BREAK: case S_CONTINUE: return 1;
+    case S_BLOCK:
+        for (i = 0; i < s->u.block.count; i++)
+            if (no_fallthrough(s->u.block.items[i])) return 1;
+        return 0;
+    case S_IF:
+        return s->u.if_.else_s && no_fallthrough(s->u.if_.then_s) &&
+               no_fallthrough(s->u.if_.else_s);
+    case S_WHILE:
+        return !s->has_break && s->u.while_.cond->cv.kind == CV_BOOL && s->u.while_.cond->cv.bits;
+    case S_DO:
+        return !s->has_break &&
+               ((s->u.while_.cond->cv.kind == CV_BOOL && s->u.while_.cond->cv.bits) ||
+                no_fallthrough(s->u.while_.body));
+    case S_FOR:
+        return !s->has_break &&
+               (!s->u.for_.cond ||
+                (s->u.for_.cond->cv.kind == CV_BOOL && s->u.for_.cond->cv.bits));
+    case S_SWITCH:
+        /* Every clause ends in a jump (spec 7.1), so if nothing breaks out
+         * of the switch and some clause always matches, control cannot
+         * continue past it. */
+        return !s->has_break && s->exhaustive;
+    default:
+        return 0;
+    }
+}
+
+/* Spec 7.1: a non-empty case body must end in a jump. */
+static int ends_case(const ec_Stmt *s) {
+    if (!s) return 1;
+    switch (s->kind) {
+    case S_BREAK: case S_CONTINUE: case S_RETURN: case S_FALLTHROUGH: return 1;
+    case S_BLOCK: return s->u.block.count && ends_case(s->u.block.items[s->u.block.count - 1]);
+    case S_IF: return s->u.if_.else_s && ends_case(s->u.if_.then_s) && ends_case(s->u.if_.else_s);
+    default: return no_fallthrough(s);
+    }
+}
+
+static void check_switch(Checker *C, ec_Stmt *s) {
+    ec_Type *t = check_expr(C, &s->u.switch_.subject);
+    size_t i, j, k;
+    int has_default = 0;
+    EC_VEC(ec_Expr *) seen = {NULL, 0, 0};
+
+    if (!is_err(t)) {
+        default_type(C, &s->u.switch_.subject);
+        t = s->u.switch_.subject->type;
+        if (!(ec_ty_is_int(t) || t->kind == TY_CHAR || t->kind == TY_ENUM ||
+              t->kind == TY_STRING)) {
+            TN n = tname(t);
+            error_at(C, s->u.switch_.subject->span,
+                     "switch needs an integer, char, enum or string value, not '%s'", n.s);
+            t = err_ty(C);
+        }
+    }
+    push_target(C, s, 0);
+    for (i = 0; i < s->u.switch_.nclauses; i++) {
+        ec_SwitchClause *c = &s->u.switch_.clauses[i];
+        if (c->is_default) {
+            if (has_default) error_at(C, c->span, "switch has more than one 'default' label");
+            has_default = 1;
+        }
+        for (j = 0; j < c->nlabels; j++) {
+            ec_Expr **lp = &c->labels[j];
+            if (is_err(t)) {
+                check_expr(C, lp);
+                continue;
+            }
+            if (!check_expr_to(C, lp, t, "as a case label")) continue;
+            if ((*lp)->cv.kind == CV_NONE) {
+                error_at(C, (*lp)->span, "case labels must be constants");
+                continue;
+            }
+            for (k = 0; k < seen.count; k++) {
+                const ec_Const *a = &seen.items[k]->cv, *b = &(*lp)->cv;
+                int same = a->kind == CV_STR ? (a->slen == b->slen && memcmp(a->s, b->s, a->slen) == 0)
+                                             : a->bits == b->bits;
+                if (same) {
+                    error_at(C, (*lp)->span, "duplicate case label");
+                    note_at(C, seen.items[k]->span, "previous case label is here");
+                    break;
+                }
+            }
+            EC_VEC_PUSH(C->A, &seen, *lp, &C->vec_err);
+        }
+        push_scope(C);
+        for (j = 0; j < c->nbody; j++) {
+            ec_Stmt *b = c->body[j];
+            if (b->kind == S_FALLTHROUGH && j + 1 != c->nbody) {
+                error_at(C, b->span, "'fallthrough' must be the last statement of a case");
+            }
+            if (b->kind == S_FALLTHROUGH && j + 1 == c->nbody && i + 1 == s->u.switch_.nclauses) {
+                error_at(C, b->span, "'fallthrough' in the last case of a switch");
+            }
+            if (b->kind != S_FALLTHROUGH) check_stmt(C, b);
+        }
+        pop_scope(C);
+        if (c->nbody && !ends_case(c->body[c->nbody - 1])) {
+            error_at(C, c->body[c->nbody - 1]->span,
+                     "case body must end with 'break', 'fallthrough', 'return' or 'continue' "
+                     "(EasyC does not fall through implicitly)");
+        }
+        if (c->nbody == 0) {
+            error_at(C, c->span, "case has no statements (stacked labels must be followed by a "
+                                 "body)");
+        }
+    }
+    pop_target(C);
+    s->exhaustive = has_default;
+
+    /* Enum switches without default must cover every member. */
+    if (!is_err(t) && t->kind == TY_ENUM && !has_default) {
+        char missing[256];
+        size_t mlen = 0, nmissing = 0;
+        missing[0] = '\0';
+        resolve_enum(C, t);
+        for (i = 0; i < t->nmembers; i++) {
+            int covered = 0;
+            for (k = 0; k < seen.count; k++)
+                if (seen.items[k]->cv.bits == t->members[i]->cv.bits) covered = 1;
+            if (!covered) {
+                nmissing++;
+                if (mlen + strlen(t->members[i]->name) + 4 < sizeof missing) {
+                    mlen += (size_t)snprintf(missing + mlen, sizeof missing - mlen, "%s%s",
+                                             mlen ? ", " : "", t->members[i]->name);
+                }
+            }
+        }
+        if (!nmissing) s->exhaustive = 1;
+        if (nmissing) {
+            error_at(C, s->u.switch_.subject->span,
+                     "switch on enum '%s' does not handle %s (add the missing cases or a "
+                     "'default')",
+                     t->name, missing);
+        }
+    }
+    EC_VEC_FREE(C->A, &seen);
+}
+
+static void check_foreach(Checker *C, ec_Stmt *s) {
+    ec_VarDecl *v = &s->u.foreach.var;
+    ec_Type *it = check_expr(C, &s->u.foreach.iter);
+    ec_Type *elem = err_ty(C), *vt;
+    ec_Sym *sym;
+
+    if (!is_err(it)) {
+        if (it->kind == TY_ARRAY || it->kind == TY_DYNARRAY) elem = it->elem;
+        else if (it->kind == TY_STRING) elem = ty(C, TY_CHAR);
+        else {
+            TN n = tname(it);
+            error_at(C, s->u.foreach.iter->span,
+                     "cannot iterate over '%s' (for-each needs an array, a dynamic array or a "
+                     "string)",
+                     n.s);
+        }
+    }
+    vt = resolve_te(C, v->te);
+    if (!vt) vt = elem;
+    else if (!is_err(elem) && !is_err(vt) && !implicit_ok(elem, vt)) {
+        TN a = tname(elem), b = tname(vt);
+        error_at(C, v->te->span, "loop variable has type '%s' but the elements are '%s'%s", b.s,
+                 a.s, it->kind == TY_STRING ? " (iterating a string yields chars)" : "");
+        vt = err_ty(C);
+    }
+    sym = new_sym(C, SYM_VAR, v->name, v->name_span);
+    if (!sym) return;
+    sym->type = vt;
+    sym->is_const = v->te->is_const;
+    v->sym = sym;
+    push_scope(C);
+    declare_local(C, sym);
+    push_target(C, s, 1);
+    check_stmt(C, s->u.foreach.body);
+    pop_target(C);
+    pop_scope(C);
+}
+
+static void check_stmt(Checker *C, ec_Stmt *s) {
+    size_t i;
+    if (!s) return;
+    switch (s->kind) {
+    case S_EMPTY:
+    case S_FALLTHROUGH:
+        if (s->kind == S_FALLTHROUGH)
+            error_at(C, s->span, "'fallthrough' can only be used at the end of a case");
+        return;
+    case S_BLOCK:
+        push_scope(C);
+        for (i = 0; i < s->u.block.count; i++) check_stmt(C, s->u.block.items[i]);
+        pop_scope(C);
+        return;
+    case S_DECLS:
+        check_local_decls(C, s);
+        return;
+    case S_EXPR:
+        check_expr(C, &s->u.expr.e);
+        default_type(C, &s->u.expr.e);
+        return;
+    case S_IF:
+        check_condition(C, &s->u.if_.cond, "if");
+        push_scope(C);
+        check_stmt(C, s->u.if_.then_s);
+        pop_scope(C);
+        push_scope(C);
+        check_stmt(C, s->u.if_.else_s);
+        pop_scope(C);
+        return;
+    case S_WHILE: case S_DO:
+        if (s->kind == S_WHILE) check_condition(C, &s->u.while_.cond, "while");
+        push_target(C, s, 1);
+        push_scope(C);
+        check_stmt(C, s->u.while_.body);
+        pop_scope(C);
+        pop_target(C);
+        if (s->kind == S_DO) check_condition(C, &s->u.while_.cond, "do-while");
+        return;
+    case S_FOR:
+        push_scope(C);
+        if (s->u.for_.init) check_stmt(C, s->u.for_.init);
+        if (s->u.for_.cond) check_condition(C, &s->u.for_.cond, "for");
+        if (s->u.for_.step) {
+            check_expr(C, &s->u.for_.step);
+            default_type(C, &s->u.for_.step);
+        }
+        push_target(C, s, 1);
+        push_scope(C);
+        check_stmt(C, s->u.for_.body);
+        pop_scope(C);
+        pop_target(C);
+        pop_scope(C);
+        return;
+    case S_FOREACH:
+        check_foreach(C, s);
+        return;
+    case S_SWITCH:
+        check_switch(C, s);
+        return;
+    case S_BREAK: case S_CONTINUE: {
+        int is_break = s->kind == S_BREAK;
+        Target *t = find_target(C, s->u.jump.label, !is_break);
+        if (!t) {
+            if (s->u.jump.label)
+                error_at(C, s->u.jump.label_span, "no enclosing loop or switch is labeled '%s'",
+                         s->u.jump.label);
+            else if (is_break)
+                error_at(C, s->span, "'break' outside of a loop or switch");
+            else
+                error_at(C, s->span, "'continue' outside of a loop");
+            return;
+        }
+        if (!is_break && !t->is_loop) {
+            error_at(C, s->u.jump.label_span, "'continue %s' must name a loop, not a switch",
+                     s->u.jump.label);
+            return;
+        }
+        if (is_break) t->stmt->has_break = 1;
+        s->u.jump.target = t->stmt;
+        return;
+    }
+    case S_RETURN:
+        if (!C->cur_ret) return;
+        if (C->cur_ret->kind == TY_VOID) {
+            if (s->u.ret.value) {
+                check_expr(C, &s->u.ret.value);
+                error_at(C, s->u.ret.value->span, "void function '%s' cannot return a value",
+                         C->cur_func->name);
+            }
+        } else if (!s->u.ret.value) {
+            TN n = tname(C->cur_ret);
+            error_at(C, s->span, "function '%s' must return a value of type '%s'",
+                     C->cur_func->name, n.s);
+        } else {
+            check_expr_to(C, &s->u.ret.value, C->cur_ret, "in return statement");
+        }
+        return;
+    }
+}
+
+/* ---- declarations ---------------------------------------------------------------------------- */
+
+static void declare_global(Checker *C, const char *name, ec_Span sp, ec_Sym *s) {
+    ec_Sym *prev = (ec_Sym *)ec_ptrmap_get(&C->globals, name);
+    if (prev) {
+        if (prev->kind == SYM_BUILTIN) {
+            error_at(C, sp, "'%s' is a built-in function and cannot be redefined", name);
+        } else {
+            error_at(C, sp, "redefinition of '%s'", name);
+            note_at(C, prev->span, "'%s' was previously declared here", name);
+        }
+        return;
+    }
+    if (ec_ptrmap_put(&C->globals, name, s) != 0) C->arena->oom = 1;
+}
+
+static void declare_pass(Checker *C) {
+    size_t i, j;
+    for (i = 0; i < C->ast->ndecls; i++) {
+        ec_Decl *d = C->ast->decls[i];
+        ec_Sym *s;
+        switch (d->kind) {
+        case D_IMPORT:
+            error_at(C, d->span, "'import' is not supported yet (modules are planned for a later "
+                                 "milestone)");
+            continue;
+        case D_FUNC:
+            s = new_sym(C, SYM_FUNC, d->name, d->name_span);
+            break;
+        case D_VAR:
+            s = new_sym(C, SYM_VAR, d->name, d->name_span);
+            if (s) s->is_global = 1;
+            break;
+        case D_STRUCT: case D_ENUM: {
+            ec_Type *t = make_type(C, d->kind == D_STRUCT ? TY_STRUCT : TY_ENUM);
+            s = new_sym(C, SYM_TYPE, d->name, d->name_span);
+            if (!t || !s) return;
+            t->name = d->name;
+            t->decl = d;
+            t->state = 0;
+            t->slots = 1;
+            t->plain = 1;
+            s->type = t;
+            if (d->kind == D_ENUM) {
+                t->nmembers = d->u.enum_.nitems;
+                if (t->nmembers == 0)
+                    error_at(C, d->name_span, "enum '%s' must have at least one member", d->name);
+                t->members = (ec_Sym **)alloc(C, (t->nmembers + 1) * sizeof *t->members);
+                if (!t->members) return;
+                for (j = 0; j < t->nmembers; j++) {
+                    ec_EnumItem *it = &d->u.enum_.items[j];
+                    ec_Sym *m = new_sym(C, SYM_ENUM_MEMBER, it->name, it->name_span);
+                    if (!m) return;
+                    m->type = t;
+                    it->sym = m;
+                    t->members[j] = m;
+                    declare_global(C, it->name, it->name_span, m);
+                }
+            }
+            break;
+        }
+        case D_TYPEDEF:
+            s = new_sym(C, SYM_TYPE, d->name, d->name_span);
+            break;
+        default:
+            continue;
+        }
+        if (!s) return;
+        s->decl = d;
+        d->sym = s;
+        declare_global(C, d->name, d->name_span, s);
+    }
+}
+
+static void signature_pass(Checker *C) {
+    size_t i, j;
+    for (i = 0; i < C->ast->ndecls; i++) {
+        ec_Decl *d = C->ast->decls[i];
+        ec_Sym *s = d->sym;
+        if (!s) continue;
+        switch (d->kind) {
+        case D_STRUCT: resolve_struct(C, s->type); break;
+        case D_ENUM: resolve_enum(C, s->type); break;
+        case D_TYPEDEF: resolve_typedef(C, s); break;
+        case D_FUNC: {
+            ec_Type *rt = resolve_te(C, d->u.func.ret);
+            if (!rt) {
+                error_at(C, d->u.func.ret->span, "functions must declare their return type "
+                                                 "('auto' is not allowed)");
+                rt = err_ty(C);
+            }
+            s->type = rt;
+            s->nparams = d->u.func.nparams;
+            s->params = (ec_Type **)alloc(C, (s->nparams + 1) * sizeof *s->params);
+            if (!s->params) return;
+            for (j = 0; j < s->nparams; j++) {
+                ec_Param *p = &d->u.func.params[j];
+                ec_Type *pt = resolve_te(C, p->te);
+                if (!pt) {
+                    error_at(C, p->te->span, "parameters cannot be declared 'auto'");
+                    pt = err_ty(C);
+                } else if (pt->kind == TY_VOID) {
+                    error_at(C, p->te->span, "parameter '%s' cannot have type 'void'", p->name);
+                    pt = err_ty(C);
+                }
+                s->params[j] = pt;
+            }
+            if (strcmp(d->name, "main") == 0) {
+                if (rt->kind != TY_I32 && !is_err(rt))
+                    error_at(C, d->u.func.ret->span, "'main' must return 'int'");
+                if (s->nparams)
+                    error_at(C, d->name_span, "main(string args[]) is not supported yet; declare "
+                                              "'int main()'");
+            }
+            break;
+        }
+        case D_VAR:
+            /* Explicit types are known now; `auto` waits for the initializer. */
+            if (d->u.var.te->base != TK_KW_AUTO && !d->u.var.te->is_const) {
+                ec_Type *t = resolve_te(C, d->u.var.te);
+                s->type = t;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static void check_function(Checker *C, ec_Decl *d) {
+    ec_Sym *fs = d->sym;
+    size_t i;
+    if (!fs) return;
+    C->cur_func = fs;
+    C->cur_ret = fs->type ? fs->type : err_ty(C);
+    C->locals.count = 0;
+    C->scopes.count = 0;
+    C->targets.count = 0;
+    push_scope(C);
+    for (i = 0; i < d->u.func.nparams; i++) {
+        ec_Param *p = &d->u.func.params[i];
+        ec_Sym *s = new_sym(C, SYM_VAR, p->name, p->name_span);
+        if (!s) return;
+        s->type = fs->params[i];
+        s->is_const = p->te->is_const;
+        p->sym = s;
+        declare_local(C, s);
+    }
+    /* The body block shares the parameter scope, like C. */
+    for (i = 0; i < d->u.func.body->u.block.count; i++)
+        check_stmt(C, d->u.func.body->u.block.items[i]);
+    pop_scope(C);
+
+    if (C->cur_ret->kind != TY_VOID && !is_err(C->cur_ret) && !no_fallthrough(d->u.func.body)) {
+        ec_Span end;
+        end.start = d->u.func.body->span.end;
+        end.start.col = end.start.col > 1 ? end.start.col - 1 : 1;
+        end.end = d->u.func.body->span.end;
+        error_at(C, end, "function '%s' can reach its end without returning a value", d->name);
+    }
+    C->cur_func = NULL;
+    C->cur_ret = NULL;
+}
+
+int ec_check(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, ec_Ast *ast) {
+    Checker C;
+    size_t i;
+
+    memset(&C, 0, sizeof C);
+    C.arena = arena;
+    C.A = arena->A;
+    C.in = interns;
+    C.diags = diags;
+    C.file = ast->file;
+    C.ast = ast;
+    if (!init_builtin_types(&C)) return -1;
+    ec_ptrmap_init(&C.globals, C.A);
+
+    declare_builtins(&C);
+    declare_pass(&C);
+    signature_pass(&C);
+
+    for (i = 0; i < ast->ndecls; i++) {
+        ec_Decl *d = ast->decls[i];
+        if (d->kind == D_VAR && d->sym) resolve_global(&C, d->sym, d->name_span);
+    }
+    for (i = 0; i < ast->ndecls; i++) {
+        ec_Decl *d = ast->decls[i];
+        if (d->kind == D_FUNC) check_function(&C, d);
+    }
+
+    if (C.vec_err) arena->oom = 1;
+    if (C.errors > MAX_ERRORS) {
+        ec_diag_add(diags, EC_SEV_ERROR, ast->file, 0, 0, 0, 0, "too many errors; stopping");
+    }
+    EC_VEC_FREE(C.A, &C.locals);
+    EC_VEC_FREE(C.A, &C.scopes);
+    EC_VEC_FREE(C.A, &C.targets);
+    ec_ptrmap_free(&C.globals);
+    return C.errors ? -1 : 0;
+}

@@ -1,0 +1,861 @@
+/*
+ * vm.c - the bytecode interpreter.
+ *
+ * Calls between EasyC functions push an ec_Frame and continue in the same
+ * dispatch loop, so script recursion never grows the C stack (plan 4.1).
+ * Every check that can fail (bounds, overflow, conversions, NULL-like empty
+ * operations) raises an EasyC error instead of invoking undefined behavior.
+ */
+#include "vm/vm.h"
+
+#include "api/state.h"
+#include "compile/opcodes.h"
+#include "core/ckd.h"
+#include "front/lexer.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define MAX_FRAMES 100000
+
+typedef struct ErrInfo {
+    ec_Status status;
+    char      msg[512];
+} ErrInfo;
+
+static void set_err(ErrInfo *E, ec_Status st, const char *fmt, ...) EC_PRINTF_LIKE(3, 4);
+static void set_err(ErrInfo *E, ec_Status st, const char *fmt, ...) {
+    va_list ap;
+    E->status = st;
+    va_start(ap, fmt);
+    vsnprintf(E->msg, sizeof E->msg, fmt, ap);
+    va_end(ap);
+}
+
+/* ---- integer helpers --------------------------------------------------------- */
+
+static unsigned kind_bits(int k) {
+    switch (k) {
+    case K_I8: case K_U8: return 8;
+    case K_I16: case K_U16: return 16;
+    case K_I32: case K_U32: case K_CHAR: return 32;
+    default: return 64;
+    }
+}
+
+/* Wrap raw bits to the canonical form of kind k. */
+static uint64_t wrap_bits(int k, uint64_t v) {
+    unsigned b = kind_bits(k);
+    if (b == 64) return v;
+    if (ec_kind_is_signed(k)) {
+        uint64_t m = (uint64_t)1 << (b - 1);
+        v &= ((uint64_t)1 << b) - 1;
+        return (v ^ m) - m;
+    }
+    return v & (((uint64_t)1 << b) - 1);
+}
+
+static int fits_signed(int k, int64_t v) {
+    switch (k) {
+    case K_I8: return v >= INT8_MIN && v <= INT8_MAX;
+    case K_I16: return v >= INT16_MIN && v <= INT16_MAX;
+    case K_I32: return v >= INT32_MIN && v <= INT32_MAX;
+    default: return 1;
+    }
+}
+
+static int fits_unsigned(int k, uint64_t v) {
+    switch (k) {
+    case K_U8: return v <= UINT8_MAX;
+    case K_U16: return v <= UINT16_MAX;
+    case K_U32: return v <= UINT32_MAX;
+    default: return 1;
+    }
+}
+
+static void val_str(ec_Value v, int k, char *buf, size_t n) {
+    if (ec_kind_is_signed(k)) snprintf(buf, n, "%lld", (long long)v.i);
+    else if (k == K_F32) snprintf(buf, n, "%g", (double)v.f32);
+    else if (k == K_F64) snprintf(buf, n, "%g", v.f64);
+    else snprintf(buf, n, "%llu", (unsigned long long)v.u);
+}
+
+static const char *op_symbol(int op) {
+    switch (op) {
+    case OP_ADD: return "+";
+    case OP_SUB: return "-";
+    case OP_MUL: return "*";
+    case OP_DIV: return "/";
+    case OP_MOD: return "%";
+    case OP_SHL: return "<<";
+    default: return "?";
+    }
+}
+
+/* Checked arithmetic. Returns 0, or -1 with E set. */
+static int arith(int op, int k, ec_Value a, ec_Value b, ec_Value *r, ErrInfo *E) {
+    if (k == K_F64) {
+        switch (op) {
+        case OP_ADD: r->f64 = a.f64 + b.f64; break;
+        case OP_SUB: r->f64 = a.f64 - b.f64; break;
+        case OP_MUL: r->f64 = a.f64 * b.f64; break;
+        default: r->f64 = a.f64 / b.f64; break;
+        }
+        return 0;
+    }
+    if (k == K_F32) {
+        r->u = 0;
+        switch (op) {
+        case OP_ADD: r->f32 = a.f32 + b.f32; break;
+        case OP_SUB: r->f32 = a.f32 - b.f32; break;
+        case OP_MUL: r->f32 = a.f32 * b.f32; break;
+        default: r->f32 = a.f32 / b.f32; break;
+        }
+        return 0;
+    }
+    if ((op == OP_DIV || op == OP_MOD) && b.u == 0) {
+        set_err(E, EC_ERR_RUNTIME, "division by zero");
+        return -1;
+    }
+    if (ec_kind_is_signed(k)) {
+        int64_t x = a.i, y = b.i, res;
+        int ovf;
+        switch (op) {
+        case OP_ADD: ovf = ec_ckd_add_i64(&res, x, y); break;
+        case OP_SUB: ovf = ec_ckd_sub_i64(&res, x, y); break;
+        case OP_MUL: ovf = ec_ckd_mul_i64(&res, x, y); break;
+        case OP_DIV:
+            ovf = x == INT64_MIN && y == -1;
+            res = ovf ? 0 : x / y;
+            break;
+        default:
+            ovf = 0;
+            res = (x == INT64_MIN && y == -1) ? 0 : x % y;
+            break;
+        }
+        if (ovf || !fits_signed(k, res)) goto overflow;
+        r->i = res;
+        return 0;
+    } else {
+        uint64_t x = a.u, y = b.u, res;
+        int ovf = 0;
+        switch (op) {
+        case OP_ADD: res = x + y; ovf = res < x; break;
+        case OP_SUB: res = x - y; ovf = x < y; break;
+        case OP_MUL: res = x * y; ovf = x != 0 && res / x != y; break;
+        case OP_DIV: res = x / y; break;
+        default: res = x % y; break;
+        }
+        if (ovf || !fits_unsigned(k, res)) goto overflow;
+        r->u = res;
+        return 0;
+    }
+overflow : {
+    char sa[32], sb[32];
+    val_str(a, k, sa, sizeof sa);
+    val_str(b, k, sb, sizeof sb);
+    set_err(E, EC_ERR_RUNTIME, "integer overflow: %s %s %s does not fit in '%s'", sa,
+            op_symbol(op), sb, ec_kind_name(k));
+    return -1;
+}
+}
+
+static void wrapping(int op, int k, ec_Value a, ec_Value b, ec_Value *r) {
+    uint64_t res = op == OP_WADD ? a.u + b.u : op == OP_WSUB ? a.u - b.u : a.u * b.u;
+    r->u = wrap_bits(k, res);
+}
+
+static int shift(int op, int k, int ck, ec_Value a, ec_Value b, ec_Value *r, ErrInfo *E) {
+    unsigned bits = kind_bits(k);
+    uint64_t n = b.u;
+    if ((ec_kind_is_signed(ck) && b.i < 0) || n >= bits) {
+        char sb[32];
+        val_str(b, ck, sb, sizeof sb);
+        set_err(E, EC_ERR_RUNTIME, "shift count %s is out of range for '%s'", sb,
+                ec_kind_name(k));
+        return -1;
+    }
+    if (op == OP_SHR) {
+        r->u = ec_kind_is_signed(k) ? (uint64_t)(a.i >> n) : a.u >> n;
+        return 0;
+    }
+    {
+        uint64_t res = a.u << n;
+        if (ec_kind_is_signed(k)) {
+            uint64_t w = wrap_bits(k, res);
+            if ((int64_t)w >> n != a.i) {
+                char sa[32], sb[32];
+                val_str(a, k, sa, sizeof sa);
+                val_str(b, ck, sb, sizeof sb);
+                set_err(E, EC_ERR_RUNTIME, "integer overflow: %s << %s does not fit in '%s'", sa,
+                        sb, ec_kind_name(k));
+                return -1;
+            }
+            r->u = w;
+        } else {
+            r->u = wrap_bits(k, res);
+        }
+    }
+    return 0;
+}
+
+static int compare(int k, ec_Value a, ec_Value b) {
+    switch (k) {
+    case K_F32: return a.f32 < b.f32 ? -1 : a.f32 > b.f32 ? 1 : a.f32 == b.f32 ? 0 : 2;
+    case K_F64: return a.f64 < b.f64 ? -1 : a.f64 > b.f64 ? 1 : a.f64 == b.f64 ? 0 : 2;
+    case K_STR: return ec_str_cmp((const ec_String *)a.ref, (const ec_String *)b.ref);
+    case K_REF: return a.ref == b.ref ? 0 : 2;
+    default:
+        if (ec_kind_is_signed(k)) return a.i < b.i ? -1 : a.i > b.i;
+        return a.u < b.u ? -1 : a.u > b.u;
+    }
+}
+
+/* Checked conversion between kinds. */
+static int convert(int from, int to, ec_Value s, ec_Value *d, ErrInfo *E) {
+    if (ec_kind_is_float(from)) {
+        double x = from == K_F32 ? (double)s.f32 : s.f64;
+        if (to == K_F64) {
+            d->f64 = x;
+            return 0;
+        }
+        if (to == K_F32) {
+            d->u = 0;
+            d->f32 = (float)x;
+            return 0;
+        }
+        if (isnan(x)) {
+            set_err(E, EC_ERR_RUNTIME, "cannot convert NaN to '%s'", ec_kind_name(to));
+            return -1;
+        }
+        x = x < 0 ? ceil(x) : floor(x);
+        if (ec_kind_is_signed(to)) {
+            if (x < -9223372036854775808.0 || x >= 9223372036854775808.0 ||
+                !fits_signed(to, (int64_t)x))
+                goto range_f;
+            d->i = (int64_t)x;
+        } else {
+            if (x < 0 || x >= 18446744073709551616.0 || !fits_unsigned(to, (uint64_t)x))
+                goto range_f;
+            d->u = (uint64_t)x;
+        }
+        return 0;
+    range_f:
+        set_err(E, EC_ERR_RUNTIME, "value %g is out of range for '%s'",
+                from == K_F32 ? (double)s.f32 : s.f64, ec_kind_name(to));
+        return -1;
+    }
+    /* integer, bool or char source */
+    {
+        int neg = ec_kind_is_signed(from) && s.i < 0;
+        if (to == K_F64) {
+            d->f64 = neg || ec_kind_is_signed(from) ? (double)s.i : (double)s.u;
+            return 0;
+        }
+        if (to == K_F32) {
+            d->u = 0;
+            d->f32 = ec_kind_is_signed(from) ? (float)s.i : (float)s.u;
+            return 0;
+        }
+        if (to == K_CHAR) {
+            if (neg || s.u > 0x10FFFF || (s.u >= 0xD800 && s.u <= 0xDFFF)) {
+                char sv[32];
+                val_str(s, from, sv, sizeof sv);
+                set_err(E, EC_ERR_RUNTIME, "%s is not a valid Unicode code point", sv);
+                return -1;
+            }
+            d->u = s.u;
+            return 0;
+        }
+        if (ec_kind_is_signed(to)) {
+            if (neg ? !fits_signed(to, s.i) : (s.u > (uint64_t)INT64_MAX || !fits_signed(to, s.i)))
+                goto range_i;
+            d->i = s.i;
+        } else {
+            if (neg || !fits_unsigned(to, s.u)) goto range_i;
+            d->u = s.u;
+        }
+        return 0;
+    range_i : {
+        char sv[32];
+        val_str(s, from, sv, sizeof sv);
+        set_err(E, EC_ERR_RUNTIME, "value %s does not fit in '%s'", sv, ec_kind_name(to));
+        return -1;
+    }
+    }
+}
+
+static int check_index(ec_Value idx, int sgn, uint64_t len, int64_t *out, ErrInfo *E,
+                       const char *what) {
+    if (sgn ? (idx.i < 0 || (uint64_t)idx.i >= len) : idx.u >= len) {
+        if (sgn)
+            set_err(E, EC_ERR_RUNTIME, "index %lld is out of range for %s of length %llu",
+                    (long long)idx.i, what, (unsigned long long)len);
+        else
+            set_err(E, EC_ERR_RUNTIME, "index %llu is out of range for %s of length %llu",
+                    (unsigned long long)idx.u, what, (unsigned long long)len);
+        return -1;
+    }
+    *out = sgn ? idx.i : (int64_t)idx.u;
+    return 0;
+}
+
+/* ---- stacks ------------------------------------------------------------------------ */
+
+static int ensure_stack(ec_State *S, size_t need) {
+    size_t ncap;
+    ec_Value *ns;
+    if (need <= S->stack_cap) return 0;
+    ncap = S->stack_cap ? S->stack_cap : 1024;
+    while (ncap < need) ncap *= 2;
+    ns = (ec_Value *)ec_mem_realloc_array(&S->alloc, S->stack, S->stack_cap, ncap, sizeof *ns);
+    if (!ns) return -1;
+    memset(ns + S->stack_cap, 0, (ncap - S->stack_cap) * sizeof *ns);
+    S->stack = ns;
+    S->stack_cap = ncap;
+    return 0;
+}
+
+static ec_Frame *push_frame(ec_State *S) {
+    if (S->nframes == S->frames_cap) {
+        size_t ncap = S->frames_cap ? S->frames_cap * 2 : 64;
+        ec_Frame *nf = (ec_Frame *)ec_mem_realloc_array(&S->alloc, S->frames, S->frames_cap, ncap,
+                                                        sizeof *nf);
+        if (!nf) return NULL;
+        S->frames = nf;
+        S->frames_cap = ncap;
+    }
+    return &S->frames[S->nframes++];
+}
+
+void ec_vm_free(ec_State *S) {
+    ec_mem_free(&S->alloc, S->stack, S->stack_cap * sizeof *S->stack);
+    ec_mem_free(&S->alloc, S->frames, S->frames_cap * sizeof *S->frames);
+    EC_VEC_FREE(&S->alloc, &S->scratch);
+    S->stack = NULL;
+    S->frames = NULL;
+    S->stack_cap = S->frames_cap = S->nframes = 0;
+}
+
+/* ---- error reporting ----------------------------------------------------------------- */
+
+static void frame_pos(const ec_Frame *f, uint32_t pc, uint32_t *line, uint32_t *col) {
+    if (f->fn->ncode == 0) {
+        *line = *col = 0;
+        return;
+    }
+    if (pc >= f->fn->ncode) pc = f->fn->ncode - 1;
+    *line = f->fn->lines[pc];
+    *col = f->fn->cols[pc];
+}
+
+static void write_err(ec_State *S, const char *s, size_t n) {
+    if (S->err && n) S->err(S->io_ud, s, n);
+}
+
+/* Report an uncaught error: a diagnostic for the host, plus the message and a
+ * stack trace on the error sink. `pc` is the faulting instruction of the
+ * innermost frame. */
+static void report(ec_State *S, const ErrInfo *E, uint32_t pc) {
+    char line[700];
+    size_t i;
+    uint32_t l = 0, c = 0;
+    const char *file = "?";
+    int n;
+
+    if (S->nframes) {
+        const ec_Frame *top = &S->frames[S->nframes - 1];
+        frame_pos(top, pc, &l, &c);
+        file = top->mod->file;
+    }
+    ec_diag_add(&S->diags, EC_SEV_ERROR, file, l, c, 0, 0, "%s", E->msg);
+    n = snprintf(line, sizeof line, "%s:%u:%u: error: %s\n", file, (unsigned)l, (unsigned)c,
+                 E->msg);
+    write_err(S, line, n < 0 ? 0 : ((size_t)n < sizeof line ? (size_t)n : sizeof line - 1));
+    for (i = S->nframes; i-- > 0;) {
+        const ec_Frame *f = &S->frames[i];
+        uint32_t fpc = (i + 1 == S->nframes) ? pc : (f->pc ? f->pc - 1 : 0);
+        if (i + 20 < S->nframes && i > 10) {
+            if (i == S->nframes - 21) {
+                n = snprintf(line, sizeof line, "    ... %u more frames ...\n",
+                             (unsigned)(S->nframes - 31));
+                write_err(S, line, n < 0 ? 0 : (size_t)n);
+            }
+            continue;
+        }
+        frame_pos(f, fpc, &l, &c);
+        n = snprintf(line, sizeof line, "    at %s (%s:%u:%u)\n", f->fn->name, f->mod->file,
+                     (unsigned)l, (unsigned)c);
+        write_err(S, line, n < 0 ? 0 : ((size_t)n < sizeof line ? (size_t)n : sizeof line - 1));
+    }
+}
+
+/* ---- the interpreter ------------------------------------------------------------------- */
+
+ec_Status ec_vm_run(ec_State *S, ec_Module *M, uint32_t func, ec_Value *results,
+                    uint32_t nresults) {
+    ErrInfo E;
+    ec_Frame *fr;
+    const ec_Func *fn;
+    const int32_t *code;
+    ec_Value *R;
+    uint32_t pc = 0;
+    size_t entry_depth = S->nframes;
+    size_t base0 = entry_depth ? S->frames[entry_depth - 1].base +
+                                     S->frames[entry_depth - 1].fn->frame_size
+                               : 0;
+    uint64_t budget = S->instruction_limit;
+    int limited = budget != 0;
+
+    E.status = EC_OK;
+    E.msg[0] = '\0';
+    fn = &M->funcs[func];
+    if (ensure_stack(S, base0 + fn->frame_size + 1) != 0) return EC_ERR_MEMORY;
+    fr = push_frame(S);
+    if (!fr) return EC_ERR_MEMORY;
+    fr->mod = M;
+    fr->fn = fn;
+    fr->pc = 0;
+    fr->base = base0;
+    code = fn->code;
+    R = S->stack + fr->base;
+
+#define A(i) code[pc + 1 + (i)]
+#define REG(i) R[A(i)]
+#define FAIL() goto fail
+#define TICK()                                                                              \
+    do {                                                                                    \
+        if (S->interrupted) {                                                               \
+            S->interrupted = 0;                                                             \
+            set_err(&E, EC_ERR_LIMIT, "execution interrupted");                             \
+            FAIL();                                                                         \
+        }                                                                                   \
+        if (limited && --budget == 0) {                                                     \
+            set_err(&E, EC_ERR_LIMIT, "instruction limit exceeded");                        \
+            FAIL();                                                                         \
+        }                                                                                   \
+    } while (0)
+
+    for (;;) {
+        int32_t op = code[pc];
+        switch (op) {
+        case OP_NOP:
+            break;
+        case OP_MOV:
+            REG(0) = REG(1);
+            break;
+        case OP_MOVN:
+            memmove(&R[A(0)], &R[A(1)], (size_t)A(2) * sizeof *R);
+            break;
+        case OP_LOADI:
+            REG(0).u = (uint64_t)(uint32_t)A(1) | ((uint64_t)(uint32_t)A(2) << 32);
+            break;
+        case OP_LOADS:
+            REG(0).ref = M->strings[A(1)];
+            break;
+        case OP_ZERO:
+            memset(&R[A(0)], 0, (size_t)A(1) * sizeof *R);
+            break;
+        case OP_ZINIT: {
+            const ec_Layout *L = &fr->mod->layouts[A(1)];
+            uint32_t i;
+            ec_Value *d = &R[A(0)];
+            memset(d, 0, L->nslots * sizeof *d);
+            for (i = 0; i < L->nslots; i++) {
+                if (L->slots[i].kind == LK_DYN) {
+                    ec_Dyn *o = ec_dyn_new(S, L->slots[i].aux);
+                    if (!o) goto oom;
+                    R = S->stack + fr->base;
+                    d = &R[A(0)];
+                    d[i].ref = o;
+                } else if (L->slots[i].kind == LK_ENUM) {
+                    d[i].i = (int32_t)L->slots[i].aux;
+                }
+            }
+            break;
+        }
+        case OP_GLD:
+            memcpy(&R[A(0)], &fr->mod->globals[A(1)], (size_t)A(2) * sizeof *R);
+            break;
+        case OP_GST:
+            memcpy(&fr->mod->globals[A(0)], &R[A(1)], (size_t)A(2) * sizeof *R);
+            break;
+        case OP_LDF:
+            memmove(&R[A(0)], &R[A(1) + REG(2).i], (size_t)A(3) * sizeof *R);
+            break;
+        case OP_STF:
+            memmove(&R[A(0) + REG(1).i], &R[A(2)], (size_t)A(3) * sizeof *R);
+            break;
+        case OP_LDG:
+            memcpy(&R[A(0)], &fr->mod->globals[A(1) + REG(2).i], (size_t)A(3) * sizeof *R);
+            break;
+        case OP_STG:
+            memcpy(&fr->mod->globals[A(0) + REG(1).i], &R[A(2)], (size_t)A(3) * sizeof *R);
+            break;
+        case OP_LDH: case OP_STH: {
+            int ld = op == OP_LDH;
+            ec_Dyn *d = (ec_Dyn *)(ld ? REG(1) : REG(0)).ref;
+            int32_t cofs = ld ? A(2) : A(1), offr = ld ? A(3) : A(2), n = A(4);
+            uint64_t off = (uint64_t)cofs + (offr >= 0 ? (uint64_t)R[offr].i : 0);
+            uint64_t total = d ? (uint64_t)d->len * d->esz : 0;
+            if (off + (uint64_t)n > total) {
+                set_err(&E, EC_ERR_RUNTIME, "index is out of range (the dynamic array changed "
+                                            "size)");
+                FAIL();
+            }
+            if (ld) memcpy(&REG(0), &d->data[off], (size_t)n * sizeof *R);
+            else memcpy(&d->data[off], &REG(3), (size_t)n * sizeof *R);
+            break;
+        }
+        case OP_IDX: {
+            int64_t i;
+            if (check_index(REG(1), A(4), (uint64_t)A(2), &i, &E, "an array") != 0) FAIL();
+            i *= A(3);
+            REG(0).i = A(5) ? REG(0).i + i : i;
+            break;
+        }
+        case OP_DIDX: {
+            const ec_Dyn *d = (const ec_Dyn *)REG(1).ref;
+            int64_t i;
+            if (check_index(REG(2), A(4), d ? d->len : 0, &i, &E, "a dynamic array") != 0)
+                FAIL();
+            REG(0).i = i * A(3);
+            break;
+        }
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD: {
+            ec_Value r;
+            if (arith(op, A(3), REG(1), REG(2), &r, &E) != 0) FAIL();
+            REG(0) = r;
+            break;
+        }
+        case OP_WADD: case OP_WSUB: case OP_WMUL: {
+            ec_Value r;
+            wrapping(op, A(3), REG(1), REG(2), &r);
+            REG(0) = r;
+            break;
+        }
+        case OP_BAND: REG(0).u = REG(1).u & REG(2).u; break;
+        case OP_BOR: REG(0).u = REG(1).u | REG(2).u; break;
+        case OP_BXOR: REG(0).u = REG(1).u ^ REG(2).u; break;
+        case OP_SHL: case OP_SHR: {
+            ec_Value r;
+            if (shift(op, A(3), A(4), REG(1), REG(2), &r, &E) != 0) FAIL();
+            REG(0) = r;
+            break;
+        }
+        case OP_NEG: {
+            int k = A(2);
+            ec_Value a = REG(1), r;
+            if (k == K_F64) r.f64 = -a.f64;
+            else if (k == K_F32) {
+                r.u = 0;
+                r.f32 = -a.f32;
+            } else {
+                if (a.i == INT64_MIN || !fits_signed(k, -a.i)) {
+                    char sa[32];
+                    val_str(a, k, sa, sizeof sa);
+                    set_err(&E, EC_ERR_RUNTIME, "integer overflow: -(%s) does not fit in '%s'",
+                            sa, ec_kind_name(k));
+                    FAIL();
+                }
+                r.i = -a.i;
+            }
+            REG(0) = r;
+            break;
+        }
+        case OP_BNOT:
+            REG(0).u = wrap_bits(A(2), ~REG(1).u);
+            break;
+        case OP_NOT:
+            REG(0).u = !REG(1).u;
+            break;
+        case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: {
+            int k = A(3), c;
+            if (k == K_STR && (op == OP_EQ || op == OP_NE)) {
+                c = ec_str_eq((const ec_String *)REG(1).ref, (const ec_String *)REG(2).ref) ? 0 : 2;
+            } else {
+                c = compare(k, REG(1), REG(2));
+            }
+            switch (op) {
+            case OP_EQ: REG(0).u = c == 0; break;
+            case OP_NE: REG(0).u = c != 0; break;
+            case OP_LT: REG(0).u = c == -1; break;
+            case OP_LE: REG(0).u = c == -1 || c == 0; break;
+            case OP_GT: REG(0).u = c == 1; break;
+            default: REG(0).u = c == 1 || c == 0; break;
+            }
+            break;
+        }
+        case OP_EQN: case OP_NEN: {
+            const ec_Layout *L = &fr->mod->layouts[A(3)];
+            const ec_Value *a = &REG(1), *b = &REG(2);
+            uint32_t i;
+            int eq = 1;
+            for (i = 0; i < L->nslots && eq; i++) {
+                switch (L->slots[i].kind) {
+                case LK_F32: eq = a[i].f32 == b[i].f32; break;
+                case LK_F64: eq = a[i].f64 == b[i].f64; break;
+                case LK_STR: eq = ec_str_eq((const ec_String *)a[i].ref,
+                                            (const ec_String *)b[i].ref);
+                    break;
+                default: eq = a[i].u == b[i].u; break;
+                }
+            }
+            REG(0).u = op == OP_EQN ? eq : !eq;
+            break;
+        }
+        case OP_CONV: {
+            ec_Value r;
+            if (convert(A(2), A(3), REG(1), &r, &E) != 0) FAIL();
+            REG(0) = r;
+            break;
+        }
+        case OP_TOENUM: {
+            const ec_EnumInfo *en = &fr->mod->enums[A(2)];
+            int64_t v = REG(1).i;
+            uint32_t i;
+            for (i = 0; i < en->count; i++)
+                if (en->values[i] == v) break;
+            if (i == en->count) {
+                set_err(&E, EC_ERR_RUNTIME, "%lld is not a value of enum '%s'", (long long)v,
+                        en->name);
+                FAIL();
+            }
+            REG(0).i = v;
+            break;
+        }
+        case OP_JMP:
+            if ((uint32_t)A(0) <= pc) TICK();
+            pc = (uint32_t)A(0);
+            continue;
+        case OP_JT: case OP_JF:
+            if ((REG(0).u != 0) == (op == OP_JT)) {
+                if ((uint32_t)A(1) <= pc) TICK();
+                pc = (uint32_t)A(1);
+                continue;
+            }
+            break;
+        case OP_CALL: {
+            const ec_Func *callee = &fr->mod->funcs[A(0)];
+            size_t nbase = fr->base + (size_t)A(1);
+            const ec_Module *mod = fr->mod;
+            TICK();
+            if (S->nframes - entry_depth >= MAX_FRAMES) {
+                set_err(&E, EC_ERR_RUNTIME, "stack overflow (recursion is too deep)");
+                FAIL();
+            }
+            if (ensure_stack(S, nbase + callee->frame_size + 1) != 0) goto oom;
+            fr->pc = pc + 3;
+            fr = push_frame(S);
+            if (!fr) {
+                fr = &S->frames[S->nframes - 1];
+                goto oom;
+            }
+            fr->mod = mod;
+            fr->fn = callee;
+            fr->pc = 0;
+            fr->base = nbase;
+            code = callee->code;
+            R = S->stack + nbase;
+            pc = 0;
+            continue;
+        }
+        case OP_RET: {
+            int32_t n = A(1);
+            if (n) memmove(&R[0], &R[A(0)], (size_t)n * sizeof *R);
+            S->nframes--;
+            if (S->nframes == entry_depth) {
+                if (results && nresults) memcpy(results, R, nresults * sizeof *R);
+                return EC_OK;
+            }
+            fr = &S->frames[S->nframes - 1];
+            code = fr->fn->code;
+            R = S->stack + fr->base;
+            pc = fr->pc;
+            continue;
+        }
+        case OP_TRAP: {
+            const ec_String *s = fr->mod->strings[A(0)];
+            set_err(&E, EC_ERR_RUNTIME, "%.*s", (int)ec_str_len(s), ec_str_data(s));
+            FAIL();
+        }
+        case OP_CONCAT: {
+            int too_long;
+            ec_String *s = ec_str_concat(S, (const ec_String *)REG(1).ref,
+                                         (const ec_String *)REG(2).ref, &too_long);
+            if (!s && too_long) {
+                set_err(&E, EC_ERR_RUNTIME, "string is too long");
+                FAIL();
+            }
+            if (!s && (REG(1).ref || REG(2).ref)) goto oom;
+            REG(0).ref = s;
+            break;
+        }
+        case OP_SLEN:
+            REG(0).i = ec_str_len((const ec_String *)REG(1).ref);
+            break;
+        case OP_SIDX: {
+            const ec_String *s = (const ec_String *)REG(1).ref;
+            int64_t i;
+            if (check_index(REG(2), A(3), ec_str_len(s), &i, &E, "a string") != 0) FAIL();
+            REG(0).u = (unsigned char)ec_str_data(s)[i];
+            break;
+        }
+        case OP_SUBSTR: {
+            const ec_String *s = (const ec_String *)REG(1).ref;
+            int64_t lo = REG(2).i, hi = REG(3).i, len = ec_str_len(s);
+            ec_String *r;
+            if (lo < 0 || hi < lo || hi > len) {
+                set_err(&E, EC_ERR_RUNTIME, "slice [%lld:%lld] is out of range for a string of "
+                                            "length %lld",
+                        (long long)lo, (long long)hi, (long long)len);
+                FAIL();
+            }
+            if (lo == 0 && hi == len) {
+                REG(0).ref = (void *)s;
+                break;
+            }
+            r = hi > lo ? ec_str_new(S, ec_str_data(s) + lo, (size_t)(hi - lo)) : NULL;
+            if (hi > lo && !r) goto oom;
+            REG(0).ref = r;
+            break;
+        }
+        case OP_SNEXT: {
+            const ec_String *s = (const ec_String *)REG(1).ref;
+            int64_t p = REG(2).i;
+            uint32_t cp;
+            size_t n;
+            if (p >= (int64_t)ec_str_len(s)) {
+                pc = (uint32_t)A(3);
+                continue;
+            }
+            n = ec_utf8_decode((const unsigned char *)ec_str_data(s) + p,
+                               (size_t)(ec_str_len(s) - p), &cp);
+            REG(0).u = cp;
+            REG(2).i = p + (int64_t)n;
+            TICK();
+            break;
+        }
+        case OP_NEWDYN: {
+            ec_Dyn *d = ec_dyn_new(S, (uint32_t)A(1));
+            if (!d) goto oom;
+            REG(0).ref = d;
+            break;
+        }
+        case OP_DLEN: {
+            const ec_Dyn *d = (const ec_Dyn *)REG(1).ref;
+            REG(0).i = d ? d->len : 0;
+            break;
+        }
+        case OP_APUSH: {
+            ec_Dyn *d = (ec_Dyn *)REG(0).ref;
+            int rc = ec_dyn_reserve(S, d, 1);
+            if (rc == -2) {
+                set_err(&E, EC_ERR_RUNTIME, "dynamic array is too long");
+                FAIL();
+            }
+            if (rc) goto oom;
+            memcpy(&d->data[(size_t)d->len * d->esz], &REG(1), d->esz * sizeof *R);
+            d->len++;
+            break;
+        }
+        case OP_APOP: {
+            ec_Dyn *d = (ec_Dyn *)REG(1).ref;
+            if (d->len == 0) {
+                set_err(&E, EC_ERR_RUNTIME, "array_pop on an empty dynamic array");
+                FAIL();
+            }
+            d->len--;
+            memcpy(&REG(0), &d->data[(size_t)d->len * d->esz], d->esz * sizeof *R);
+            break;
+        }
+        case OP_AINS: {
+            ec_Dyn *d = (ec_Dyn *)REG(0).ref;
+            int64_t i;
+            int rc;
+            /* inserting at index len (the end) is allowed */
+            if (check_index(REG(1), A(2), (uint64_t)d->len + 1, &i, &E, "array_insert on an array")
+                != 0)
+                FAIL();
+            rc = ec_dyn_reserve(S, d, 1);
+            if (rc == -2) {
+                set_err(&E, EC_ERR_RUNTIME, "dynamic array is too long");
+                FAIL();
+            }
+            if (rc) goto oom;
+            memmove(&d->data[(size_t)(i + 1) * d->esz], &d->data[(size_t)i * d->esz],
+                    (size_t)(d->len - i) * d->esz * sizeof *R);
+            memcpy(&d->data[(size_t)i * d->esz], &REG(3), d->esz * sizeof *R);
+            d->len++;
+            break;
+        }
+        case OP_AREM: {
+            ec_Dyn *d = (ec_Dyn *)REG(0).ref;
+            int64_t i;
+            if (check_index(REG(1), A(2), d->len, &i, &E, "array_remove on an array") != 0) FAIL();
+            memmove(&d->data[(size_t)i * d->esz], &d->data[(size_t)(i + 1) * d->esz],
+                    (size_t)(d->len - i - 1) * d->esz * sizeof *R);
+            d->len--;
+            break;
+        }
+        case OP_ACLR:
+            ((ec_Dyn *)REG(0).ref)->len = 0;
+            break;
+        case OP_PRINT: {
+            const ec_Fmt *f = &fr->mod->fmts[A(0)];
+            S->scratch.count = 0;
+            if (ec_format_print(S, f, &REG(1)) != 0) goto oom;
+            {
+                char nl = '\n';
+                int err = 0;
+                EC_VEC_PUSH(&S->alloc, &S->scratch, nl, &err);
+                if (err) goto oom;
+            }
+            if (S->out) S->out(S->io_ud, S->scratch.items, S->scratch.count);
+            break;
+        }
+        case OP_TOSTR: {
+            ec_String *s;
+            S->scratch.count = 0;
+            if (A(2) == K_STR) {
+                REG(0) = REG(1);
+                break;
+            }
+            if (ec_format_value(S, REG(1), A(2)) != 0) goto oom;
+            s = ec_str_new(S, S->scratch.items, S->scratch.count);
+            if (!s) goto oom;
+            REG(0).ref = s;
+            break;
+        }
+        case OP_ASSERT:
+            if (!REG(0).u) {
+                if (A(2)) {
+                    const ec_String *m = (const ec_String *)REG(1).ref;
+                    set_err(&E, EC_ERR_RUNTIME, "assertion failed: %.*s", (int)ec_str_len(m),
+                            ec_str_data(m));
+                } else {
+                    set_err(&E, EC_ERR_RUNTIME, "assertion failed");
+                }
+                FAIL();
+            }
+            break;
+        default:
+            set_err(&E, EC_ERR_RUNTIME, "internal error: bad opcode %d", (int)op);
+            FAIL();
+        }
+        pc += 1u + ec_op_nargs[op];
+    }
+
+oom:
+    set_err(&E, EC_ERR_MEMORY, "out of memory (memory limit exceeded)");
+fail:
+    report(S, &E, pc);
+    S->nframes = entry_depth;
+    return E.status;
+#undef A
+#undef REG
+#undef FAIL
+#undef TICK
+}

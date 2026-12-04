@@ -1,0 +1,107 @@
+/*
+ * types.h - semantic types and symbols.
+ */
+#ifndef EC_SEMA_TYPES_H
+#define EC_SEMA_TYPES_H
+
+#include "front/ast.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum ec_TypeKind {
+    TY_ERROR = 0,  /* poison: an error was already reported */
+    TY_VOID, TY_BOOL,
+    TY_I8, TY_I16, TY_I32, TY_I64,
+    TY_U8, TY_U16, TY_U32, TY_U64,
+    TY_F32, TY_F64,
+    TY_CHAR, TY_STRING,
+    TY_UNTYPED_INT, TY_UNTYPED_FLOAT, /* constants before they meet a type */
+    TY_ENUM, TY_STRUCT, TY_ARRAY, TY_DYNARRAY,
+    TY__BUILTIN_COUNT = TY_ENUM
+} ec_TypeKind;
+
+typedef struct ec_Field {
+    const char *name;
+    ec_Type    *type;
+    uint32_t    offset; /* in slots */
+    ec_Span     span;
+} ec_Field;
+
+/* Largest value (in slots) any single type may occupy. */
+#define EC_MAX_TYPE_SLOTS (1u << 20)
+
+struct ec_Type {
+    ec_TypeKind kind;
+    const char *name;     /* builtins, structs, enums */
+    uint32_t    slots;    /* number of 8-byte value slots */
+    /* TY_ARRAY / TY_DYNARRAY */
+    ec_Type    *elem;
+    uint32_t    len;      /* TY_ARRAY */
+    /* TY_STRUCT */
+    ec_Field   *fields;
+    size_t      nfields;
+    int         plain;    /* plain data: no strings or dynamic arrays inside */
+    int         has_dyn;  /* contains dynamic arrays (zero value must allocate) */
+    /* TY_ENUM */
+    ec_Sym    **members;
+    size_t      nmembers;
+    /* TY_STRUCT / TY_ENUM resolution */
+    int         state;    /* 0 = unresolved, 1 = in progress, 2 = done */
+    const struct ec_Decl *decl;
+};
+
+typedef enum ec_SymKind {
+    SYM_VAR, SYM_FUNC, SYM_TYPE, SYM_ENUM_MEMBER, SYM_BUILTIN
+} ec_SymKind;
+
+struct ec_Sym {
+    ec_SymKind  kind;
+    const char *name;
+    ec_Span     span;
+    ec_Type    *type;     /* variable/member type; function return type */
+    int         is_global;
+    int         is_const; /* read-only variable */
+    ec_Const    cv;       /* compile-time value of constants and enum members */
+    const struct ec_Decl *decl;
+    int         state;    /* globals: 0 = unresolved, 1 = in progress, 2 = done */
+    /* SYM_FUNC */
+    ec_Type   **params;
+    size_t      nparams;
+    /* SYM_BUILTIN */
+    ec_Builtin  builtin;
+    /* compiler */
+    int32_t     slot;     /* local frame slot or global slot */
+    int32_t     index;    /* function index */
+};
+
+/* ---- helpers ---------------------------------------------------------------- */
+
+static inline int ec_ty_is_int(const ec_Type *t) {
+    return t->kind >= TY_I8 && t->kind <= TY_U64;
+}
+static inline int ec_ty_is_signed(const ec_Type *t) {
+    return t->kind >= TY_I8 && t->kind <= TY_I64;
+}
+static inline int ec_ty_is_unsigned(const ec_Type *t) {
+    return t->kind >= TY_U8 && t->kind <= TY_U64;
+}
+static inline int ec_ty_is_float(const ec_Type *t) {
+    return t->kind == TY_F32 || t->kind == TY_F64;
+}
+static inline int ec_ty_is_numeric(const ec_Type *t) {
+    return ec_ty_is_int(t) || ec_ty_is_float(t);
+}
+static inline int ec_ty_is_untyped(const ec_Type *t) {
+    return t->kind == TY_UNTYPED_INT || t->kind == TY_UNTYPED_FLOAT;
+}
+unsigned ec_ty_int_bits(const ec_Type *t);
+int      ec_ty_equal(const ec_Type *a, const ec_Type *b);
+/* Writes a user-facing type name such as "int", "Player" or "byte[4]". */
+void     ec_ty_name(const ec_Type *t, char *buf, size_t n);
+
+/* Integer range checks for a value held as raw 64 bits. `src_signed` says how
+ * to interpret `bits`. */
+int ec_int_fits(uint64_t bits, int src_signed, const ec_Type *to);
+
+#endif /* EC_SEMA_TYPES_H */

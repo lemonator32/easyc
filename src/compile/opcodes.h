@@ -1,0 +1,73 @@
+/*
+ * opcodes.h - bytecode instruction set.
+ *
+ * Code is an array of int32 words: an opcode followed by its operands.
+ * Register operands are slot indices relative to the frame base. `k`
+ * operands are ec_Kind values. A register operand of -1 means "none" where
+ * documented (offset registers).
+ *
+ * X(name, operand count)  -- operands
+ */
+#ifndef EC_COMPILE_OPCODES_H
+#define EC_COMPILE_OPCODES_H
+
+#define EC_OPCODES(X)                                                                      \
+    X(NOP, 0)                                                                              \
+    X(MOV, 2)      /* d s */                                                               \
+    X(MOVN, 3)     /* d s n: copy n slots */                                               \
+    X(LOADI, 3)    /* d lo hi: 64-bit immediate */                                         \
+    X(LOADS, 2)    /* d str: constant string */                                            \
+    X(ZERO, 2)     /* d n */                                                               \
+    X(ZINIT, 2)    /* d layout: zero value of a composite that needs initialization */     \
+    X(GLD, 3)      /* d g n */                                                             \
+    X(GST, 3)      /* g s n */                                                             \
+    X(LDF, 4)      /* d base offr n: d <- frame[base + R[offr]] */                         \
+    X(STF, 4)      /* base offr s n */                                                     \
+    X(LDG, 4)      /* d g offr n */                                                        \
+    X(STG, 4)      /* g offr s n */                                                        \
+    X(LDH, 5)      /* d obj cofs offr n: d <- dyn(obj)->data[cofs + R[offr]] (offr -1: 0) */ \
+    X(STH, 5)      /* obj cofs offr s n */                                                 \
+    X(IDX, 6)      /* offr idx len esz sgn acc: bounds-check, offr (+)= idx*esz */         \
+    X(DIDX, 5)     /* offr obj idx esz sgn: bounds-check against the dynamic array */      \
+    X(ADD, 4) X(SUB, 4) X(MUL, 4) X(DIV, 4) X(MOD, 4) /* d a b k (checked) */              \
+    X(WADD, 4) X(WSUB, 4) X(WMUL, 4)                  /* d a b k (wrapping) */             \
+    X(BAND, 4) X(BOR, 4) X(BXOR, 4)                   /* d a b k */                        \
+    X(SHL, 5) X(SHR, 5)                               /* d a b k countkind */              \
+    X(NEG, 3) X(BNOT, 3)                              /* d a k */                          \
+    X(NOT, 2)                                         /* d a */                            \
+    X(EQ, 4) X(NE, 4) X(LT, 4) X(LE, 4) X(GT, 4) X(GE, 4) /* d a b k */                    \
+    X(EQN, 4) X(NEN, 4) /* d a b layout: member-wise struct comparison */                  \
+    X(CONV, 4)     /* d s from to: checked conversion between kinds */                    \
+    X(TOENUM, 3)   /* d s enum: check an int32 is a member of the enum */                  \
+    X(JMP, 1)      /* target */                                                            \
+    X(JT, 2) X(JF, 2) /* r target */                                                       \
+    X(CALL, 2)     /* func base */                                                         \
+    X(RET, 2)      /* s n */                                                               \
+    X(TRAP, 1)     /* str: throw an internal error */                                      \
+    X(CONCAT, 3)   /* d a b */                                                             \
+    X(SLEN, 2)     /* d s */                                                               \
+    X(SIDX, 4)     /* d s idx sgn */                                                       \
+    X(SUBSTR, 4)   /* d s lo hi (signed 64-bit bounds) */                                                     \
+    X(SNEXT, 4)    /* c s pos target: decode next code point or jump when done */          \
+    X(NEWDYN, 2)   /* d esz */                                                             \
+    X(DLEN, 2)     /* d obj */                                                             \
+    X(APUSH, 2)    /* obj s */                                                             \
+    X(APOP, 2)     /* d obj */                                                             \
+    X(AINS, 4)     /* obj idx sgn s */                                                     \
+    X(AREM, 3)     /* obj idx sgn */                                                       \
+    X(ACLR, 1)     /* obj */                                                               \
+    X(PRINT, 3)    /* fmt base nargs */                                                    \
+    X(TOSTR, 3)    /* d s k */                                                             \
+    X(ASSERT, 3)   /* c msg hasmsg */
+
+typedef enum ec_Op {
+#define X(name, n) OP_##name,
+    EC_OPCODES(X)
+#undef X
+    OP__COUNT
+} ec_Op;
+
+extern const unsigned char ec_op_nargs[OP__COUNT];
+extern const char *const   ec_op_names[OP__COUNT];
+
+#endif /* EC_COMPILE_OPCODES_H */

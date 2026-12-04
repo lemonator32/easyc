@@ -191,11 +191,25 @@ static int cmd_load(int argc, char **argv, int run) {
     } else {
         int code = 0;
         st = ec_run_main(S, m, &code);
-        print_diagnostics(S, src, len, color);
+        if (st == EC_ERR_RUNTIME || st == EC_ERR_LIMIT || st == EC_ERR_MEMORY) {
+            /* The runtime already wrote the message and stack trace to the
+             * error sink; the matching diagnostics would only repeat it. */
+            size_t n = 0;
+            const ec_Diagnostic *d = ec_diagnostics(S, &n);
+            int reported = 0;
+            size_t i;
+            for (i = 0; i < n; i++)
+                if (d[i].line != 0) reported = 1;
+            if (!reported) print_diagnostics(S, src, len, color);
+            ec_clear_diagnostics(S);
+        } else {
+            print_diagnostics(S, src, len, color);
+        }
         if (st == EC_OK) {
             rc = code;
         } else {
-            fprintf(stderr, "easyc: %s\n", ec_status_name(st));
+            if (st != EC_ERR_RUNTIME && st != EC_ERR_LIMIT && st != EC_ERR_MEMORY)
+                fprintf(stderr, "easyc: %s\n", ec_status_name(st));
             rc = EXIT_SOFTWARE;
         }
     }
