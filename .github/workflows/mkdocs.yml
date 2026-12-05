@@ -1,4 +1,0 @@
-site_name: EasyC
-docs_dir: docs
-theme:
-  name: material   # or just `readthedocs` / `mkdocs` to avoid an extra dependency

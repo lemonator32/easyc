@@ -1,10 +1,11 @@
 name: Site
 
 # Builds the browser playground and the language docs, and publishes both to
-# GitHub Pages:
-#   /            landing page
+# GitHub Pages (https://lemonator32.github.io/easyc/):
+#   /            landing page linking to the two below
 #   /playground  the WASM playground
-#   /docs        the Markdown docs in docs/, rendered by MkDocs
+#   /docs        the Markdown docs in docs/, rendered by MkDocs (mkdocs.yml)
+# This is the only workflow that deploys Pages.
 # In the repository's settings, Pages must use "GitHub Actions" as its source.
 
 on:

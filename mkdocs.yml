@@ -1,0 +1,32 @@
+site_name: EasyC
+site_url: https://lemonator32.github.io/easyc/docs/
+repo_url: https://github.com/lemonator32/easyc
+edit_uri: edit/main/docs/
+docs_dir: docs
+exclude_docs: |
+  hooks/
+
+theme:
+  name: material
+
+nav:
+  - Home: index.md
+  - Guide: GUIDE.md
+  - Standard library: STDLIB.md
+  - Language specification: EasyC Language Specification.md
+  - Embedding: EMBEDDING.md
+  - Function handles: FUNCTION_HANDLES.md
+  - Serialization: SERIALIZATION.md
+  - Arenas: ARENAS.md
+  - Deferred features: DEFERRED_FEATURES.md
+  - Implementation plan: IMPLEMENTATION_PLAN.md
+
+# Points links to files outside docs/ (../README.md, ../bench/...) at GitHub.
+hooks:
+  - docs/hooks/repo_links.py
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
