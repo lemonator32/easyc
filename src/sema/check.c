@@ -2629,11 +2629,98 @@ static ec_Type *check_builtin_call(Checker *C, ec_Expr *e, ec_Builtin b, const c
     }
 }
 
+/* x.:m(args) / p->:m(args): the parser built callee = x.m / p->m and
+ * args[0] = &x / p. The method must be a function-pointer member whose first
+ * parameter is a pointer to the receiver's struct type. */
+static ec_Type *check_method_call(Checker *C, ec_Expr *e) {
+    ec_Expr *mem = e->u.call.callee;
+    ec_Expr *recv = mem->u.member.x;
+    const char *op = e->u.call.method == 2 ? "->:" : ".:";
+    size_t i, n = e->u.call.nargs;
+    ec_Type *ft, *st, *rt, *p0;
+
+    rt = check_expr(C, &mem->u.member.x);
+    if (is_err(rt)) goto fail;
+    if (e->u.call.method == 2) {
+        if (rt->kind != TY_PTR || rt->elem->kind != TY_STRUCT) {
+            TN tn = tname(rt);
+            error_at(C, recv->span, "'->:' needs a pointer to a struct, but this is '%s'%s",
+                     tn.s, rt->kind == TY_STRUCT ? "; use '.:' on a struct value" : "");
+            goto fail;
+        }
+        st = rt->elem;
+    } else {
+        if (rt->kind != TY_STRUCT) {
+            TN tn = tname(rt);
+            error_at(C, recv->span, "'.:' needs a struct value, but this is '%s'%s", tn.s,
+                     rt->kind == TY_PTR && rt->elem->kind == TY_STRUCT
+                         ? "; use '->:' on a pointer"
+                         : "");
+            goto fail;
+        }
+        st = rt;
+        {
+            int ro = 0;
+            if (!lvalue_info(recv, &ro)) {
+                error_at(C, recv->span,
+                         "'.:' passes the receiver's address, so it needs a variable, member or "
+                         "element; store this value in a variable first");
+                goto fail;
+            }
+        }
+    }
+    ft = check_expr(C, &e->u.call.callee); /* field lookup and its errors */
+    if (is_err(ft)) goto fail;
+    if (ft->kind != TY_FUNC) {
+        TN tn = tname(ft);
+        error_at(C, mem->u.member.name_span,
+                 "'%s' needs a method (a function-pointer member), but '%s' is '%s'", op,
+                 mem->u.member.name, tn.s);
+        goto fail;
+    }
+    p0 = ft->nfparams ? ft->fparams[0] : NULL;
+    if (!p0 || p0->kind != TY_PTR || !ec_ty_equal(p0->elem, st)) {
+        TN tn = tname(ft);
+        error_at(C, mem->u.member.name_span,
+                 "'%s' can only call a method whose first parameter is a pointer to '%s'; "
+                 "'%s' is '%s'",
+                 op, st->name, mem->u.member.name, tn.s);
+        goto fail;
+    }
+    if (n != ft->nfparams) {
+        error_at(C, e->span, "method '%s' expects %u argument%s after the receiver but %u %s given",
+                 mem->u.member.name, (unsigned)(ft->nfparams - 1), ft->nfparams == 2 ? "" : "s",
+                 (unsigned)(n - 1), n == 2 ? "was" : "were");
+        for (i = 1; i < n; i++) check_expr(C, &e->u.call.args[i]);
+        return set_type(e, ft->ret);
+    }
+    {
+        char ctx[96];
+        snprintf(ctx, sizeof ctx, "as the receiver of '%s%s'", op, mem->u.member.name);
+        /* For '.:' this is &x: check_unary rejects non-lvalues, map entries, ... */
+        if (!check_expr_to(C, &e->u.call.args[0], p0, ctx)) {
+            for (i = 1; i < n; i++) check_expr(C, &e->u.call.args[i]);
+            return set_type(e, ft->ret);
+        }
+    }
+    for (i = 1; i < n; i++) {
+        char ctx[96];
+        snprintf(ctx, sizeof ctx, "in argument %u of method '%s'", (unsigned)i,
+                 mem->u.member.name);
+        check_expr_to(C, &e->u.call.args[i], ft->fparams[i], ctx);
+    }
+    return set_type(e, ft->ret);
+fail:
+    for (i = 1; i < n; i++) check_expr(C, &e->u.call.args[i]);
+    return set_type(e, err_ty(C));
+}
+
 static ec_Type *check_call(Checker *C, ec_Expr *e) {
     ec_Expr *callee = e->u.call.callee;
     ec_Sym *s;
     size_t i, n = e->u.call.nargs;
 
+    if (e->u.call.method) return check_method_call(C, e);
     s = callee->kind == E_IDENT ? lookup(C, callee->u.ident.name) : NULL;
     if (s && s->ambig_a) s = NULL; /* check_ident reports it */
     if (!s || (s->kind != SYM_FUNC && s->kind != SYM_BUILTIN)) {

@@ -659,7 +659,67 @@ static ec_Expr *parse_postfix(Parser *P) {
     ec_Expr *e = parse_primary(P);
     while (e) {
         ec_Expr *n;
-        if (at(P, TK_LPAREN)) {
+        if (at(P, TK_DOT_COLON) || at(P, TK_ARROW_COLON)) {
+            /* Method call: x.:m(args) is x.m(&x, args) and p->:m(args) is
+             * p->m(p, args), with the receiver evaluated once. */
+            int arrow = at(P, TK_ARROW_COLON);
+            const char *op = arrow ? "->:" : ".:";
+            ec_Expr *mem, *self;
+            EC_VEC(ec_Expr *) args = {NULL, 0, 0};
+            advance(P);
+            if (!at(P, TK_IDENT)) {
+                error_here(P, "expected a method name after '%s'", op);
+                return NULL;
+            }
+            mem = new_expr(P, E_MEMBER, span_from(P, start));
+            if (!mem) return NULL;
+            mem->u.member.x = e;
+            mem->u.member.arrow = arrow;
+            mem->u.member.name = intern_tok(P, &P->tok);
+            mem->u.member.name_span = P->tok.span;
+            advance(P);
+            mem->span = span_from(P, start);
+            if (!at(P, TK_LPAREN)) {
+                error_here(P, "expected '(' after '%s%s' (the '%s' operator calls a method)", op,
+                           mem->u.member.name, op);
+                return NULL;
+            }
+            if (arrow) {
+                self = e;
+            } else {
+                self = new_expr(P, E_UNARY, e->span);
+                if (!self) return NULL;
+                self->u.unary.op = TK_AMP;
+                self->u.unary.x = e;
+            }
+            EC_VEC_PUSH(P->A, &args, self, &P->vec_err);
+            advance(P);
+            if (!at(P, TK_RPAREN)) {
+                do {
+                    ec_Expr *a = parse_assign(P);
+                    if (!a) {
+                        EC_VEC_FREE(P->A, &args);
+                        return NULL;
+                    }
+                    EC_VEC_PUSH(P->A, &args, a, &P->vec_err);
+                } while (accept(P, TK_COMMA));
+            }
+            if (!expect(P, TK_RPAREN, "to close the argument list")) {
+                EC_VEC_FREE(P->A, &args);
+                return NULL;
+            }
+            n = new_expr(P, E_CALL, span_from(P, start));
+            if (!n) {
+                EC_VEC_FREE(P->A, &args);
+                return NULL;
+            }
+            n->u.call.callee = mem;
+            n->u.call.method = arrow ? 2 : 1;
+            n->u.call.nargs = args.count;
+            n->u.call.args = (ec_Expr **)finish_vec(P, (void *)args.items, args.count, args.cap,
+                                                    sizeof *args.items);
+            e = n;
+        } else if (at(P, TK_LPAREN)) {
             EC_VEC(ec_Expr *) args = {NULL, 0, 0};
             advance(P);
             if (!at(P, TK_RPAREN)) {

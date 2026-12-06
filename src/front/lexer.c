@@ -291,13 +291,18 @@ ec_Token ec_lex_next(ec_Lexer *L) {
             }
             return finish(L, t, TK_DOTDOT);
         }
+        if (peek(L, 0) == ':') { advance(L); return finish(L, t, TK_DOT_COLON); }
         return finish(L, t, TK_DOT);
     case '+':
         if (peek(L, 0) == '+') { advance(L); return finish(L, t, TK_INC); }
         TWO('=', TK_PLUS_ASSIGN, TK_PLUS);
     case '-':
         if (peek(L, 0) == '-') { advance(L); return finish(L, t, TK_DEC); }
-        if (peek(L, 0) == '>') { advance(L); return finish(L, t, TK_ARROW); }
+        if (peek(L, 0) == '>') {
+            advance(L);
+            if (peek(L, 0) == ':') { advance(L); return finish(L, t, TK_ARROW_COLON); }
+            return finish(L, t, TK_ARROW);
+        }
         TWO('=', TK_MINUS_ASSIGN, TK_MINUS);
     case '*': TWO('=', TK_STAR_ASSIGN, TK_STAR);
     case '/': TWO('=', TK_SLASH_ASSIGN, TK_SLASH);

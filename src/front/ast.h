@@ -128,6 +128,9 @@ struct ec_Expr {
             ec_Expr    *callee;
             ec_Expr   **args;
             size_t      nargs;
+            int         method;  /* 1 for x.:m(...), 2 for p->:m(...): callee is the member
+                                  * x.m / p->m and args[0] is the self pointer &x / p
+                                  * (sharing the receiver node x / p with the callee) */
             ec_Builtin  builtin; /* checker */
             int         native;  /* checker: BI_NATIVE / BI_HOST function index */
             ec_Sym     *func;    /* checker: direct call (NULL for calls through pointers) */
