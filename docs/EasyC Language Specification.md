@@ -313,7 +313,7 @@ Operators and precedence follow C, with these differences:
 - No comma operator. Assignment may be used as an expression but not directly as a condition.
 - Pointer arithmetic does not exist (3.5).
 - Added: `a[i:j]` slicing (3.6).
-- Added: `x.:m(args)` and `p->:m(args)` method calls (6.3).
+- Added: `x.:m(args)` and `p->:m(args)` method calls (6.3), and C23-style `[[...]]` attributes with `[[delegate]]` (6.4).
 - Integer overflow, division by zero, out-of-range shifts, and failed conversions throw an `error`. Wrapping arithmetic is available as `wrapping_add`, `wrapping_sub`, and `wrapping_mul`.
 - Floating-point follows IEEE-754 (no exception on NaN or infinity).
 - Evaluation order is left to right for operands and arguments.
@@ -354,6 +354,38 @@ p->:get(2);   // same as p->get(p, 2)
 - `.:` needs a struct value that can have its address taken (a variable, member or element), as `&x` does. `->:` needs a pointer to a struct.
 - The receiver is evaluated once: `next()->:m()` calls `next` a single time.
 - `.:` and `->:` must be followed by an argument list. They do not form a value on their own.
+
+### 6.4 Attributes and `[[delegate]]`
+
+Attributes use the C23 syntax `[[name]]`, and several can be written as `[[a, b]]` or `[[a]] [[b]]`. An empty `[[]]` is allowed anywhere a declaration or statement may start. An unknown attribute is a compile error. The only attribute so far is `[[delegate]]`.
+
+`[[delegate]]` marks a struct member that `.:` and `->:` search when the struct itself lacks the method. It lets many objects share one vtable:
+
+```c
+typedef void (*SpeakFn)(Animal *self);
+typedef void (*MoveFn)(Animal *self, int amount);
+
+struct AnimalVtable {
+    SpeakFn speak;
+    MoveFn move;
+};
+
+struct Animal {
+    [[delegate]] AnimalVtable *vptr;
+    int age;
+};
+
+AnimalVtable vtable = {.speak = Animal_speak, .move = Animal_move};
+Animal animal = {.vptr = &vtable, .age = 5};
+animal.:speak();    // same as animal.vptr->speak(&animal)
+animal.:move(3);    // same as animal.vptr->move(&animal, 3)
+```
+
+- The member must be a pointer to a struct. A struct has at most one `[[delegate]]` member, and attributes apply only to struct members.
+- Lookup checks the struct's own members first, then its delegate's, then the delegate's delegate, and so on. The first member found with that name is called, and the self argument is always the original receiver. A chain that loops back on itself stops the search.
+- The method's first parameter must still be a pointer to the receiver's struct (`Animal *` above), not the vtable's.
+- Delegation applies only to `.:` and `->:`. Plain `animal.speak` is still an error, because `Animal` has no member `speak`.
+- A `NULL` delegate pointer throws an `error` when the call loads the method through it.
 
 ## 7. Statements
 

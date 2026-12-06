@@ -80,6 +80,18 @@ static void error_at(Parser *P, ec_Span sp, const char *fmt, ...) {
     va_end(ap);
 }
 
+/* An error that leaves the parse in sync (e.g. an unknown attribute): report
+ * it without entering panic mode, so later errors are still reported. */
+static void error_recover(Parser *P, ec_Span sp, const char *fmt, ...) EC_PRINTF_LIKE(3, 4);
+static void error_recover(Parser *P, ec_Span sp, const char *fmt, ...) {
+    va_list ap;
+    int was = P->panic;
+    va_start(ap, fmt);
+    verror(P, sp, fmt, ap);
+    va_end(ap);
+    P->panic = was;
+}
+
 static void error_here(Parser *P, const char *fmt, ...) EC_PRINTF_LIKE(2, 3);
 static void error_here(Parser *P, const char *fmt, ...) {
     va_list ap;
@@ -364,6 +376,7 @@ static ec_Expr *parse_expr(Parser *P);
 static ec_Expr *parse_assign(Parser *P);
 static ec_Expr *parse_unary(Parser *P);
 static ec_Stmt *parse_stmt(Parser *P);
+static int reject_attrs(Parser *P);
 static ec_Stmt *parse_block(Parser *P);
 static int parse_init_list(Parser *P, ec_InitList *out);
 
@@ -1495,7 +1508,7 @@ static ec_Stmt *parse_stmt(Parser *P) {
         sync_stmt(P, start);
         return NULL;
     }
-    s = parse_stmt_inner(P);
+    s = reject_attrs(P) ? parse_stmt_inner(P) : NULL;
     P->depth--;
     /* Only the innermost failing statement resynchronizes; enclosing
      * statements just propagate the failure. */
@@ -1547,19 +1560,105 @@ static ec_Decl *new_decl(Parser *P, ec_DeclKind k, ec_Pos start, int is_export) 
     return d;
 }
 
+/* ---- attributes ---------------------------------------------------------------------------- */
+
+/* C23-style attributes: `[[name]]`, `[[a, b]]`, `[[a]] [[b]]`. No expression
+ * starts with '[', so `[[` where a declaration may start is always an attribute. */
+typedef struct Attrs {
+    int     any;
+    ec_Span span; /* of the first attribute specifier */
+    int     delegate;
+    ec_Span delegate_span;
+} Attrs;
+
+static int at_attrs(Parser *P) {
+    return at(P, TK_LBRACKET) && P->next.kind == TK_LBRACKET;
+}
+
+static int tok_is(const ec_Token *t, const char *s) {
+    size_t n = strlen(s);
+    return t->kind == TK_IDENT && t->len == n && memcmp(t->text, s, n) == 0;
+}
+
+/* Parses any attribute specifiers at the current position into `a`.
+ * `member` says whether the attributes appertain to a struct member, the only
+ * place attributes are accepted so far. Returns 0 on error. */
+static int parse_attrs(Parser *P, Attrs *a, int member) {
+    memset(a, 0, sizeof *a);
+    while (at_attrs(P)) {
+        ec_Pos start = P->tok.span.start;
+        advance(P);
+        advance(P);
+        if (!a->any) a->span.start = start;
+        a->any = 1;
+        if (!at(P, TK_RBRACKET)) { /* `[[]]` is allowed and means nothing */
+            do {
+                ec_Token name = P->tok;
+                if (!at(P, TK_IDENT)) {
+                    char found[64];
+                    describe(&P->tok, found, sizeof found);
+                    error_here(P, "expected an attribute name, found %s", found);
+                    return 0;
+                }
+                advance(P);
+                /* Errors below are reported and parsing goes on, so the
+                 * declaration the attribute is on still parses. */
+                if (at(P, TK_LPAREN)) {
+                    int depth = 0;
+                    error_recover(P, P->tok.span, "attribute '%.*s' takes no arguments",
+                                  (int)name.len, name.text);
+                    do { /* skip the balanced argument list */
+                        if (at(P, TK_LPAREN)) depth++;
+                        else if (at(P, TK_RPAREN)) depth--;
+                        advance(P);
+                    } while (depth > 0 && !at(P, TK_EOF));
+                }
+                if (tok_is(&name, "delegate")) {
+                    if (!member) {
+                        error_recover(P, name.span,
+                                      "'[[delegate]]' can only be applied to a struct member");
+                    } else if (a->delegate) {
+                        error_recover(P, name.span, "duplicate attribute 'delegate'");
+                    } else {
+                        a->delegate = 1;
+                        a->delegate_span = name.span;
+                    }
+                } else {
+                    error_recover(P, name.span, "unknown attribute '%.*s'", (int)name.len,
+                                  name.text);
+                }
+            } while (accept(P, TK_COMMA));
+        }
+        if (!expect(P, TK_RBRACKET, "to close the attribute (attributes end with ']]')") ||
+            !expect(P, TK_RBRACKET, "to close the attribute (attributes end with ']]')"))
+            return 0;
+        a->span.end = P->prev.span.end;
+    }
+    return 1;
+}
+
+/* Attributes before declarations and statements: none apply there yet, so
+ * each named attribute is reported by parse_attrs (an empty `[[]]` is fine). */
+static int reject_attrs(Parser *P) {
+    Attrs a;
+    if (!at_attrs(P)) return 1;
+    return parse_attrs(P, &a, 0);
+}
+
 static int parse_struct_def(Parser *P, ec_Decl *d) {
     EC_VEC(ec_FieldDecl) fields = {NULL, 0, 0};
     if (!expect(P, TK_LBRACE, "to start the struct body")) return 0;
     while (!at(P, TK_RBRACE) && !at(P, TK_EOF)) {
         ec_TypeExpr *base;
-        if (at(P, TK_KW_STRUCT) && P->next.kind == TK_IDENT) {
-            /* allow `struct Name member;` */
-        }
+        Attrs attrs;
+        if (!parse_attrs(P, &attrs, 1)) goto fail;
         base = parse_type_base(P);
         if (!base) goto fail;
         do {
             ec_FieldDecl f;
             memset(&f, 0, sizeof f);
+            f.delegate = attrs.delegate;
+            f.delegate_span = attrs.delegate_span;
             f.te = parse_declarator(P, base, &f.name, &f.name_span);
             if (!f.te) goto fail;
             if (at(P, TK_ASSIGN)) {
@@ -1724,9 +1823,12 @@ fail:
  * from `int a, b;`) to `out`. Returns 0 on error. */
 static int parse_top_decl(Parser *P, DeclVec *out) {
     ec_Pos start = P->tok.span.start;
-    int is_export = accept(P, TK_KW_EXPORT);
+    int is_export;
     ec_TypeExpr *base;
     ec_Decl *d;
+
+    if (!reject_attrs(P)) return 0;
+    is_export = accept(P, TK_KW_EXPORT);
 
     if (at(P, TK_SEMI)) {
         advance(P);
