@@ -1185,7 +1185,7 @@ static void resolve_struct_in(Checker *C, ec_Type *t) {
     const ec_Decl *d = t->decl;
     size_t i, j;
     uint64_t offset = 0;
-    int plain = 1, has_dyn = 0;
+    int plain = 1, has_dyn = 0, ndelegates = 0;
 
     if (t->state == 2) return;
     if (t->state == 1) {
@@ -1236,6 +1236,20 @@ static void resolve_struct_in(Checker *C, ec_Type *t) {
             ft = err_ty(C);
         }
         f->type = ft;
+        if (fd->delegate) {
+            if (!is_err(ft) && (ft->kind != TY_PTR || ft->elem->kind != TY_STRUCT)) {
+                TN tn = tname(ft);
+                error_at(C, fd->delegate_span,
+                         "'[[delegate]]' member '%s' must be a pointer to a struct, not '%s'",
+                         f->name, tn.s);
+            } else if (ndelegates++) {
+                error_at(C, fd->delegate_span,
+                         "struct '%s' already has a '[[delegate]]' member; only one is allowed",
+                         t->name);
+            } else {
+                f->delegate = 1;
+            }
+        }
         f->offset = (uint32_t)offset;
         offset += ft->slots;
         if (offset > EC_MAX_TYPE_SLOTS) {
@@ -2629,11 +2643,159 @@ static ec_Type *check_builtin_call(Checker *C, ec_Expr *e, ec_Builtin b, const c
     }
 }
 
+#define MAX_DELEGATE_DEPTH 64
+
+static const ec_Field *delegate_field(const ec_Type *st) {
+    size_t i;
+    for (i = 0; i < st->nfields; i++)
+        if (st->fields[i].delegate) return &st->fields[i];
+    return NULL;
+}
+
+static int has_field(const ec_Type *st, const char *name) {
+    size_t i;
+    for (i = 0; i < st->nfields; i++)
+        if (st->fields[i].name == name) return 1;
+    return 0;
+}
+
+/* A method call on struct `st` naming a member it lacks: follow its
+ * [[delegate]] chain to the first struct that has it, and rewrite the callee
+ * x.m / p->m into x.d1->...->dN->m. Returns N, or 0 when nothing changed
+ * (check_member then reports the missing member on `st` itself). */
+static unsigned resolve_delegates(Checker *C, ec_Expr *mem, ec_Type *st) {
+    const ec_Field *path[MAX_DELEGATE_DEPTH];
+    const ec_Type *seen[MAX_DELEGATE_DEPTH + 1];
+    const char *name = mem->u.member.name;
+    unsigned n = 0, i, k;
+    ec_Type *cur = st;
+    ec_Expr *x;
+
+    resolve_struct(C, cur);
+    if (has_field(cur, name)) return 0;
+    seen[0] = cur;
+    for (;;) {
+        const ec_Field *d = delegate_field(cur);
+        if (!d || n == MAX_DELEGATE_DEPTH) return 0;
+        cur = d->type->elem;
+        for (k = 0; k <= n; k++)
+            if (seen[k] == cur) return 0; /* a delegate cycle without the member */
+        path[n++] = d;
+        seen[n] = cur;
+        resolve_struct(C, cur);
+        if (has_field(cur, name)) break;
+    }
+    /* x.m becomes x.d1->d2->...->m; each new node is checked with the callee. */
+    x = mem->u.member.x;
+    for (i = 0; i < n; i++) {
+        ec_Expr *hop = (ec_Expr *)alloc(C, sizeof *hop);
+        if (!hop) return 0;
+        hop->kind = E_MEMBER;
+        hop->span = mem->span;
+        hop->u.member.x = x;
+        hop->u.member.name = path[i]->name;
+        hop->u.member.name_span = mem->u.member.name_span;
+        hop->u.member.arrow = i == 0 ? mem->u.member.arrow : 1;
+        x = hop;
+    }
+    mem->u.member.x = x;
+    mem->u.member.arrow = 1;
+    return n;
+}
+
+/* x.:m(args) / p->:m(args): the parser built callee = x.m / p->m and
+ * args[0] = &x / p. The method must be a function-pointer member whose first
+ * parameter is a pointer to the receiver's struct type. */
+static ec_Type *check_method_call(Checker *C, ec_Expr *e) {
+    ec_Expr *mem = e->u.call.callee;
+    ec_Expr *recv = mem->u.member.x;
+    const char *op = e->u.call.method == 2 ? "->:" : ".:";
+    size_t i, n = e->u.call.nargs;
+    ec_Type *ft, *st, *rt, *p0;
+
+    rt = check_expr(C, &mem->u.member.x);
+    if (is_err(rt)) goto fail;
+    if (e->u.call.method == 2) {
+        if (rt->kind != TY_PTR || rt->elem->kind != TY_STRUCT) {
+            TN tn = tname(rt);
+            error_at(C, recv->span, "'->:' needs a pointer to a struct, but this is '%s'%s",
+                     tn.s, rt->kind == TY_STRUCT ? "; use '.:' on a struct value" : "");
+            goto fail;
+        }
+        st = rt->elem;
+    } else {
+        if (rt->kind != TY_STRUCT) {
+            TN tn = tname(rt);
+            error_at(C, recv->span, "'.:' needs a struct value, but this is '%s'%s", tn.s,
+                     rt->kind == TY_PTR && rt->elem->kind == TY_STRUCT
+                         ? "; use '->:' on a pointer"
+                         : "");
+            goto fail;
+        }
+        st = rt;
+        {
+            int ro = 0;
+            if (!lvalue_info(recv, &ro)) {
+                error_at(C, recv->span,
+                         "'.:' passes the receiver's address, so it needs a variable, member or "
+                         "element; store this value in a variable first");
+                goto fail;
+            }
+        }
+    }
+    e->u.call.delegates = resolve_delegates(C, mem, st);
+    ft = check_expr(C, &e->u.call.callee); /* field lookup and its errors */
+    if (is_err(ft)) goto fail;
+    if (ft->kind != TY_FUNC) {
+        TN tn = tname(ft);
+        error_at(C, mem->u.member.name_span,
+                 "'%s' needs a method (a function-pointer member), but '%s' is '%s'", op,
+                 mem->u.member.name, tn.s);
+        goto fail;
+    }
+    p0 = ft->nfparams ? ft->fparams[0] : NULL;
+    if (!p0 || p0->kind != TY_PTR || !ec_ty_equal(p0->elem, st)) {
+        TN tn = tname(ft);
+        error_at(C, mem->u.member.name_span,
+                 "'%s' can only call a method whose first parameter is a pointer to '%s'; "
+                 "'%s' is '%s'",
+                 op, st->name, mem->u.member.name, tn.s);
+        goto fail;
+    }
+    if (n != ft->nfparams) {
+        error_at(C, e->span, "method '%s' expects %u argument%s after the receiver but %u %s given",
+                 mem->u.member.name, (unsigned)(ft->nfparams - 1), ft->nfparams == 2 ? "" : "s",
+                 (unsigned)(n - 1), n == 2 ? "was" : "were");
+        for (i = 1; i < n; i++) check_expr(C, &e->u.call.args[i]);
+        return set_type(e, ft->ret);
+    }
+    {
+        char ctx[96];
+        snprintf(ctx, sizeof ctx, "as the receiver of '%s%s'", op, mem->u.member.name);
+        /* For '.:' this is &x: check_unary rejects non-lvalues, map entries, ... */
+        if (!check_expr_to(C, &e->u.call.args[0], p0, ctx)) {
+            for (i = 1; i < n; i++) check_expr(C, &e->u.call.args[i]);
+            return set_type(e, ft->ret);
+        }
+    }
+    for (i = 1; i < n; i++) {
+        char ctx[96];
+        snprintf(ctx, sizeof ctx, "in argument %u of method '%s'", (unsigned)i,
+                 mem->u.member.name);
+        check_expr_to(C, &e->u.call.args[i], ft->fparams[i], ctx);
+    }
+    return set_type(e, ft->ret);
+fail:
+    for (i = 1; i < n; i++) check_expr(C, &e->u.call.args[i]);
+    return set_type(e, err_ty(C));
+}
+
 static ec_Type *check_call(Checker *C, ec_Expr *e) {
     ec_Expr *callee = e->u.call.callee;
     ec_Sym *s;
     size_t i, n = e->u.call.nargs;
 
+    if (e->u.call.method) return check_method_call(C, e);
     s = callee->kind == E_IDENT ? lookup(C, callee->u.ident.name) : NULL;
     if (s && s->ambig_a) s = NULL; /* check_ident reports it */
     if (!s || (s->kind != SYM_FUNC && s->kind != SYM_BUILTIN)) {

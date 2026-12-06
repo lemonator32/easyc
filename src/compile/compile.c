@@ -1641,6 +1641,58 @@ static void call_into(Comp *C, ec_Expr *e, int32_t dst) {
         builtin_into(C, e, dst);
         return;
     }
+    if (e->u.call.method) {
+        /* x.:m(args) / p->:m(args): evaluate the self pointer (&x or p) once
+         * into the first argument slots, then load m through it. With
+         * [[delegate]] members the callee is x.d1->...->dN->m: load each
+         * delegate pointer in turn, starting from the self pointer. */
+        const ec_Expr *mem = e->u.call.callee;
+        const ec_Expr *hops[64];
+        const ec_Type *ft = mem->type, *st = e->u.call.args[0]->type->elem;
+        unsigned nd = e->u.call.delegates, k;
+        int32_t obj;
+        Addr a;
+        params = ft->fparams;
+        retslots = ft->ret->slots;
+        for (i = 0; i < e->u.call.nargs; i++) argslots += params[i]->slots;
+        base = alloc_slots(C, argslots > retslots ? argslots : retslots);
+        expr_into(C, e->u.call.args[0], base);
+        {
+            const ec_Expr *h = mem->u.member.x;
+            for (k = nd; k > 0 && k <= 64; k--) {
+                hops[k - 1] = h; /* hops[0] = x.d1, ..., hops[nd-1] = ...->dN */
+                h = h->u.member.x;
+            }
+        }
+        a.space = A_HEAP;
+        a.own = 0;
+        obj = base;
+        for (k = 0; k < nd && k < 64; k++) {
+            int32_t next = alloc_slots(C, 2);
+            a.objr = obj;
+            a.offr = obj + 1;
+            a.base = (int32_t)st->fields[hops[k]->u.member.field].offset;
+            set_pos(C, hops[k]);
+            load_addr(C, &a, next, 2);
+            st = hops[k]->type->elem;
+            obj = next;
+        }
+        a.objr = obj;
+        a.offr = obj + 1;
+        a.base = (int32_t)st->fields[mem->u.member.field].offset;
+        fr = alloc_slots(C, ft->slots);
+        set_pos(C, mem);
+        load_addr(C, &a, fr, ft->slots);
+        off = base + (int32_t)params[0]->slots;
+        for (i = 1; i < e->u.call.nargs; i++) {
+            expr_into(C, e->u.call.args[i], off);
+            off += (int32_t)params[i]->slots;
+        }
+        set_pos(C, e);
+        EMIT(C, OP_CALLI, fr, base);
+        if (dst >= 0) move(C, dst, base, retslots);
+        return;
+    }
     if (f) {
         params = f->params;
         retslots = f->type->slots;

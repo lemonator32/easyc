@@ -33,6 +33,7 @@ typedef struct ec_Field {
     ec_Type    *type;
     uint32_t    offset; /* in slots */
     ec_Span     span;
+    int         delegate; /* [[delegate]] pointer to a struct (spec 6.4) */
 } ec_Field;
 
 /* Largest value (in slots) any single type may occupy. */

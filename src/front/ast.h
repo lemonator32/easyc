@@ -128,6 +128,11 @@ struct ec_Expr {
             ec_Expr    *callee;
             ec_Expr   **args;
             size_t      nargs;
+            int         method;  /* 1 for x.:m(...), 2 for p->:m(...): callee is the member
+                                  * x.m / p->m and args[0] is the self pointer &x / p
+                                  * (sharing the receiver node x / p with the callee) */
+            unsigned    delegates; /* checker: method calls found through [[delegate]]
+                                    * members; callee is then x.d1->...->dN->m */
             ec_Builtin  builtin; /* checker */
             int         native;  /* checker: BI_NATIVE / BI_HOST function index */
             ec_Sym     *func;    /* checker: direct call (NULL for calls through pointers) */
@@ -226,6 +231,8 @@ typedef struct ec_FieldDecl {
     ec_TypeExpr *te;
     const char  *name;
     ec_Span      name_span;
+    int          delegate;      /* [[delegate]]: '.:' / '->:' look up missing methods here */
+    ec_Span      delegate_span; /* the attribute, for diagnostics */
 } ec_FieldDecl;
 
 typedef struct ec_EnumItem {

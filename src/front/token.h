@@ -15,7 +15,7 @@
     /* punctuation */                                                                    \
     X(LBRACE, "{") X(RBRACE, "}") X(LPAREN, "(") X(RPAREN, ")") X(LBRACKET, "[")         \
     X(RBRACKET, "]") X(SEMI, ";") X(COMMA, ",") X(DOT, ".") X(DOTDOT, "..")              \
-    X(ELLIPSIS, "...") X(ARROW, "->") X(COLON, ":") X(QUESTION, "?") X(PLUS, "+")        \
+    X(ELLIPSIS, "...") X(ARROW, "->") X(DOT_COLON, ".:") X(ARROW_COLON, "->:") X(COLON, ":") X(QUESTION, "?") X(PLUS, "+")        \
     X(MINUS, "-") X(STAR, "*") X(SLASH, "/") X(PERCENT, "%") X(INC, "++") X(DEC, "--")   \
     X(AMP, "&") X(PIPE, "|") X(CARET, "^") X(TILDE, "~") X(BANG, "!") X(ANDAND, "&&")    \
     X(OROR, "||") X(SHL, "<<") X(SHR, ">>") X(EQ, "==") X(NE, "!=") X(LT, "<")           \
