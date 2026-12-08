@@ -471,16 +471,69 @@ static int parse_array_suffix(Parser *P, ec_TypeExpr *te) {
     return 1;
 }
 
+/* The function-pointer form `(*Name)(params)`, after the return type `te`
+ * has been parsed. Marks `te` as the function pointer type (its fields
+ * describe the return type) and stores the name. Parameter names are
+ * optional and ignored. */
+static int parse_funcptr_rest(Parser *P, ec_TypeExpr *te, const char **name,
+                              ec_Span *name_span, const char *what) {
+    EC_VEC(ec_TypeExpr *) ps = {NULL, 0, 0};
+    advance(P); /* ( */
+    if (!expect(P, TK_STAR, "in function pointer type")) return 0;
+    if (!at(P, TK_IDENT)) {
+        error_here(P, "expected the function pointer %s", what);
+        return 0;
+    }
+    *name = intern_tok(P, &P->tok);
+    *name_span = P->tok.span;
+    advance(P);
+    if (at(P, TK_LBRACKET)) {
+        error_here(P, "arrays of function pointers need a typedef for the function pointer "
+                      "type");
+        return 0;
+    }
+    if (!expect(P, TK_RPAREN, "after the function pointer name")) return 0;
+    if (!expect(P, TK_LPAREN, "to start the parameter types")) return 0;
+    if (at(P, TK_KW_VOID) && P->next.kind == TK_RPAREN) advance(P);
+    if (!at(P, TK_RPAREN)) {
+        do {
+            ec_TypeExpr *pt = parse_type_base(P);
+            if (!pt) goto fail;
+            if (at(P, TK_IDENT)) advance(P); /* optional parameter name */
+            if (!parse_array_suffix(P, pt)) goto fail;
+            EC_VEC_PUSH(P->A, &ps, pt, &P->vec_err);
+        } while (accept(P, TK_COMMA));
+    }
+    if (!expect(P, TK_RPAREN, "to close the parameter types")) goto fail;
+    te->nfparams = ps.count;
+    te->fparams = (ec_TypeExpr **)finish_vec(P, (void *)ps.items, ps.count, ps.cap,
+                                             sizeof *ps.items);
+    te->is_funcptr = 1;
+    return 1;
+fail:
+    EC_VEC_FREE(P->A, &ps);
+    return 0;
+}
+
 /* A declarator: name plus optional array suffix. The base type is copied so
- * that `int a, b[3];` gives each name its own TypeExpr. */
-static ec_TypeExpr *parse_declarator(Parser *P, const ec_TypeExpr *base, const char **name,
-                                     ec_Span *name_span) {
+ * that `int a, b[3];` gives each name its own TypeExpr. With `allow_funcptr`
+ * (struct members and function parameters), `R (*name)(params)` is also
+ * accepted. */
+static ec_TypeExpr *parse_declarator_ex(Parser *P, const ec_TypeExpr *base, const char **name,
+                                        ec_Span *name_span, int allow_funcptr) {
     ec_TypeExpr *te;
+    if (allow_funcptr && at(P, TK_LPAREN) && P->next.kind == TK_STAR) {
+        te = (ec_TypeExpr *)ec_arena_dup(P->arena, base, sizeof *base);
+        if (!te) return NULL;
+        if (!parse_funcptr_rest(P, te, name, name_span, "name")) return NULL;
+        return te;
+    }
     if (!at(P, TK_IDENT)) {
         char found[64];
         describe(&P->tok, found, sizeof found);
         if (at(P, TK_LPAREN)) {
-            error_here(P, "function pointer types must be declared with typedef");
+            error_here(P, "function pointer types must be declared with typedef here "
+                          "(the inline form is allowed for struct members and parameters)");
         } else {
             error_here(P, "expected a name, found %s", found);
         }
@@ -493,6 +546,11 @@ static ec_TypeExpr *parse_declarator(Parser *P, const ec_TypeExpr *base, const c
     advance(P);
     if (!parse_array_suffix(P, te)) return NULL;
     return te;
+}
+
+static ec_TypeExpr *parse_declarator(Parser *P, const ec_TypeExpr *base, const char **name,
+                                     ec_Span *name_span) {
+    return parse_declarator_ex(P, base, name, name_span, 0);
 }
 
 /* ---- expressions ---------------------------------------------------------------- */
@@ -1659,7 +1717,7 @@ static int parse_struct_def(Parser *P, ec_Decl *d) {
             memset(&f, 0, sizeof f);
             f.delegate = attrs.delegate;
             f.delegate_span = attrs.delegate_span;
-            f.te = parse_declarator(P, base, &f.name, &f.name_span);
+            f.te = parse_declarator_ex(P, base, &f.name, &f.name_span, 1);
             if (!f.te) goto fail;
             if (at(P, TK_ASSIGN)) {
                 error_here(P, "struct members cannot have default values (omitted members "
@@ -1728,44 +1786,7 @@ static ec_Decl *parse_typedef(Parser *P, ec_Pos start, int is_export) {
     if (!base) return NULL;
     if (at(P, TK_LPAREN)) {
         /* Function pointer: R (*Name)(params) */
-        advance(P);
-        if (!expect(P, TK_STAR, "in function pointer type")) return NULL;
-        if (!at(P, TK_IDENT)) {
-            error_here(P, "expected the function pointer type name");
-            return NULL;
-        }
-        d->name = intern_tok(P, &P->tok);
-        d->name_span = P->tok.span;
-        advance(P);
-        if (!expect(P, TK_RPAREN, "after the function pointer name")) return NULL;
-        if (!expect(P, TK_LPAREN, "to start the parameter types")) return NULL;
-        {
-            EC_VEC(ec_TypeExpr *) ps = {NULL, 0, 0};
-            if (at(P, TK_KW_VOID) && P->next.kind == TK_RPAREN) advance(P);
-            if (!at(P, TK_RPAREN)) {
-                do {
-                    ec_TypeExpr *pt = parse_type_base(P);
-                    if (!pt) {
-                        EC_VEC_FREE(P->A, &ps);
-                        return NULL;
-                    }
-                    if (at(P, TK_IDENT)) advance(P); /* optional parameter name */
-                    if (!parse_array_suffix(P, pt)) {
-                        EC_VEC_FREE(P->A, &ps);
-                        return NULL;
-                    }
-                    EC_VEC_PUSH(P->A, &ps, pt, &P->vec_err);
-                } while (accept(P, TK_COMMA));
-            }
-            if (!expect(P, TK_RPAREN, "to close the parameter types")) {
-                EC_VEC_FREE(P->A, &ps);
-                return NULL;
-            }
-            base->nfparams = ps.count;
-            base->fparams = (ec_TypeExpr **)finish_vec(P, (void *)ps.items, ps.count, ps.cap,
-                                                       sizeof *ps.items);
-        }
-        base->is_funcptr = 1;
+        if (!parse_funcptr_rest(P, base, &d->name, &d->name_span, "type name")) return NULL;
         d->u.typedef_.te = base;
     } else {
         d->u.typedef_.te = parse_declarator(P, base, &d->name, &d->name_span);
@@ -1793,7 +1814,7 @@ static ec_Decl *parse_function_rest(Parser *P, ec_Decl *d, ec_TypeExpr *ret) {
             }
             base = parse_type_base(P);
             if (!base) goto fail;
-            p.te = parse_declarator(P, base, &p.name, &p.name_span);
+            p.te = parse_declarator_ex(P, base, &p.name, &p.name_span, 1);
             if (!p.te) goto fail;
             EC_VEC_PUSH(P->A, &params, p, &P->vec_err);
         } while (accept(P, TK_COMMA));

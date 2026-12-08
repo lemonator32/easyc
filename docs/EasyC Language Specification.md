@@ -93,7 +93,7 @@ BinaryOp op = add;
 Rules:
 
 - A declarator may contain `*` (pointer), one array suffix (`[N]`, `[]`, `[..]`, or a map's `[K]`, where `K` names a type), or a function-pointer form `T (*name)(Params)`. Arrays of pointers (`int *a[4]`) are allowed. Pointers to arrays and maps, arrays of arrays, and maps of arrays or maps are not: use a struct.
-- Function pointer types are declared through `typedef` (5.3), which is the only place the `(*name)(...)` form is needed.
+- The `(*name)(...)` form is allowed in a `typedef`, a struct member and a function parameter (5.3). Elsewhere, function pointer types are named with `typedef`.
 - `const` follows C: `const int *p` is a pointer to a read-only `int`, and `int *const p` is a pointer that cannot be reseated.
 - Type names are resolved before parsing declarations, so `a * b;` is an expression statement unless `a` names a type, and `int a[N]` (an array of constant size `N`) and `int m[K]` (a map keyed by type `K`) cannot be confused.
 
@@ -301,6 +301,20 @@ typedef Node *NodeRef;
 int apply(BinaryOp op, int a, int b) { return op(a, b); }
 int r = apply(add, 2, 3);
 ```
+
+Struct members and function parameters may also be written with the function pointer form directly, without a `typedef`:
+
+```c
+struct Counter {
+    int n;
+    int (*get)(const Counter *self);
+    void (*reset)(Counter *self), (*bump)(Counter *self);
+};
+
+int fold(const int xs[], int start, int (*op)(int acc, int x));
+```
+
+The inline form is limited to struct members and parameters; variables, return types and arrays of function pointers use a `typedef`. A member or parameter written inline has the same type as the equivalent `typedef`.
 
 - Aliases are transparent: an alias and its underlying type are the same type.
 - A function pointer may be `NULL`; calling it throws an `error`. Function pointers compare by identity.

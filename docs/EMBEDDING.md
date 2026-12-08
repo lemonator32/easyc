@@ -288,8 +288,8 @@ ec_register_native(S, "void robot_move(int dx)", robot_move, &robot);
   every type the host declared earlier.
 - Parameters and the result may be `bool`, `char`, `string`, `Bytes`, any
   numeric type, a host struct (by value or through a pointer), a host handle
-  (`File *`), or a function pointer type (declared with `typedef`) whose own
-  parameters and result are among these. The result may also be `void`.
+  (`File *`), or a function pointer type (a `typedef` name, or written inline
+  as `int (*cb)(int)`) whose own parameters and result are among these. The result may also be `void`.
 - Arguments are at stack indices `0..n-1`. A native that returns a value
   pushes it before returning `EC_OK`. The runtime checks the pushed value
   against the declared result type: a native declared `byte` that pushes 300
