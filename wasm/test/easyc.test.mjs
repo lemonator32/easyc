@@ -95,6 +95,31 @@ test('runs main with arguments and captures output', async () => {
     ec.close();
 });
 
+test('runs top-level code once, at initModule or the first run', async () => {
+    const stdout = collect();
+    const ec = await create({ stdout });
+    const m = ec.load('top.ec', `
+        int count = 0;
+        print("init");
+        count = 41;
+        export int next() { count++; return count; }
+    `);
+    assert.equal(stdout.text(), '');
+    m.initModule();
+    assert.equal(stdout.text(), 'init\n');
+    await m.initModuleAsync();
+    assert.equal(stdout.text(), 'init\n');
+    assert.equal(m.call('next'), 42);
+
+    const s = ec.load('script.ec', 'print("script %d", 1 + 1);');
+    assert.equal(s.runMain(), 0);
+    assert.match(stdout.text(), /script 2\n$/);
+
+    const bad = ec.load('bad_top.ec', 'int xs[..];\nprint("%d", xs[1]);');
+    assert.throws(() => bad.initModule(), (e) => e instanceof EasyCError && e.status === 'runtime');
+    ec.close();
+});
+
 test('reports load errors as diagnostics', async () => {
     const ec = await create();
     try {
