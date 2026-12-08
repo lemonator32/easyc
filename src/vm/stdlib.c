@@ -16,7 +16,7 @@
 
 static ec_LayoutSlot string_slot = {LK_STR, 0};
 /* Layout of a one-string element, for string arrays built in C. */
-const ec_Layout ec_layout_string = {1, 1, 0, &string_slot};
+const ec_Layout ec_layout_string = {1, 1, 0, &string_slot, NULL};
 
 #define ARGS ec_State *S, const ec_Value *a, ec_Value *ret, char *err, size_t errn
 #define UNUSED_ARGS (void)S, (void)a, (void)ret, (void)err, (void)errn
