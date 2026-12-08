@@ -72,6 +72,7 @@ typedef enum ec_ExprKind {
     E_INITLIST,   /* {...} where the type comes from context */
     E_SIZEOF,
     E_NEW,
+    E_DEFAULT,    /* Type.member: a struct member's default value (immutable) */
     E_CONV        /* implicit conversion inserted by the checker */
 } ec_ExprKind;
 
@@ -159,6 +160,13 @@ struct ec_Expr {
             ec_InitList  init;     /* new T{...} */
             int          has_init;
         } new_;
+        struct {
+            ec_TypeExpr *te;        /* the struct type */
+            const char  *name;
+            ec_Span      name_span;
+            int          field;     /* checker: field index */
+            ec_Type     *st;        /* checker: the struct type */
+        } def;
         struct { ec_Expr *x; } conv;
     } u;
 };
@@ -233,6 +241,11 @@ typedef struct ec_FieldDecl {
     ec_Span      name_span;
     int          delegate;      /* [[delegate]]: '.:' / '->:' look up missing methods here */
     ec_Span      delegate_span; /* the attribute, for diagnostics */
+    /* Default value (spec 3.8.1): `= expr`, or the body of a member written
+     * `R name(params) { ... }`, which the parser turns into a function
+     * declaration of its own (`method`, named "Struct.name"). */
+    ec_Expr     *init;
+    struct ec_Decl *method;
 } ec_FieldDecl;
 
 typedef struct ec_EnumItem {
@@ -267,6 +280,9 @@ typedef struct ec_Decl {
             ec_Param    *params;
             size_t       nparams;
             ec_Stmt     *body;
+            /* A struct member's body (ec_FieldDecl.method): not a name in
+             * scope; reached as Struct.member. */
+            const struct ec_Decl *owner;
         } func;
         ec_VarDecl var;
         struct {

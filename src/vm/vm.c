@@ -424,11 +424,54 @@ static EC_NOINLINE int zinit_map(ec_State *S, const ec_Module *M, uint32_t mi, e
     return 0;
 }
 
-/* Fill in the zero value of layout L at d (already zeroed bits): empty
- * dynamic arrays and maps, and non-zero enum defaults. Returns -1 on OOM. */
-static int zinit(ec_State *S, const ec_Module *M, const ec_Layout *L, ec_Value *d) {
+/* "the default value of 'T.m' is used before it is computed": a struct
+ * created before its file's top-level code reached the struct (spec 3.8.1). */
+static void default_not_ready(const ec_Module *M, const char *name, ErrInfo *E) {
+    set_err(E, EC_ERR_RUNTIME,
+            "the default value of '%s' is used before it is computed (top-level code of "
+            "'%s' runs in order)",
+            name, M->file);
+}
+
+/* The module holding a default value (ec_DefSrc.mod). */
+static const ec_Module *def_module(const ec_Module *M, int32_t mod) {
+    return mod < 0 ? M : M->gmods[mod];
+}
+
+/* The struct member defaults of layout L (spec 3.8.1), stored at d. Slots
+ * without one are left to zinit. Returns -2 with E set when a default value
+ * has not been computed yet. Out of line, like zinit_map. */
+static EC_NOINLINE int zinit_defs(const ec_Module *M, const ec_Layout *L, ec_Value *d,
+                                  ErrInfo *E) {
     uint32_t i;
     for (i = 0; i < L->nslots; i++) {
+        const ec_DefSrc *ds = &L->defs[i];
+        if (ds->kind == EC_DEF_CONST) {
+            d[i].u = ds->bits;
+        } else if (ds->kind == EC_DEF_FUNC) {
+            d[i].ref = (void *)ds->fn;
+        } else if (ds->kind == EC_DEF_GLOBAL) {
+            const ec_Module *dm = def_module(M, ds->mod);
+            if (ds->slot >= dm->def_ready) {
+                default_not_ready(dm, ds->name, E);
+                return -2;
+            }
+            d[i] = dm->globals[ds->slot];
+        }
+    }
+    return 0;
+}
+
+/* Fill in the starting value of layout L at d (already zeroed bits): empty
+ * dynamic arrays and maps, non-zero enum defaults, and struct member
+ * defaults. Returns -1 on OOM and -2 with E set when a default value has not
+ * been computed yet. */
+static int zinit_e(ec_State *S, const ec_Module *M, const ec_Layout *L, ec_Value *d,
+                   ErrInfo *E) {
+    uint32_t i;
+    if (L->defs && zinit_defs(M, L, d, E) != 0) return -2;
+    for (i = 0; i < L->nslots; i++) {
+        if (L->defs && L->defs[i].kind != EC_DEF_NONE) continue;
         if (L->slots[i].kind == LK_DYN) {
             const ec_Layout *el = &M->layouts[L->slots[i].aux];
             ec_Dyn *o = ec_dyn_new(S, el->nslots, el);
@@ -442,6 +485,10 @@ static int zinit(ec_State *S, const ec_Module *M, const ec_Layout *L, ec_Value *
     }
     return 0;
 }
+
+/* zinit_e for the instructions, which have an ErrInfo E: -1 is OOM, -2 an
+ * error in E. */
+#define zinit(S, M, L, d) zinit_e(S, M, L, d, &E)
 
 /* "key K is not in the map", quoting the key. */
 static void map_missing(ec_State *S, const ec_Map *m, ec_Value key, ErrInfo *E) {

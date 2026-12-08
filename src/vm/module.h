@@ -154,6 +154,9 @@ struct ec_Module {
     uint32_t          host_slots; /* the host's globals come first (api/embed.c) */
     int               layered;    /* a REPL layer (front/ast.h) */
     int               init_state; /* EC_INIT_* */
+    /* Struct member defaults (spec 3.8.1) live in its last globals; those
+     * below this slot have been computed (OP_DEFSET). */
+    uint32_t          def_ready;
     size_t            init_depth; /* frame depth of the run that queued its initializers */
 };
 

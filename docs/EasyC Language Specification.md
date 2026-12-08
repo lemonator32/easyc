@@ -99,7 +99,7 @@ Rules:
 
 ### 3.3 Zero values and initialization
 
-Every variable is initialized. A declaration without an initializer gets the type's **zero value**: `0`, `0.0`, `false`, `'\0'`, `NULL`, `""`, zeroed arrays and structs, an empty dynamic array or map, and the enum member whose value is `0` (or the first member if none is `0`). Reading an uninitialized variable is therefore impossible. There are no implicit global variables.
+Every variable is initialized. A declaration without an initializer gets the type's **zero value**: `0`, `0.0`, `false`, `'\0'`, `NULL`, `""`, zeroed arrays, an empty dynamic array or map, and the enum member whose value is `0` (or the first member if none is `0`). A struct gets its members' default values, and zero values for members without one (3.8.1). Reading an uninitialized variable is therefore impossible. There are no implicit global variables.
 
 ### 3.4 Conversions
 
@@ -200,11 +200,38 @@ Player player = { .name = "Alice", .health = 100, .max_health = 100 };
 ```
 
 - Struct and enum names are type names; the `struct` and `enum` keywords are not needed at the point of use. Declarations end with `;` as in C.
-- **Structs are value types**: assignment, argument passing, and return copy them. Share with `Player *`. Omitted members in an initializer get zero values.
+- **Structs are value types**: assignment, argument passing, and return copy them. Share with `Player *`. Omitted members in an initializer get their default values (3.8.1).
 - Structs whose members are all plain data (numbers, `bool`, `char`, arrays of those, and nested plain structs) have **C-compatible layout** (declaration order, natural alignment), so hosts can share them by layout.
 - **Enum members** are global constants, as in C, and two enums declaring the same member name is a load-time error. Enums convert to and from integers only through a cast, and a value with no matching member throws. `switch` over an enum with no `default` must cover every member.
 - `==` is defined for plain-data structs (member-wise), enums, pointers (identity), and strings (by content).
 - Unions are deferred (section 11).
+
+#### 3.8.1 Default values and members with a body
+
+A struct member may have a **default value**, written `= value` after it. A member may also be written as a function with a body: it is a function pointer member whose default value is that function. This lets methods be written inside the struct:
+
+```c
+struct Foobar {
+    int a = 0;
+    int add(const Foobar *self, int b) {
+        return self->a + b;
+    }
+    int (*sub)(const Foobar *self, int b);   // no default: NULL
+};
+
+Foobar foobar;            // { .a = 0, .add = Foobar.add, .sub = NULL }
+foobar.:add(2);           // 2
+Foobar.add(&foobar, 2);   // the default itself, called directly
+```
+
+- **Every new value starts from the defaults**: variables without an initializer, members omitted from a brace initializer, `new T`, `new T[n]`, arena allocations, elements of fixed arrays, and structs held by value in other structs. A member without a default gets its zero value (3.3).
+- **`Type.member`** is a member's default value. It is an ordinary expression: `Foobar.add` is a function pointer that can be called, stored, or used to restore a member (`foobar.add = Foobar.add;`). Naming a member without a default is a load-time error.
+- **Defaults are immutable.** Assigning to `Type.member` is a load-time error. Instances get their own copy, so changing a member of one instance never changes the default or another instance.
+- **The two function forms differ.** `R (*name)(params)` declares a function pointer member, either without a default or with `= function`. `R name(params) { ... }` declares a member whose default is the body; it must have a body (`R name(params);` is an error). The body is a function named `Struct.name`. It is not in scope by its plain name, and is reached only as `Struct.name`. The member is still a function pointer: it can be reassigned per instance, and `.:` works with it as with any function-pointer member (6.3).
+- **Defaults may be any expression.** A default that is not a constant is computed **once**, in its file's top-level code (5.0), at the struct's position. Like a global initializer, it may only use the file's globals declared before the struct. Creating a value of the struct before its defaults are computed (for example, in top-level code above the struct) throws an `error`. A scalar constant default is itself a constant: `int table[Point.x];` is allowed.
+- A default may not refer to itself, even through another default of the same struct.
+- Members that hold dynamic arrays or maps cannot have defaults, because every instance would share the one array or map.
+- Host structs (10.2) cannot have defaults. A host that creates a struct by its C layout does not get defaults.
 
 ## 4. Memory Management
 
@@ -562,7 +589,7 @@ These were in earlier drafts or are common in other languages. They are excluded
 | `any` | No: it would move type errors to run time, and every need found has a typed answer ([`DEFERRED_FEATURES.md`](DEFERRED_FEATURES.md)) |
 | Sum types, tuples, intersection types | Deferred; use a struct with an enum tag. Sum types may return once, as a checked, tagged `union` |
 | Nullable-type syntax `T?`, `??`, `?.` | Dropped; pointers may be `NULL` and are checked |
-| Methods and `Type.method` syntax | Dropped; use functions with a name prefix (`Player_damage(&p, 5)`) |
+| Classes and implicit `this` | No. A struct member written with a body (3.8.1) is a function pointer with a default; it takes `self` explicitly and is called with `.:` (6.3) |
 | Closures and anonymous functions | Deferred; function pointers only. A callback takes an id and looks its data up in a map, as C's `void *user_data` does |
 | Unions | Deferred: the precise collector needs to know which slots hold references, so a union of references needs a runtime tag (see sum types) |
 | Pointer arithmetic, `alloc!`, `free!`, `resize!` | Dropped in favor of slices, `new`, and arenas |

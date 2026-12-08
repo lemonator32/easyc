@@ -369,9 +369,11 @@ static int64_t enum_zero(const ec_Type *t) {
     return t->nmembers ? (int64_t)t->members[0]->cv.bits : 0;
 }
 
-/* Does the zero value need more than zeroed slots? */
+/* Does the zero value need more than zeroed slots? (Struct member defaults,
+ * spec 3.8.1, count: values start from them.) */
 static int needs_init(const ec_Type *t) {
     size_t i;
+    if (ec_ty_has_defaults(t)) return 1;
     switch (t->kind) {
     case TY_DYNARRAY: case TY_MAP: return 1;
     case TY_ENUM: return enum_zero(t) != 0;
@@ -453,6 +455,76 @@ static int32_t reserve_layout(Comp *C) {
     return C->err ? 0 : (int32_t)C->layouts.count - 1;
 }
 
+static int32_t gmod_ref(Comp *C, ec_Module *m);
+
+/* "Struct.member" in the module's arena, for runtime errors. */
+static const char *def_name(Comp *C, const ec_Type *st, const ec_Field *f) {
+    size_t a = strlen(st->name), b = strlen(f->name);
+    char *s = (char *)ec_arena_alloc(&C->M->arena, a + b + 2);
+    if (!s) {
+        C->err = 1;
+        return "";
+    }
+    memcpy(s, st->name, a);
+    s[a] = '.';
+    memcpy(s + a + 1, f->name, b + 1);
+    return s;
+}
+
+/* Fill defs[base ...] with where each slot of a value of type t gets its
+ * default value (spec 3.8.1). A member's own default covers all its slots,
+ * replacing the defaults of a struct it holds. */
+static void collect_defs(Comp *C, const ec_Type *t, uint32_t base, ec_DefSrc *defs) {
+    size_t i;
+    if (!ec_ty_has_defaults(t) || C->err) return;
+    if (t->kind == TY_ARRAY) {
+        for (i = 0; i < t->len && !C->err; i++)
+            collect_defs(C, t->elem, base + (uint32_t)i * t->elem->slots, defs);
+        return;
+    }
+    for (i = 0; i < t->nfields; i++) {
+        const ec_Field *f = &t->fields[i];
+        uint32_t at = base + f->offset, k;
+        if (!f->has_default) {
+            collect_defs(C, f->type, at, defs);
+            continue;
+        }
+        if (f->fdecl->method) {
+            const ec_Sym *m = f->fdecl->method->sym;
+            int unit = m->unit >= 0 ? m->unit : C->unit;
+            defs[at].kind = EC_DEF_FUNC;
+            defs[at].fn = &C->mods[unit]->funcs[m->index];
+            defs[at].name = def_name(C, t, f);
+            continue;
+        }
+        if (f->cv.kind != CV_NONE) {
+            /* a scalar constant: no global needed */
+            ec_Value v;
+            v.u = 0;
+            if (f->cv.kind == CV_FLOAT) {
+                if (f->type->kind == TY_F32) v.f32 = (float)f->cv.f;
+                else v.f64 = f->cv.f;
+            } else {
+                v.u = f->cv.bits;
+            }
+            defs[at].kind = EC_DEF_CONST;
+            defs[at].bits = v.u;
+            continue;
+        }
+        {
+            int unit = t->decl && t->decl->unit >= 0 ? t->decl->unit : C->unit;
+            int32_t mod = unit == C->unit ? -1 : gmod_ref(C, C->mods[unit]);
+            const char *name = def_name(C, t, f);
+            for (k = 0; k < f->type->slots; k++) {
+                defs[at + k].kind = EC_DEF_GLOBAL;
+                defs[at + k].mod = mod;
+                defs[at + k].slot = (uint32_t)f->dslot + k;
+                defs[at + k].name = name;
+            }
+        }
+    }
+}
+
 static int32_t layout_index(Comp *C, const ec_Type *t) {
     void *v = ec_ptrmap_get(&C->layout_of, t);
     SlotVec slots = {NULL, 0, 0};
@@ -468,6 +540,17 @@ static int32_t layout_index(Comp *C, const ec_Type *t) {
     }
     flatten(C, t, &slots);
     set_layout(C, at, &slots);
+    if (ec_ty_has_defaults(t) && !C->err && t->slots) {
+        ec_DefSrc *defs = (ec_DefSrc *)ec_arena_alloc(&C->M->arena, t->slots * sizeof *defs);
+        if (!defs) {
+            C->err = 1;
+            return 0;
+        }
+        memset(defs, 0, t->slots * sizeof *defs);
+        collect_defs(C, t, 0, defs);
+        C->layouts.items[at].defs = defs;
+        C->layouts.items[at].needs_init = 1;
+    }
     return at;
 }
 
@@ -1255,6 +1338,22 @@ static void expr_into(Comp *C, ec_Expr *e, int32_t dst) {
         return;
     }
     switch (e->kind) {
+    case E_DEFAULT: { /* Type.member (spec 3.8.1) */
+        const ec_Type *st = e->u.def.st;
+        const ec_Field *f = &st->fields[e->u.def.field];
+        int unit;
+        if (f->fdecl->method) {
+            EMIT(C, OP_LOADF, dst, func_ref(C, f->fdecl->method->sym));
+            return;
+        }
+        unit = st->decl && st->decl->unit >= 0 ? st->decl->unit : C->unit;
+        {
+            const char *name = def_name(C, st, f);
+            EMIT(C, OP_LDDEF, dst, unit == C->unit ? -1 : gmod_ref(C, C->mods[unit]), f->dslot,
+                 (int32_t)f->type->slots, string_index(C, name, strlen(name)));
+        }
+        return;
+    }
     case E_IDENT: case E_MEMBER: case E_INDEX: {
         const ec_Type *xt;
         if (e->kind == E_IDENT && e->u.ident.sym && e->u.ident.sym->kind == SYM_FUNC) {
@@ -2479,6 +2578,21 @@ static void init_globals(Comp *C, const ec_Ast *ast) {
             fsp->top = mark;
             continue;
         }
+        if (d->kind == D_STRUCT && s && s->type && s->type->kind == TY_STRUCT) {
+            /* Member defaults run at the struct's position (spec 3.8.1). */
+            const ec_Type *t = s->type;
+            size_t k;
+            for (k = 0; k < t->nfields; k++) {
+                const ec_Field *f = &t->fields[k];
+                if (f->dslot < 0) continue;
+                fsp->pos = f->span.start;
+                r = alloc_slots(C, f->type->slots);
+                expr_into(C, f->fdecl->init, r);
+                EMIT(C, OP_DEFSET, f->dslot, r, (int32_t)f->type->slots);
+                fsp->top = mark;
+            }
+            continue;
+        }
         if (d->kind != D_VAR || !s) continue;
         fsp->pos = d->name_span.start;
         if (d->u.var.init) {
@@ -2555,6 +2669,22 @@ static void number_decls(const ec_Ast *ast, uint32_t first, uint32_t *nfuncs, ui
         } else if (d->kind == D_VAR) {
             d->sym->slot = (int32_t)*nglobals;
             *nglobals += d->sym->type->slots;
+        }
+    }
+    /* Then the hidden globals holding `= expr` member defaults (spec 3.8.1),
+     * in textual order: OP_DEFSET marks them computed in this order. */
+    for (i = 0; i < ast->ndecls; i++) {
+        ec_Decl *d = ast->decls[i];
+        ec_Type *t;
+        size_t k;
+        if (d->kind != D_STRUCT || !d->sym || !d->sym->type) continue;
+        t = d->sym->type;
+        if (t->kind != TY_STRUCT || !t->fields) continue;
+        for (k = 0; k < t->nfields; k++) {
+            ec_Field *f = &t->fields[k];
+            if (!f->has_default || !f->fdecl || !f->fdecl->init) continue;
+            f->dslot = (int32_t)*nglobals;
+            *nglobals += f->type->slots;
         }
     }
 }
@@ -2657,6 +2787,17 @@ static int compile_module(ec_State *S, const ec_Ast *host, ec_Ast **files, int u
         for (k = 0; k < ast->ndecls && !C.err; k++) {
             const ec_Decl *d = ast->decls[k];
             if (d->kind == D_VAR && d->sym) flatten(&C, d->sym->type, &slots);
+        }
+        /* the member defaults, numbered as in number_decls */
+        for (k = 0; k < ast->ndecls && !C.err; k++) {
+            const ec_Decl *d = ast->decls[k];
+            const ec_Type *t;
+            size_t j;
+            if (d->kind != D_STRUCT || !d->sym || !d->sym->type) continue;
+            t = d->sym->type;
+            if (t->kind != TY_STRUCT || !t->fields) continue;
+            for (j = 0; j < t->nfields; j++)
+                if (t->fields[j].dslot >= 0) flatten(&C, t->fields[j].type, &slots);
         }
         set_layout(&C, glay, &slots);
     }

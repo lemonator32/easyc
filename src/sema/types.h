@@ -34,6 +34,14 @@ typedef struct ec_Field {
     uint32_t    offset; /* in slots */
     ec_Span     span;
     int         delegate; /* [[delegate]] pointer to a struct (spec 6.4) */
+    /* Default value (spec 3.8.1): `= expr` or a member written with a body.
+     * It is computed once, when the struct's file is initialized, into a
+     * hidden global of that file (slot `dslot`, numbered by the compiler). */
+    struct ec_FieldDecl *fdecl; /* NULL for built-in structs */
+    int         has_default;
+    int         dstate;   /* checker: 0 = unchecked, 1 = in progress, 2 = done */
+    ec_Const    cv;       /* a scalar constant default (CV_NONE otherwise) */
+    int32_t     dslot;
 } ec_Field;
 
 /* Largest value (in slots) any single type may occupy. */
@@ -58,6 +66,7 @@ struct ec_Type {
     int         plain;    /* plain data: only numbers, bool, char, enums, and arrays and
                              structs of those (C-compatible layout, == defined) */
     int         has_dyn;  /* contains dynamic arrays or maps (zero value must allocate) */
+    int         has_defaults; /* it or a struct it contains by value has default values */
     int         opaque;   /* host handle type: no values, only pointers (`File *`) */
     /* TY_ENUM */
     ec_Sym    **members;
@@ -133,5 +142,13 @@ int ec_int_fits(uint64_t bits, int src_signed, const ec_Type *to);
 /* C size and alignment of a plain-data type (spec 3.8): declaration order and
  * natural alignment. Also the layout of to_bytes (docs/SERIALIZATION.md). */
 void ec_ty_c_layout(const ec_Type *t, uint64_t *size, uint64_t *align);
+
+/* Does a value of type t start from default values other than its zero value
+ * (spec 3.8.1)? True for structs with default members, directly or in a
+ * struct or fixed array they contain by value. */
+static inline int ec_ty_has_defaults(const ec_Type *t) {
+    while (t->kind == TY_ARRAY) t = t->elem;
+    return t->kind == TY_STRUCT && t->has_defaults;
+}
 
 #endif /* EC_SEMA_TYPES_H */
