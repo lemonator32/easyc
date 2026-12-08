@@ -354,16 +354,66 @@ EC_TEST(api_independent_states) {
 }
 
 EC_TEST(api_no_main) {
-    const char *src = "int helper() { return 1; }";
-    ec_State *S = ec_new(NULL);
+    /* Without main, a file is a script: ec_run_main runs its top-level code
+     * and exits with 0. */
+    const char *src = "int helper() { return 1; }\n"
+                      "print(\"top %d\", helper());\n";
+    Sink out;
+    ec_State *S = new_with_sink(&out, 0);
     ec_Module *m = NULL;
     size_t n = 0;
-    const ec_Diagnostic *d;
+    int code = -1;
     if (!S) return;
     EC_CHECK_EQ_I(ec_load(S, "lib.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_STR(out.buf, ""); /* loading runs nothing */
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 0);
+    EC_CHECK_STR(out.buf, "top 1\n");
+    (void)ec_diagnostics(S, &n);
+    EC_CHECK_EQ_I((int)n, 0);
+    ec_free(S);
+}
+
+EC_TEST(api_init_module) {
+    /* Top-level code runs once: at ec_init_module, before main, or before
+     * the first ec_call, whichever comes first. */
+    const char *src = "int count = 0;\n"
+                      "print(\"init\");\n"
+                      "count = 41;\n"
+                      "export int next() { count++; return count; }\n"
+                      "int main() { print(\"main %d\", next()); return 3; }\n";
+    Sink out;
+    ec_State *S = new_with_sink(&out, 0);
+    ec_Module *m = NULL;
+    int code = 0;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "init.ec", src, strlen(src), &m), EC_OK);
+    EC_CHECK_STR(out.buf, "");
+    EC_CHECK_EQ_I(ec_init_module(S, m), EC_OK);
+    EC_CHECK_STR(out.buf, "init\n");
+    EC_CHECK_EQ_I(ec_init_module(S, m), EC_OK);
+    EC_CHECK_STR(out.buf, "init\n");
+    EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
+    EC_CHECK_EQ_I(code, 3);
+    EC_CHECK_STR(out.buf, "init\nmain 42\n");
+    EC_CHECK_EQ_I(ec_call(S, m, "next", 0), EC_OK);
+    EC_CHECK_EQ_I((int)ec_to_int(S, -1), 43);
+    EC_CHECK_EQ_I(ec_init_module(NULL, m), EC_ERR_ARG);
+    ec_free(S);
+}
+
+EC_TEST(api_top_level_error) {
+    /* An uncaught error in top-level code stops the program like one in
+     * main, and its trace names the top level. */
+    const char *src = "int xs[..];\n"
+                      "print(\"%d\", xs[3]);\n";
+    Sink out;
+    ec_State *S = new_with_sink(&out, 0);
+    ec_Module *m = NULL;
+    if (!S) return;
+    EC_CHECK_EQ_I(ec_load(S, "bad.ec", src, strlen(src), &m), EC_OK);
     EC_CHECK_EQ_I(ec_run_main(S, m, NULL), EC_ERR_RUNTIME);
-    d = ec_diagnostics(S, &n);
-    EC_CHECK(n == 1 && strstr(d[0].message, "no 'int main()'") != NULL);
+    EC_CHECK(strstr(out.buf, "at <top level> (bad.ec:2:") != NULL);
     ec_free(S);
 }
 
@@ -816,8 +866,8 @@ EC_TEST(api_call_many_functions) {
     }
     EC_CHECK_EQ_I(ec_call(S, m, "f300", 0), EC_ERR_ARG);
     EC_CHECK(has_diag(S, "module has no function named 'f300'"));
-    EC_CHECK_EQ_I(ec_call(S, m, "<globals>", 0), EC_ERR_ARG);
-    EC_CHECK(has_diag(S, "module has no function named '<globals>'"));
+    EC_CHECK_EQ_I(ec_call(S, m, "<top level>", 0), EC_ERR_ARG);
+    EC_CHECK(has_diag(S, "module has no function named '<top level>'"));
     EC_CHECK_EQ_I(ec_call(S, m, "", 0), EC_ERR_ARG);
     EC_CHECK_EQ_I(ec_get_top(S), 0);
     free(src);
@@ -1581,6 +1631,8 @@ static const ectest_case cases[] = {
     {"api_memory_limit_during_load_and_run", api_memory_limit_during_load_and_run},
     {"api_independent_states", api_independent_states},
     {"api_no_main", api_no_main},
+    {"api_init_module", api_init_module},
+    {"api_top_level_error", api_top_level_error},
     {"api_rejects_bad_arguments", api_rejects_bad_arguments},
     {"api_gc_reclaims_garbage", api_gc_reclaims_garbage},
     {"api_gc_live_data_exceeds_limit", api_gc_live_data_exceeds_limit},

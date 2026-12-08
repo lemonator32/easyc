@@ -148,9 +148,31 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
             break;
         case OP_ZINIT: {
             const ec_Layout *L = &fr->mod->layouts[A(1)];
+            int zrc;
             GC_CHECK();
             memset(&REG(0), 0, L->nslots * sizeof *R);
-            if (zinit(S, fr->mod, L, &REG(0)) != 0) goto oom;
+            zrc = zinit(S, fr->mod, L, &REG(0));
+            if (zrc == -2) FAIL();
+            if (zrc) goto oom;
+            break;
+        }
+        case OP_DEFSET: { /* a struct member default is computed (spec 3.8.1) */
+            ec_Module *m = (ec_Module *)fr->mod;
+            memcpy(&m->globals[A(0)], &R[A(1)], (size_t)A(2) * sizeof *R);
+            m->def_ready = (uint32_t)(A(0) + A(2));
+            break;
+        }
+        case OP_LDDEF: { /* Type.member: a default computed by its file */
+            const ec_Module *m = A(1) < 0 ? fr->mod : fr->mod->gmods[A(1)];
+            if ((uint32_t)A(2) >= m->def_ready) {
+                const ec_String *name = fr->mod->strings[A(4)];
+                set_err(&E, EC_ERR_RUNTIME,
+                        "the default value of '%.*s' is used before it is computed (top-level "
+                        "code of '%s' runs in order)",
+                        (int)ec_str_len(name), ec_str_data(name), m->file);
+                FAIL();
+            }
+            memcpy(&REG(0), &m->globals[A(2)], (size_t)A(3) * sizeof *R);
             break;
         }
         case OP_GLD:
@@ -740,7 +762,11 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
             GC_CHECK();
             b = ec_dyn_new_len(S, L->nslots, L, 1, &too_big);
             if (!b) goto oom;
-            if (L->needs_init && zinit(S, fr->mod, L, b->data) != 0) goto oom;
+            if (L->needs_init) {
+                int zrc = zinit(S, fr->mod, L, b->data);
+                if (zrc == -2) FAIL();
+                if (zrc) goto oom;
+            }
             REG(0).ref = b;
             break;
         }
@@ -764,8 +790,11 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
             }
             if (!b) goto oom;
             if (L->needs_init) {
-                for (i = 0; i < b->len; i++)
-                    if (zinit(S, fr->mod, L, b->data + (size_t)i * b->esz) != 0) goto oom;
+                for (i = 0; i < b->len; i++) {
+                    int zrc = zinit(S, fr->mod, L, b->data + (size_t)i * b->esz);
+                    if (zrc == -2) FAIL();
+                    if (zrc) goto oom;
+                }
             }
             REG(0).ref = b;
             R[A(0) + 1].i = 0;
@@ -874,8 +903,11 @@ static ec_Status EXEC_NAME(ec_State *S, size_t entry_depth, ec_Value *results,
             if (!chunk) goto oom;
             /* A failure here wastes the elements; the retry allocates others. */
             if (L->needs_init)
-                for (i = 0; i < n; i++)
-                    if (zinit(S, fr->mod, L, chunk->data + off + i * chunk->esz) != 0) goto oom;
+                for (i = 0; i < n; i++) {
+                    int zrc = zinit(S, fr->mod, L, chunk->data + off + i * chunk->esz);
+                    if (zrc == -2) FAIL();
+                    if (zrc) goto oom;
+                }
             REG(0).ref = chunk;
             R[A(0) + 1].i = off;
             if (A(3) >= 0) R[A(0) + 2].i = (int64_t)n;

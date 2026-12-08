@@ -592,7 +592,7 @@ int ec_parse_host_decls(ec_State *S, ec_Arena *arena, ec_Interns *interns, ec_As
         const ec_HostDecl *hd = &S->hostdecls.items[i];
         ec_Ast part;
         if (ec_parse(arena, interns, &S->diags, hd->file, hd->src, hd->len, out, NULL, 0, 1,
-                     &part) != 0 ||
+                     EC_PARSE_DECLS_ONLY, &part) != 0 ||
             arena->oom) {
             ok = 0;
             break;

@@ -61,11 +61,28 @@ typedef struct ec_LayoutSlot {
     uint32_t aux;
 } ec_LayoutSlot;
 
+/* Where a slot's default value comes from (spec 3.8.1). EC_DEF_CONST: the
+ * bits `bits`. EC_DEF_FUNC: a member written with a body; the value is the
+ * function pointer `fn`. EC_DEF_GLOBAL: `= expr`, computed by the declaring
+ * file's top-level code into its global `slot`; `mod` is -1 for the
+ * layout's own module, else an index into its gmods. `name`
+ * ("Struct.member") is for errors. */
+enum { EC_DEF_NONE = 0, EC_DEF_CONST, EC_DEF_FUNC, EC_DEF_GLOBAL };
+typedef struct ec_DefSrc {
+    int32_t     kind;
+    int32_t     mod;
+    uint32_t    slot;
+    uint64_t    bits;
+    const void *fn;
+    const char *name;
+} ec_DefSrc;
+
 typedef struct ec_Layout {
     uint32_t       nslots;
     uint32_t       has_refs;  /* some slot is traced by the collector */
     uint32_t       needs_init; /* zero value is not all-zero bits */
     ec_LayoutSlot *slots;
+    ec_DefSrc     *defs;      /* per slot, or NULL if no slot has a default value */
 } ec_Layout;
 
 #endif /* EC_VM_VALUE_H */

@@ -99,6 +99,11 @@ typedef struct ec_MapInfo {
 /* Where a module is in running its global initializers (vm/vm.c). */
 enum { EC_INIT_NONE, EC_INIT_QUEUED, EC_INIT_RUNNING, EC_INIT_DONE };
 
+/* The name of a module's initializer function: its global initializers and
+ * top-level statements, in textual order. Shown in stack traces. Not a valid
+ * identifier, so scripts and hosts cannot call it. */
+#define EC_INIT_FUNC_NAME "<top level>"
+
 /* The compiled form of one file (spec 9: each file is a module). */
 struct ec_Module {
     struct ec_Module *next;
@@ -119,7 +124,7 @@ struct ec_Module {
                                      initialized before it */
     uint32_t          ndeps;
     int32_t           main_index; /* -1 if there is no main */
-    int32_t           init_index; /* global initializers */
+    int32_t           init_index; /* global initializers and top-level code (EC_INIT_FUNC_NAME) */
     /* Its functions by name, for ec_call (compile/compile.h): an
      * open-addressing table of func_cap entries (a power of two), each a
      * function index + 1, or 0 if the entry is empty. */
@@ -149,6 +154,9 @@ struct ec_Module {
     uint32_t          host_slots; /* the host's globals come first (api/embed.c) */
     int               layered;    /* a REPL layer (front/ast.h) */
     int               init_state; /* EC_INIT_* */
+    /* Struct member defaults (spec 3.8.1) live in its last globals; those
+     * below this slot have been computed (OP_DEFSET). */
+    uint32_t          def_ready;
     size_t            init_depth; /* frame depth of the run that queued its initializers */
 };
 

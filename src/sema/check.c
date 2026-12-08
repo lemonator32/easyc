@@ -97,6 +97,10 @@ typedef struct Checker {
 
     ec_Sym  *cur_func;
     ec_Type *cur_ret;
+    /* Checking a top-level statement (top-level code): where it starts.
+     * Globals of the same file declared after it are not initialized yet. */
+    int      top_stmt;
+    ec_Pos   top_pos;
     int      errors;
     int      vec_err;
 } Checker;
@@ -1185,7 +1189,7 @@ static void resolve_struct_in(Checker *C, ec_Type *t) {
     const ec_Decl *d = t->decl;
     size_t i, j;
     uint64_t offset = 0;
-    int plain = 1, has_dyn = 0, ndelegates = 0;
+    int plain = 1, has_dyn = 0, ndelegates = 0, has_defaults = 0;
 
     if (t->state == 2) return;
     if (t->state == 1) {
@@ -1258,10 +1262,26 @@ static void resolve_struct_in(Checker *C, ec_Type *t) {
         }
         if (!ft->plain) plain = 0;
         if (ft->has_dyn) has_dyn = 1;
+        f->fdecl = (ec_FieldDecl *)fd;
+        f->dslot = -1;
+        if ((fd->init || fd->method) && d->is_host) {
+            error_at(C, fd->name_span, "members of host structs cannot have default values");
+        } else if (fd->init && ft->has_dyn) {
+            /* Every instance would share the one array or map. */
+            error_at(C, fd->init->span,
+                     "member '%s' cannot have a default value: it holds a dynamic array or "
+                     "map, which every instance would share",
+                     f->name);
+        } else if (fd->init || fd->method) {
+            f->has_default = 1;
+            has_defaults = 1;
+        }
+        if (ec_ty_has_defaults(ft)) has_defaults = 1;
     }
     t->slots = (uint32_t)offset;
     t->plain = plain;
     t->has_dyn = has_dyn;
+    t->has_defaults = has_defaults;
     t->state = 2;
 }
 
@@ -1317,12 +1337,14 @@ static void resolve_global(Checker *C, ec_Sym *s, ec_Span use) {
         size_t saved_targets = C->targets.count;
         ec_Sym *saved_func = C->cur_func;
         ec_Type *saved_ret = C->cur_ret;
+        int saved_top = C->top_stmt;
         Saved sv = enter_decl(C, (const ec_Decl *)s->decl);
         C->locals.count = 0;
         C->scopes.count = 0;
         C->targets.count = 0;
         C->cur_func = NULL;
         C->cur_ret = NULL;
+        C->top_stmt = 0;
         check_var_init(C, v, s);
         leave_decl(C, sv);
         C->locals.count = saved_locals;
@@ -1330,8 +1352,56 @@ static void resolve_global(Checker *C, ec_Sym *s, ec_Span use) {
         C->targets.count = saved_targets;
         C->cur_func = saved_func;
         C->cur_ret = saved_ret;
+        C->top_stmt = saved_top;
     }
     s->state = 2;
+}
+
+/* Check the default value of member i of struct t (spec 3.8.1). It is part of
+ * its file's top-level code, at the struct's position, so it may use the
+ * globals declared before the struct. A scalar constant becomes the
+ * member's compile-time value (Type.member is then a constant too). */
+static void resolve_default(Checker *C, ec_Type *t, size_t i) {
+    ec_Field *f = &t->fields[i];
+    ec_FieldDecl *fd = f->fdecl;
+    if (!f->has_default || f->dstate == 2) return;
+    if (f->dstate == 1) {
+        error_at(C, fd->init ? fd->init->span : f->span,
+                 "the default value of '%s.%s' depends on itself", t->name, f->name);
+        return;
+    }
+    f->dstate = 1;
+    if (fd->init && !is_err(f->type)) {
+        size_t saved_locals = C->locals.count, saved_scopes = C->scopes.count;
+        size_t saved_targets = C->targets.count;
+        ec_Sym *saved_func = C->cur_func;
+        ec_Type *saved_ret = C->cur_ret;
+        int saved_top = C->top_stmt;
+        ec_Pos saved_pos = C->top_pos;
+        Saved sv = enter_decl(C, t->decl);
+        char ctx[160];
+        C->locals.count = 0;
+        C->scopes.count = 0;
+        C->targets.count = 0;
+        C->cur_func = NULL;
+        C->cur_ret = NULL;
+        /* It runs in the file's top-level code, at the struct's position. */
+        C->top_stmt = 1;
+        C->top_pos = t->decl->span.start;
+        snprintf(ctx, sizeof ctx, "in the default value of '%s.%s'", t->name, f->name);
+        if (check_expr_to(C, &fd->init, f->type, ctx) && fd->init->cv.kind != CV_NONE &&
+            is_scalar(f->type) && f->type->kind != TY_STRING && f->type->kind != TY_BYTES)
+            f->cv = fd->init->cv;
+        leave_decl(C, sv);
+        C->locals.count = saved_locals;
+        C->scopes.count = saved_scopes;
+        C->targets.count = saved_targets;
+        C->cur_func = saved_func;
+        C->cur_ret = saved_ret;
+        C->top_stmt = saved_top;
+        C->top_pos = saved_pos;
+    }
+    f->dstate = 2;
 }
 
 /* ---- format strings ------------------------------------------------------------------- */
@@ -1965,6 +2035,10 @@ static int check_assignable(Checker *C, ec_Expr *e, const char *what) {
         }
         return check_assignable(C, e->u.index.x, what);
     }
+    case E_DEFAULT:
+        error_at(C, e->span, "cannot %s '%s.%s': default values are immutable", what,
+                 e->u.def.te->name, e->u.def.name);
+        return 0;
     default:
         error_at(C, e->span, "cannot %s this expression (it is not a variable, member or "
                              "element)",
@@ -1975,6 +2049,10 @@ static int check_assignable(Checker *C, ec_Expr *e, const char *what) {
 
 static int check_init(Checker *C, ec_InitList *il, ec_Type *t, ec_Span sp);
 static int need_plain(Checker *C, ec_Type *t, ec_Span sp, const char *what);
+
+static int pos_before(ec_Pos a, ec_Pos b) {
+    return a.line < b.line || (a.line == b.line && a.col < b.col);
+}
 
 static ec_Type *check_ident(Checker *C, ec_Expr *e) {
     const char *name = e->u.ident.name;
@@ -2000,6 +2078,16 @@ static ec_Type *check_ident(Checker *C, ec_Expr *e) {
         if (s->is_global && s->state != 2 &&
             (!s->type || te_var_const(s->decl->u.var.te)))
             resolve_global(C, s, e->span);
+        /* Top-level code runs in order: a global of this file declared
+         * further down is not initialized yet (compile-time constants are). */
+        if (C->top_stmt && s->is_global && !s->from_host && C->unit &&
+            s->unit == (int)(C->unit - C->units) && pos_before(C->top_pos, s->span.start) &&
+            !(s->is_const && s->cv.kind != CV_NONE)) {
+            error_at(C, e->span, "global '%s' is used before its declaration; top-level code "
+                                 "runs in order",
+                     name);
+            note_at(C, s->span, "'%s' is declared here", name);
+        }
         if (!s->type) return set_type(e, err_ty(C));
         if (s->is_const && s->cv.kind != CV_NONE) e->cv = s->cv;
         return set_type(e, s->type);
@@ -2920,6 +3008,60 @@ static ec_Type *check_member(Checker *C, ec_Expr *e) {
     return set_type(e, err_ty(C));
 }
 
+/* Type.member: the member's default value (spec 3.8.1). It is not an lvalue:
+ * defaults are immutable. */
+static ec_Type *check_default(Checker *C, ec_Expr *e) {
+    ec_Type *t = resolve_te(C, e->u.def.te);
+    const char *name = e->u.def.name;
+    size_t i;
+    if (!t || is_err(t)) return set_type(e, err_ty(C));
+    if (t->kind != TY_STRUCT || t->opaque) {
+        TN n = tname(t);
+        error_at(C, e->span, "'%s' is not a struct; only struct members have default values "
+                             "('%s.%s')",
+                 n.s, n.s, name);
+        return set_type(e, err_ty(C));
+    }
+    resolve_struct(C, t);
+    for (i = 0; i < t->nfields; i++) {
+        const ec_Field *f = &t->fields[i];
+        if (f->name != name) continue;
+        if (!f->has_default) {
+            error_at(C, e->u.def.name_span,
+                     "member '%s' of struct '%s' has no default value (give it one with "
+                     "'= value' in the struct)",
+                     name, t->name);
+            return set_type(e, err_ty(C));
+        }
+        e->u.def.field = (int)i;
+        e->u.def.st = t;
+        resolve_default(C, t, i);
+        if (f->cv.kind != CV_NONE) {
+            e->cv = f->cv;
+        } else if (!f->fdecl->method && C->top_stmt && C->unit && t->decl &&
+                   t->decl->unit == (int)(C->unit - C->units) &&
+                   pos_before(C->top_pos, t->decl->span.start)) {
+            /* Like a global: computed when top-level code reaches the struct. */
+            error_at(C, e->span, "the default value of '%s.%s' is used before struct '%s' is "
+                                 "declared; top-level code runs in order",
+                     t->name, name, t->name);
+            note_at(C, t->decl->name_span, "'%s' is declared here", t->name);
+        }
+        return set_type(e, f->type);
+    }
+    {
+        const char *sug = suggest_field(t, name);
+        if (sug)
+            error_at(C, e->u.def.name_span,
+                     "struct '%s' has no member named '%s'; did you mean '%s'?", t->name, name,
+                     sug);
+        else
+            error_at(C, e->u.def.name_span, "struct '%s' has no member named '%s'", t->name,
+                     name);
+    }
+    return set_type(e, err_ty(C));
+}
+
 static ec_Type *check_index(Checker *C, ec_Expr *e) {
     ec_Type *t = check_expr(C, &e->u.index.x);
     int ok;
@@ -3280,6 +3422,7 @@ static ec_Type *check_expr_inner(Checker *C, ec_Expr *e) {
         return set_type(e, err_ty(C));
     case E_SIZEOF: return check_sizeof(C, e);
     case E_NEW: return check_new(C, e);
+    case E_DEFAULT: return check_default(C, e);
     case E_CONV:
         return e->type;
     }
@@ -3929,6 +4072,10 @@ static void check_stmt(Checker *C, ec_Stmt *s) {
         check_expr_to(C, &s->u.throw_.value, C->error_ty, "in throw statement");
         return;
     case S_GOTO:
+        if (C->top_stmt) {
+            error_at(C, s->span, "goto cannot be used in top-level code");
+            return;
+        }
         if (C->defer_depth) {
             error_at(C, s->span, "goto cannot be used inside a defer");
             return;
@@ -4005,6 +4152,10 @@ static void check_stmt(Checker *C, ec_Stmt *s) {
         return;
     }
     case S_RETURN:
+        if (C->top_stmt && !C->cur_ret) {
+            error_at(C, s->span, "return cannot be used in top-level code");
+            return;
+        }
         if (!C->cur_ret) return;
         if (C->defer_depth) {
             error_at(C, s->span, "cannot return from inside a defer");
@@ -4136,6 +4287,12 @@ static void declare_decls(Checker *C, ec_Ast *ast) {
         s->from_host = d->is_host;
         s->exported = d->is_export || (C->unit && C->unit->ast->layered);
         d->sym = s;
+        /* A struct member's body is reached as Struct.member, not by name
+         * (declare_global would set its file, done here instead). */
+        if (d->kind == D_FUNC && d->u.func.owner) {
+            s->unit = C->unit ? (int)(C->unit - C->units) : -1;
+            continue;
+        }
         declare_global(C, d->name, d->name_span, s);
     }
 }
@@ -4297,6 +4454,34 @@ static void resolve_globals(Checker *C, ec_Ast *ast) {
     }
 }
 
+/* A statement at the top level of a file (spec 5): checked in the file's
+ * scope, as if it were in a function of its own with no return value. Its
+ * locals (in blocks, loops, catch clauses) stay inside it. */
+static void check_top_stmt(Checker *C, ec_Decl *d) {
+    ec_Stmt *s = d->u.stmt;
+    if (!s) return;
+    if (s->kind == S_DEFER) {
+        error_at(C, s->span, "defer cannot be used in top-level code; put it in a { } block or "
+                             "a function");
+        return;
+    }
+    C->cur_func = NULL;
+    C->cur_ret = NULL;
+    C->top_stmt = 1;
+    C->top_pos = d->span.start;
+    C->locals.count = 0;
+    C->scopes.count = 0;
+    C->targets.count = 0;
+    C->blocks.count = 0;
+    C->labels.count = 0;
+    C->gotos.count = 0;
+    C->defer_depth = 0;
+    push_scope(C);
+    check_stmt(C, s);
+    pop_scope(C);
+    C->top_stmt = 0;
+}
+
 static void check_functions(Checker *C, ec_Ast *ast) {
     size_t i;
     if (ast->reused) return; /* compiled by an earlier load: only its declarations matter */
@@ -4304,6 +4489,13 @@ static void check_functions(Checker *C, ec_Ast *ast) {
         ec_Decl *d = ast->decls[i];
         C->file = decl_file(C, d);
         if (d->kind == D_FUNC) check_function(C, d);
+        else if (d->kind == D_STMT) check_top_stmt(C, d);
+        else if (d->kind == D_STRUCT && d->sym && d->sym->type &&
+                 d->sym->type->kind == TY_STRUCT) {
+            ec_Type *t = d->sym->type;
+            size_t k;
+            for (k = 0; k < t->nfields; k++) resolve_default(C, t, k);
+        }
     }
 }
 

@@ -101,7 +101,7 @@ EC_TEST(debug_line_and_return_events) {
     ec_set_debug_hook(S, rec_hook, &r);
     EC_CHECK_EQ_I(ec_run_main(S, m, &code), EC_OK);
     EC_CHECK_EQ_I(code, 8);
-    EC_CHECK_STR(r.log, "line <globals>:1 2\n"
+    EC_CHECK_STR(r.log, "line <top level>:1 2\n"
                         "line main:7 1\n"
                         "line main:8 1 total=0\n"
                         "line main:9 1 total=0 i=0\n"

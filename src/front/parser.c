@@ -34,6 +34,7 @@ typedef struct Parser {
     int          depth;
     int          errors;
     int          vec_err;
+    int          decls_only; /* EC_PARSE_DECLS_ONLY: no top-level statements */
 } Parser;
 
 /* ---- tokens and errors ---------------------------------------------------- */
@@ -240,6 +241,11 @@ static int is_builtin_type_kw(ec_TokKind k) {
 static int starts_type(const Parser *P, const ec_Token *t) {
     return is_builtin_type_kw(t->kind) || t->kind == TK_KW_CONST || t->kind == TK_KW_AUTO ||
            t->kind == TK_KW_STRUCT || t->kind == TK_KW_ENUM || is_typename(P, t);
+}
+
+/* At `Type.member` (a struct member's default value, spec 3.8.1)? */
+static int at_type_member(const Parser *P) {
+    return P->tok.kind == TK_IDENT && P->next.kind == TK_DOT && is_typename(P, &P->tok);
 }
 
 static int starts_stmt(const Parser *P, const ec_Token *t) {
@@ -471,16 +477,69 @@ static int parse_array_suffix(Parser *P, ec_TypeExpr *te) {
     return 1;
 }
 
+/* The function-pointer form `(*Name)(params)`, after the return type `te`
+ * has been parsed. Marks `te` as the function pointer type (its fields
+ * describe the return type) and stores the name. Parameter names are
+ * optional and ignored. */
+static int parse_funcptr_rest(Parser *P, ec_TypeExpr *te, const char **name,
+                              ec_Span *name_span, const char *what) {
+    EC_VEC(ec_TypeExpr *) ps = {NULL, 0, 0};
+    advance(P); /* ( */
+    if (!expect(P, TK_STAR, "in function pointer type")) return 0;
+    if (!at(P, TK_IDENT)) {
+        error_here(P, "expected the function pointer %s", what);
+        return 0;
+    }
+    *name = intern_tok(P, &P->tok);
+    *name_span = P->tok.span;
+    advance(P);
+    if (at(P, TK_LBRACKET)) {
+        error_here(P, "arrays of function pointers need a typedef for the function pointer "
+                      "type");
+        return 0;
+    }
+    if (!expect(P, TK_RPAREN, "after the function pointer name")) return 0;
+    if (!expect(P, TK_LPAREN, "to start the parameter types")) return 0;
+    if (at(P, TK_KW_VOID) && P->next.kind == TK_RPAREN) advance(P);
+    if (!at(P, TK_RPAREN)) {
+        do {
+            ec_TypeExpr *pt = parse_type_base(P);
+            if (!pt) goto fail;
+            if (at(P, TK_IDENT)) advance(P); /* optional parameter name */
+            if (!parse_array_suffix(P, pt)) goto fail;
+            EC_VEC_PUSH(P->A, &ps, pt, &P->vec_err);
+        } while (accept(P, TK_COMMA));
+    }
+    if (!expect(P, TK_RPAREN, "to close the parameter types")) goto fail;
+    te->nfparams = ps.count;
+    te->fparams = (ec_TypeExpr **)finish_vec(P, (void *)ps.items, ps.count, ps.cap,
+                                             sizeof *ps.items);
+    te->is_funcptr = 1;
+    return 1;
+fail:
+    EC_VEC_FREE(P->A, &ps);
+    return 0;
+}
+
 /* A declarator: name plus optional array suffix. The base type is copied so
- * that `int a, b[3];` gives each name its own TypeExpr. */
-static ec_TypeExpr *parse_declarator(Parser *P, const ec_TypeExpr *base, const char **name,
-                                     ec_Span *name_span) {
+ * that `int a, b[3];` gives each name its own TypeExpr. With `allow_funcptr`
+ * (struct members and function parameters), `R (*name)(params)` is also
+ * accepted. */
+static ec_TypeExpr *parse_declarator_ex(Parser *P, const ec_TypeExpr *base, const char **name,
+                                        ec_Span *name_span, int allow_funcptr) {
     ec_TypeExpr *te;
+    if (allow_funcptr && at(P, TK_LPAREN) && P->next.kind == TK_STAR) {
+        te = (ec_TypeExpr *)ec_arena_dup(P->arena, base, sizeof *base);
+        if (!te) return NULL;
+        if (!parse_funcptr_rest(P, te, name, name_span, "name")) return NULL;
+        return te;
+    }
     if (!at(P, TK_IDENT)) {
         char found[64];
         describe(&P->tok, found, sizeof found);
         if (at(P, TK_LPAREN)) {
-            error_here(P, "function pointer types must be declared with typedef");
+            error_here(P, "function pointer types must be declared with typedef here "
+                          "(the inline form is allowed for struct members and parameters)");
         } else {
             error_here(P, "expected a name, found %s", found);
         }
@@ -493,6 +552,11 @@ static ec_TypeExpr *parse_declarator(Parser *P, const ec_TypeExpr *base, const c
     advance(P);
     if (!parse_array_suffix(P, te)) return NULL;
     return te;
+}
+
+static ec_TypeExpr *parse_declarator(Parser *P, const ec_TypeExpr *base, const char **name,
+                                     ec_Span *name_span) {
+    return parse_declarator_ex(P, base, name, name_span, 0);
 }
 
 /* ---- expressions ---------------------------------------------------------------- */
@@ -628,6 +692,27 @@ static ec_Expr *parse_primary(Parser *P) {
     case TK_IDENT:
         if (is_typename(P, &t)) {
             ec_TypeExpr *te;
+            if (P->next.kind == TK_DOT) {
+                /* Type.member: the member's default value */
+                advance(P);
+                advance(P); /* . */
+                if (!at(P, TK_IDENT)) {
+                    error_here(P, "expected a member name after '%.*s.'", (int)t.len, t.text);
+                    return NULL;
+                }
+                e = new_expr(P, E_DEFAULT, span_from(P, t.span.start));
+                if (!e) return NULL;
+                e->u.def.te = (ec_TypeExpr *)alloc(P, sizeof *e->u.def.te);
+                if (!e->u.def.te) return NULL;
+                e->u.def.te->base = TK_IDENT;
+                e->u.def.te->name = intern_tok(P, &t);
+                e->u.def.te->span = t.span;
+                e->u.def.name = intern_tok(P, &P->tok);
+                e->u.def.name_span = P->tok.span;
+                advance(P);
+                e->span = span_from(P, t.span.start);
+                return e;
+            }
             if (P->next.kind != TK_LBRACE) {
                 error_here(P, "'%.*s' is a type, not a value", (int)t.len, t.text);
                 return NULL;
@@ -1482,7 +1567,8 @@ static ec_Stmt *parse_stmt_inner(Parser *P) {
         break;
     }
 
-    if (starts_type(P, &t) && !(t.kind == TK_IDENT && P->next.kind == TK_LBRACE)) {
+    if (starts_type(P, &t) && !(t.kind == TK_IDENT && P->next.kind == TK_LBRACE) &&
+        !at_type_member(P)) {
         return parse_local_decl(P);
     }
     if (t.kind == TK_IDENT && P->next.kind == TK_IDENT) {
@@ -1645,7 +1731,51 @@ static int reject_attrs(Parser *P) {
     return parse_attrs(P, &a, 0);
 }
 
-static int parse_struct_def(Parser *P, ec_Decl *d) {
+static ec_Decl *parse_function_rest(Parser *P, ec_Decl *d, ec_TypeExpr *ret);
+
+/* A struct member written as a function, `R name(params) { body }` (spec
+ * 3.8.1): a function pointer member whose default value is the body. The body
+ * becomes a function declaration of its own, named "Struct.name", appended
+ * to `methods`. */
+static int parse_method_member(Parser *P, ec_Decl *sd, const ec_TypeExpr *ret, ec_FieldDecl *f,
+                               DeclVec *methods) {
+    ec_Decl *m = new_decl(P, D_FUNC, P->tok.span.start, 0);
+    ec_TypeExpr *te;
+    char buf[256];
+    size_t i;
+    int n;
+    if (!m) return 0;
+    f->name = intern_tok(P, &P->tok);
+    f->name_span = P->tok.span;
+    n = snprintf(buf, sizeof buf, "%s.%s", sd->name, f->name);
+    if (n < 0 || (size_t)n >= sizeof buf) {
+        error_here(P, "the name '%s.%s' is too long", sd->name, f->name);
+        return 0;
+    }
+    m->name = ec_intern(P->in, buf, (size_t)n);
+    if (!m->name) {
+        P->arena->oom = 1;
+        return 0;
+    }
+    m->name_span = f->name_span;
+    m->u.func.owner = sd;
+    advance(P);
+    if (!parse_function_rest(P, m, (ec_TypeExpr *)ret)) return 0;
+    /* The member's type: a pointer to a function of the same signature. */
+    te = (ec_TypeExpr *)ec_arena_dup(P->arena, ret, sizeof *ret);
+    if (!te) return 0;
+    te->is_funcptr = 1;
+    te->nfparams = m->u.func.nparams;
+    te->fparams = (ec_TypeExpr **)alloc(P, (te->nfparams + 1) * sizeof *te->fparams);
+    if (!te->fparams) return 0;
+    for (i = 0; i < te->nfparams; i++) te->fparams[i] = m->u.func.params[i].te;
+    f->te = te;
+    f->method = m;
+    EC_VEC_PUSH(P->A, methods, m, &P->vec_err);
+    return 1;
+}
+
+static int parse_struct_def(Parser *P, ec_Decl *d, DeclVec *methods) {
     EC_VEC(ec_FieldDecl) fields = {NULL, 0, 0};
     if (!expect(P, TK_LBRACE, "to start the struct body")) return 0;
     while (!at(P, TK_RBRACE) && !at(P, TK_EOF)) {
@@ -1654,17 +1784,26 @@ static int parse_struct_def(Parser *P, ec_Decl *d) {
         if (!parse_attrs(P, &attrs, 1)) goto fail;
         base = parse_type_base(P);
         if (!base) goto fail;
+        if (at(P, TK_IDENT) && P->next.kind == TK_LPAREN) {
+            ec_FieldDecl f;
+            memset(&f, 0, sizeof f);
+            f.delegate = attrs.delegate;
+            f.delegate_span = attrs.delegate_span;
+            if (!parse_method_member(P, d, base, &f, methods)) goto fail;
+            EC_VEC_PUSH(P->A, &fields, f, &P->vec_err);
+            accept(P, TK_SEMI); /* optional after the body, as in C++ */
+            continue;
+        }
         do {
             ec_FieldDecl f;
             memset(&f, 0, sizeof f);
             f.delegate = attrs.delegate;
             f.delegate_span = attrs.delegate_span;
-            f.te = parse_declarator(P, base, &f.name, &f.name_span);
+            f.te = parse_declarator_ex(P, base, &f.name, &f.name_span, 1);
             if (!f.te) goto fail;
-            if (at(P, TK_ASSIGN)) {
-                error_here(P, "struct members cannot have default values (omitted members "
-                              "are zero-initialized)");
-                goto fail;
+            if (accept(P, TK_ASSIGN)) {
+                f.init = parse_init_value(P);
+                if (!f.init) goto fail;
             }
             EC_VEC_PUSH(P->A, &fields, f, &P->vec_err);
         } while (accept(P, TK_COMMA));
@@ -1728,44 +1867,7 @@ static ec_Decl *parse_typedef(Parser *P, ec_Pos start, int is_export) {
     if (!base) return NULL;
     if (at(P, TK_LPAREN)) {
         /* Function pointer: R (*Name)(params) */
-        advance(P);
-        if (!expect(P, TK_STAR, "in function pointer type")) return NULL;
-        if (!at(P, TK_IDENT)) {
-            error_here(P, "expected the function pointer type name");
-            return NULL;
-        }
-        d->name = intern_tok(P, &P->tok);
-        d->name_span = P->tok.span;
-        advance(P);
-        if (!expect(P, TK_RPAREN, "after the function pointer name")) return NULL;
-        if (!expect(P, TK_LPAREN, "to start the parameter types")) return NULL;
-        {
-            EC_VEC(ec_TypeExpr *) ps = {NULL, 0, 0};
-            if (at(P, TK_KW_VOID) && P->next.kind == TK_RPAREN) advance(P);
-            if (!at(P, TK_RPAREN)) {
-                do {
-                    ec_TypeExpr *pt = parse_type_base(P);
-                    if (!pt) {
-                        EC_VEC_FREE(P->A, &ps);
-                        return NULL;
-                    }
-                    if (at(P, TK_IDENT)) advance(P); /* optional parameter name */
-                    if (!parse_array_suffix(P, pt)) {
-                        EC_VEC_FREE(P->A, &ps);
-                        return NULL;
-                    }
-                    EC_VEC_PUSH(P->A, &ps, pt, &P->vec_err);
-                } while (accept(P, TK_COMMA));
-            }
-            if (!expect(P, TK_RPAREN, "to close the parameter types")) {
-                EC_VEC_FREE(P->A, &ps);
-                return NULL;
-            }
-            base->nfparams = ps.count;
-            base->fparams = (ec_TypeExpr **)finish_vec(P, (void *)ps.items, ps.count, ps.cap,
-                                                       sizeof *ps.items);
-        }
-        base->is_funcptr = 1;
+        if (!parse_funcptr_rest(P, base, &d->name, &d->name_span, "type name")) return NULL;
         d->u.typedef_.te = base;
     } else {
         d->u.typedef_.te = parse_declarator(P, base, &d->name, &d->name_span);
@@ -1793,16 +1895,22 @@ static ec_Decl *parse_function_rest(Parser *P, ec_Decl *d, ec_TypeExpr *ret) {
             }
             base = parse_type_base(P);
             if (!base) goto fail;
-            p.te = parse_declarator(P, base, &p.name, &p.name_span);
+            p.te = parse_declarator_ex(P, base, &p.name, &p.name_span, 1);
             if (!p.te) goto fail;
             EC_VEC_PUSH(P->A, &params, p, &P->vec_err);
         } while (accept(P, TK_COMMA));
     }
     if (!expect(P, TK_RPAREN, "to close the parameter list")) goto fail;
     if (at(P, TK_SEMI)) {
-        error_here(P, "function '%s' has no body (EasyC has no forward declarations; "
-                      "functions can be used before they are defined)",
-                   d->name);
+        if (d->u.func.owner)
+            error_here(P, "struct member '%s' is written as a function but has no body; "
+                          "declare a function pointer member as 'R (*%s)(params)'",
+                       d->name + strlen(d->u.func.owner->name) + 1,
+                       d->name + strlen(d->u.func.owner->name) + 1);
+        else
+            error_here(P, "function '%s' has no body (EasyC has no forward declarations; "
+                          "functions can be used before they are defined)",
+                       d->name);
         goto fail;
     }
     d->u.func.nparams = params.count;
@@ -1821,6 +1929,49 @@ fail:
 
 /* Parses one top-level declaration and appends it (and any extra variables
  * from `int a, b;`) to `out`. Returns 0 on error. */
+/* At `name (`: does a `{` follow the matching `)`? Then this is a function
+ * definition missing its return type, not a call. */
+static int untyped_function(Parser *P) {
+    ec_Lexer save = P->lex;
+    int depth = 1, errors = P->errors, result = 0;
+    ec_Token t;
+    size_t ndiags = P->diags->count;
+    for (;;) {
+        t = ec_lex_next(&P->lex);
+        if (t.kind == TK_EOF) break;
+        if (t.kind == TK_LPAREN) depth++;
+        else if (t.kind == TK_RPAREN && --depth == 0) {
+            t = ec_lex_next(&P->lex);
+            result = t.kind == TK_LBRACE;
+            break;
+        }
+    }
+    /* Lexing ahead must not report anything twice. */
+    ec_diag_truncate(P->diags, ndiags);
+    P->errors = errors;
+    P->lex = save;
+    return result;
+}
+
+/* A statement at the top level: top-level code (D_STMT). */
+static int parse_top_stmt(Parser *P, ec_Pos start, DeclVec *out) {
+    ec_Decl *d;
+    const char *at_start = P->tok.text;
+    ec_Stmt *s = parse_stmt(P);
+    if (!s) {
+        /* parse_stmt reported the error and resynchronized; make sure the
+         * parse moves on (it stops before a '}' it did not open). */
+        if (P->tok.text == at_start && !at(P, TK_EOF)) advance(P);
+        return 1;
+    }
+    d = new_decl(P, D_STMT, start, 0);
+    if (!d) return 0;
+    d->u.stmt = s;
+    d->span = span_from(P, start);
+    EC_VEC_PUSH(P->A, out, d, &P->vec_err);
+    return 1;
+}
+
 static int parse_top_decl(Parser *P, DeclVec *out) {
     ec_Pos start = P->tok.span.start;
     int is_export;
@@ -1867,10 +2018,23 @@ static int parse_top_decl(Parser *P, DeclVec *out) {
             if (!d) return 0;
             d->name = intern_tok(P, &name);
             d->name_span = name.span;
-            if (k == TK_KW_STRUCT ? !parse_struct_def(P, d) : !parse_enum_def(P, d)) return 0;
-            d->span = span_from(P, start);
-            EC_VEC_PUSH(P->A, out, d, &P->vec_err);
-            return 1;
+            {
+                DeclVec methods = {NULL, 0, 0};
+                size_t i;
+                int ok = k == TK_KW_STRUCT ? parse_struct_def(P, d, &methods)
+                                           : parse_enum_def(P, d);
+                if (ok) {
+                    d->span = span_from(P, start);
+                    EC_VEC_PUSH(P->A, out, d, &P->vec_err);
+                    /* Member bodies follow their struct, exported with it. */
+                    for (i = 0; i < methods.count; i++) {
+                        methods.items[i]->is_export = is_export;
+                        EC_VEC_PUSH(P->A, out, methods.items[i], &P->vec_err);
+                    }
+                }
+                EC_VEC_FREE(P->A, &methods);
+                return ok;
+            }
         }
         if (P->next.kind == TK_SEMI) {
             error_at(P, name.span, "forward declarations are not needed in EasyC");
@@ -1878,18 +2042,28 @@ static int parse_top_decl(Parser *P, DeclVec *out) {
         }
         /* `struct X var;` - a variable or function using the type. */
     }
-    if (!starts_type(P, &P->tok)) {
+    /* `Name{...}` starts a compound literal and `Name.member` a member's
+     * default value (expressions), not declarations. */
+    if (!starts_type(P, &P->tok) || (at(P, TK_IDENT) && P->next.kind == TK_LBRACE) ||
+        at_type_member(P)) {
         char found[64];
         describe(&P->tok, found, sizeof found);
-        if (at(P, TK_IDENT) && (P->next.kind == TK_IDENT || P->next.kind == TK_STAR)) {
-            error_here(P, "unknown type name '%.*s'", (int)P->tok.len, P->tok.text);
-        } else if (at(P, TK_IDENT) && P->next.kind == TK_LPAREN) {
+        if (at(P, TK_IDENT) && P->next.kind == TK_LPAREN && untyped_function(P)) {
             error_here(P, "expected a declaration; functions need a return type (e.g. 'void "
                           "%.*s(...)')",
                        (int)P->tok.len, P->tok.text);
-        } else if (starts_type(P, &P->tok) || at(P, TK_KW_IF) || at(P, TK_KW_FOR) ||
-                   at(P, TK_KW_WHILE) || at(P, TK_KW_RETURN) || at(P, TK_IDENT)) {
-            error_here(P, "expected a declaration; statements must be inside a function");
+            return 0;
+        }
+        if (is_export) {
+            error_here(P, "only declarations can be exported, found %s", found);
+            return 0;
+        }
+        if (!P->decls_only && !at(P, TK_RBRACE)) return parse_top_stmt(P, start, out);
+        if (at(P, TK_IDENT) && (P->next.kind == TK_IDENT || P->next.kind == TK_STAR)) {
+            error_here(P, "unknown type name '%.*s'", (int)P->tok.len, P->tok.text);
+        } else if (at(P, TK_KW_IF) || at(P, TK_KW_FOR) || at(P, TK_KW_WHILE) ||
+                   at(P, TK_KW_RETURN) || at(P, TK_IDENT) || at(P, TK_LBRACE)) {
+            error_here(P, "expected a declaration; statements are not allowed here");
         } else {
             error_here(P, "expected a declaration, found %s", found);
         }
@@ -1930,11 +2104,12 @@ static int parse_top_decl(Parser *P, DeclVec *out) {
 
 int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const char *file,
              const char *src, size_t len, const ec_Ast *prelude, const char *const *types,
-             size_t ntypes, uint32_t first_line, ec_Ast *out) {
+             size_t ntypes, uint32_t first_line, unsigned flags, ec_Ast *out) {
     Parser P;
     DeclVec decls = {NULL, 0, 0};
 
     memset(&P, 0, sizeof P);
+    P.decls_only = (flags & EC_PARSE_DECLS_ONLY) != 0;
     P.arena = arena;
     P.A = arena->A;
     P.in = interns;

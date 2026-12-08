@@ -47,9 +47,11 @@ void ec_set_last_error(ec_State *S, ec_Status st, const char *file, uint32_t lin
 /* ec_load with options (api/load.c): EC_LOAD_LAYER loads src as a REPL
  * layer (front/ast.h); EC_LOAD_CHECK_ONLY checks without compiling and puts
  * the type __repl_typeof found in type_buf (api/session.c); EC_LOAD_LINE0
- * numbers src's lines from 0 (a generated first line). *syntax_error
+ * numbers src's lines from 0 (a generated first line); EC_LOAD_DECLS_ONLY
+ * rejects top-level statements in src (the REPL tries them separately).
+ * *syntax_error
  * (may be NULL) is set if src itself did not parse. */
-enum { EC_LOAD_LAYER = 1, EC_LOAD_CHECK_ONLY = 2, EC_LOAD_LINE0 = 4 };
+enum { EC_LOAD_LAYER = 1, EC_LOAD_CHECK_ONLY = 2, EC_LOAD_LINE0 = 4, EC_LOAD_DECLS_ONLY = 8 };
 ec_Status ec_load_ex(ec_State *S, const char *name, const char *src, size_t len, int flags,
                      ec_Module **out, int *syntax_error, char *type_buf, size_t type_n);
 

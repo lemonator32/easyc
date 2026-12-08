@@ -478,7 +478,37 @@ export class EasyCModule {
         }
     }
 
-    /** Run `int main()` or `int main(string args[])`; returns its exit code. */
+    /**
+     * Run the script's top-level code (and that of the files it imports) if
+     * it has not run yet. load() runs nothing; without initModule() the code
+     * runs before the first call() or runMain(). A run that yields is
+     * finished before returning; use initModuleAsync to let other work run.
+     */
+    initModule() {
+        const ec = this._ec;
+        ec._guard();
+        const st = ec._finishSync(ec._core._ec_init_module(ec._begin(), this._m));
+        if (st !== OK) throw ec._error(st);
+    }
+
+    /** As initModule(), but between instruction-limit slices the event loop runs. */
+    async initModuleAsync() {
+        const ec = this._ec;
+        ec._guard();
+        ec._running = true;
+        try {
+            const st = await ec._finishAsync(ec._core._ec_init_module(ec._begin(), this._m));
+            if (st !== OK) throw ec._error(st);
+        } finally {
+            ec._running = false;
+        }
+    }
+
+    /**
+     * Run the script: its top-level code, then `int main()` or
+     * `int main(string args[])` if it has one. Returns main's exit code (0
+     * for a script without main).
+     */
     runMain(args = []) {
         this._ec._guard();
         const [st, cleanup] = this._startMain(args);

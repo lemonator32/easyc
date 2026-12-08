@@ -197,17 +197,28 @@ EC_API ec_Status ec_set_args(ec_State *S, int argc, const char *const *argv);
 EC_API ec_Status ec_load_file(ec_State *S, const char *path, ec_Module **out);
 
 /* Development aid: write a listing of the bytecode of function `func` of
- * module m (every function, including "<globals>", if func is NULL) to out.
+ * module m (every function, including "<top level>", if func is NULL) to out.
  * The format is for people and may change. EC_ERR_ARG (with a diagnostic)
  * if there is no such function. */
 EC_API ec_Status ec_disassemble(ec_State *S, const ec_Module *m, const char *func,
                                 ec_WriteFn out, void *ud);
 
 /* Run the module's `int main()` or `int main(string args[])`; its return
- * value is stored in *exit_code. (With EC_LIMIT_YIELD, a run that returns
+ * value is stored in *exit_code. The module's top-level code (and that of
+ * the files it imports) runs first if it has not run yet. A module without
+ * main is a script: only its top-level code runs, and *exit_code is 0.
+ * (With EC_LIMIT_YIELD, a run that returns
  * EC_YIELD stores the exit code when ec_resume() finishes it; exit_code must
  * stay valid until then.) */
 EC_API ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code);
+
+/* Run the module's top-level code (its global initializers and top-level
+ * statements, after those of the files it imports) if it has not run yet.
+ * ec_load does not run it: it runs here, or before the first ec_call or
+ * ec_run_main on the module, whichever comes first, and only once. Returns
+ * EC_OK at once if it has already run. (With EC_LIMIT_YIELD it may return
+ * EC_YIELD; finish it with ec_resume().) */
+EC_API ec_Status ec_init_module(ec_State *S, ec_Module *m);
 
 /* Continue a run that returned EC_YIELD, with a fresh instruction budget.
  * Returns what the run returns next: EC_OK when it finishes (ec_call's

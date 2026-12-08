@@ -84,6 +84,10 @@ export class EasyCModule {
     /** Results are numbers, except integers outside Number's safe range (bigint). */
     call(name: string, ...args: EasyCValue[]): EasyCValue | undefined;
     callAsync(name: string, ...args: EasyCValue[]): Promise<EasyCValue | undefined>;
+    /** Run the script's top-level code if it has not run yet (load() runs nothing). */
+    initModule(): void;
+    initModuleAsync(): Promise<void>;
+    /** Top-level code, then main if there is one; returns main's exit code (0 without main). */
     runMain(args?: string[]): number;
     runMainAsync(args?: string[]): Promise<number>;
     disassemble(func?: string): string;

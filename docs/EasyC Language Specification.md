@@ -93,13 +93,13 @@ BinaryOp op = add;
 Rules:
 
 - A declarator may contain `*` (pointer), one array suffix (`[N]`, `[]`, `[..]`, or a map's `[K]`, where `K` names a type), or a function-pointer form `T (*name)(Params)`. Arrays of pointers (`int *a[4]`) are allowed. Pointers to arrays and maps, arrays of arrays, and maps of arrays or maps are not: use a struct.
-- Function pointer types are declared through `typedef` (5.3), which is the only place the `(*name)(...)` form is needed.
+- The `(*name)(...)` form is allowed in a `typedef`, a struct member and a function parameter (5.3). Elsewhere, function pointer types are named with `typedef`.
 - `const` follows C: `const int *p` is a pointer to a read-only `int`, and `int *const p` is a pointer that cannot be reseated.
 - Type names are resolved before parsing declarations, so `a * b;` is an expression statement unless `a` names a type, and `int a[N]` (an array of constant size `N`) and `int m[K]` (a map keyed by type `K`) cannot be confused.
 
 ### 3.3 Zero values and initialization
 
-Every variable is initialized. A declaration without an initializer gets the type's **zero value**: `0`, `0.0`, `false`, `'\0'`, `NULL`, `""`, zeroed arrays and structs, an empty dynamic array or map, and the enum member whose value is `0` (or the first member if none is `0`). Reading an uninitialized variable is therefore impossible. There are no implicit global variables.
+Every variable is initialized. A declaration without an initializer gets the type's **zero value**: `0`, `0.0`, `false`, `'\0'`, `NULL`, `""`, zeroed arrays, an empty dynamic array or map, and the enum member whose value is `0` (or the first member if none is `0`). A struct gets its members' default values, and zero values for members without one (3.8.1). Reading an uninitialized variable is therefore impossible. There are no implicit global variables.
 
 ### 3.4 Conversions
 
@@ -200,11 +200,38 @@ Player player = { .name = "Alice", .health = 100, .max_health = 100 };
 ```
 
 - Struct and enum names are type names; the `struct` and `enum` keywords are not needed at the point of use. Declarations end with `;` as in C.
-- **Structs are value types**: assignment, argument passing, and return copy them. Share with `Player *`. Omitted members in an initializer get zero values.
+- **Structs are value types**: assignment, argument passing, and return copy them. Share with `Player *`. Omitted members in an initializer get their default values (3.8.1).
 - Structs whose members are all plain data (numbers, `bool`, `char`, arrays of those, and nested plain structs) have **C-compatible layout** (declaration order, natural alignment), so hosts can share them by layout.
 - **Enum members** are global constants, as in C, and two enums declaring the same member name is a load-time error. Enums convert to and from integers only through a cast, and a value with no matching member throws. `switch` over an enum with no `default` must cover every member.
 - `==` is defined for plain-data structs (member-wise), enums, pointers (identity), and strings (by content).
 - Unions are deferred (section 11).
+
+#### 3.8.1 Default values and members with a body
+
+A struct member may have a **default value**, written `= value` after it. A member may also be written as a function with a body: it is a function pointer member whose default value is that function. This lets methods be written inside the struct:
+
+```c
+struct Foobar {
+    int a = 0;
+    int add(const Foobar *self, int b) {
+        return self->a + b;
+    }
+    int (*sub)(const Foobar *self, int b);   // no default: NULL
+};
+
+Foobar foobar;            // { .a = 0, .add = Foobar.add, .sub = NULL }
+foobar.:add(2);           // 2
+Foobar.add(&foobar, 2);   // the default itself, called directly
+```
+
+- **Every new value starts from the defaults**: variables without an initializer, members omitted from a brace initializer, `new T`, `new T[n]`, arena allocations, elements of fixed arrays, and structs held by value in other structs. A member without a default gets its zero value (3.3).
+- **`Type.member`** is a member's default value. It is an ordinary expression: `Foobar.add` is a function pointer that can be called, stored, or used to restore a member (`foobar.add = Foobar.add;`). Naming a member without a default is a load-time error.
+- **Defaults are immutable.** Assigning to `Type.member` is a load-time error. Instances get their own copy, so changing a member of one instance never changes the default or another instance.
+- **The two function forms differ.** `R (*name)(params)` declares a function pointer member, either without a default or with `= function`. `R name(params) { ... }` declares a member whose default is the body; it must have a body (`R name(params);` is an error). The body is a function named `Struct.name`. It is not in scope by its plain name, and is reached only as `Struct.name`. The member is still a function pointer: it can be reassigned per instance, and `.:` works with it as with any function-pointer member (6.3).
+- **Defaults may be any expression.** A default that is not a constant is computed **once**, in its file's top-level code (5.0), at the struct's position. Like a global initializer, it may only use the file's globals declared before the struct. Creating a value of the struct before its defaults are computed (for example, in top-level code above the struct) throws an `error`. A scalar constant default is itself a constant: `int table[Point.x];` is allowed.
+- A default may not refer to itself, even through another default of the same struct.
+- Members that hold dynamic arrays or maps cannot have defaults, because every instance would share the one array or map.
+- Host structs (10.2) cannot have defaults. A host that creates a struct by its C layout does not get defaults.
 
 ## 4. Memory Management
 
@@ -265,7 +292,25 @@ Scripts cannot hold raw native pointers. A host application shares memory with s
 
 ## 5. Declarations
 
-The top level of a file contains **declarations only**: variables, functions, `struct`, `enum`, `typedef`, and `import`. There are no header files and no forward declarations: top-level names are visible throughout their file regardless of order. Code runs from `main`.
+The top level of a file contains declarations (variables, functions, `struct`, `enum`, `typedef`, and `import`) and **top-level statements**. There are no header files and no forward declarations: top-level names are visible throughout their file regardless of order.
+
+### 5.0 Top-level code
+
+A file's global initializers and top-level statements form its **top-level code**. It runs once per file, in textual order, when the file is initialized (9). This makes a file usable as a script, like Lua, Python, or JavaScript:
+
+```c
+struct Pair { int x; int y; };
+
+Pair pair = { .x = 0, .y = 0 };
+print("(%d, %d)", pair.x, pair.y);
+pair.x = 3;
+```
+
+- Every variable declared directly at the top level is a **global**, visible to every function of the file. Variables declared inside a top-level block, loop, or `catch` are local to that statement.
+- Top-level code may not use a global of its own file that is declared further down, because it has not been initialized yet. This is a load-time error, except for compile-time constants. A **function** called from top-level code may still read such a global and sees its zero value.
+- `return`, `goto`, and `defer` are not allowed directly in top-level code. `defer` is allowed inside a top-level `{ }` block, where it runs at the end of the block. Statements cannot be `export`ed.
+- An uncaught `error` in top-level code stops the program like one in `main` (8).
+- The entry file's `main`, if it has one, runs **after** the top-level code of the entry file and of every file it imports (9). A file without `main` is a script: running it runs its top-level code, and its exit status is 0.
 
 ### 5.1 Variables
 
@@ -276,7 +321,7 @@ const int MAX = 100;  // constant (usable in array sizes)
 auto x = 5;           // inferred type (int)
 ```
 
-`auto` infers a local or global's type from its initializer. Global initializers may be arbitrary expressions and run once per file, in textual order, when the file is first loaded.
+`auto` infers a local or global's type from its initializer. Global initializers may be arbitrary expressions. They are part of the file's top-level code (5.0), so they run once per file, in textual order with its top-level statements, when the file is initialized.
 
 ### 5.2 Functions
 
@@ -301,6 +346,20 @@ typedef Node *NodeRef;
 int apply(BinaryOp op, int a, int b) { return op(a, b); }
 int r = apply(add, 2, 3);
 ```
+
+Struct members and function parameters may also be written with the function pointer form directly, without a `typedef`:
+
+```c
+struct Counter {
+    int n;
+    int (*get)(const Counter *self);
+    void (*reset)(Counter *self), (*bump)(Counter *self);
+};
+
+int fold(const int xs[], int start, int (*op)(int acc, int x));
+```
+
+The inline form is limited to struct members and parameters; variables, return types and arrays of function pointers use a `typedef`. A member or parameter written inline has the same type as the equivalent `typedef`.
 
 - Aliases are transparent: an alias and its underlying type are the same type.
 - A function pointer may be `NULL`; calling it throws an `error`. Function pointers compare by identity.
@@ -436,7 +495,7 @@ throw error{ .message = "bad input", .code = 12 };
 
 - The built-in `struct error { string message; int code; string trace; }`.
 - Cleanup belongs in `defer`; there is no `finally`.
-- An uncaught `error` in `main` stops the program, reports the message and trace to the host's error sink, and makes the CLI exit with status 70.
+- An uncaught `error` in `main` or in top-level code stops the program, reports the message and trace to the host's error sink, and makes the CLI exit with status 70.
 - Exceeding a host-imposed instruction or memory limit is **not catchable** by scripts; it is reported to the host (10.4).
 
 ## 9. Modules
@@ -447,9 +506,9 @@ There are no namespaces. Each file is a module, and a file's top level is one fl
 - `import "path";` imports all exports of a file into the current file's top-level scope. It may only appear at top level. Imports are not re-exported: a file sees the exports of the files it imports, not of the files they import, and `export import` is an error.
 - A name declared in the importing file hides an imported name. If two imported files export the same name, using that name is a load-time error that names both files; declaring the name locally resolves it. Use a name prefix (`geo_dist`) to keep related names apart, as C libraries do.
 - Paths must be string literals. They resolve relative to the importing file, then through host-configured search paths, with a default `.ec` extension (added when the last path component has no extension). A candidate path is normalized lexically (`.` and `dir/..` components are removed, `\` becomes `/`); the result is the file's canonical identifier. The host may replace the loader entirely (for virtual file systems or sandboxing).
-- **Each file loads once**, keyed by its canonical identifier. Every import of it shares the same exports and global state. Its global initializers run at first load, after the initializers of the files it imports.
+- **Each file loads once**, keyed by its canonical identifier. Every import of it shares the same exports and global state. Its top-level code (5.0) runs once, when the file is initialized, after the top-level code of the files it imports. Loading a file does not run it: it is initialized when the host starts it (`ec_run_main`, `ec_init_module`) or first calls into it or a file that imports it (10).
 - **Circular imports** are allowed. Declarations are collected before any initializer runs. In a cycle, the file reached first through the imports is initialized last. If an initializer reads or writes a global of a file in the cycle that has not been initialized yet, directly or through a function of that file, it throws an `error`. Calling such a function is allowed as long as it does not use its file's globals.
-- The entry function is `int main()` or `int main(string args[])`, invoked only for the entry file. Imported files' `main` functions are never run, and the host may call any exported function.
+- The entry function is `int main()` or `int main(string args[])`, invoked only for the entry file, after the top-level code has run. Imported files' `main` functions are never run (their top-level code is), and the host may call any exported function. `main` is optional: an entry file without it runs only its top-level code.
 - Host-provided constants (`ec_declare`, 10.2) appear as global `const` values in every file.
 
 ## 10. Embedding
@@ -530,7 +589,7 @@ These were in earlier drafts or are common in other languages. They are excluded
 | `any` | No: it would move type errors to run time, and every need found has a typed answer ([`DEFERRED_FEATURES.md`](DEFERRED_FEATURES.md)) |
 | Sum types, tuples, intersection types | Deferred; use a struct with an enum tag. Sum types may return once, as a checked, tagged `union` |
 | Nullable-type syntax `T?`, `??`, `?.` | Dropped; pointers may be `NULL` and are checked |
-| Methods and `Type.method` syntax | Dropped; use functions with a name prefix (`Player_damage(&p, 5)`) |
+| Classes and implicit `this` | No. A struct member written with a body (3.8.1) is a function pointer with a default; it takes `self` explicitly and is called with `.:` (6.3) |
 | Closures and anonymous functions | Deferred; function pointers only. A callback takes an id and looks its data up in a map, as C's `void *user_data` does |
 | Unions | Deferred: the precise collector needs to know which slots hold references, so a union of references needs a runtime tag (see sum types) |
 | Pointer arithmetic, `alloc!`, `free!`, `resize!` | Dropped in favor of slices, `new`, and arenas |

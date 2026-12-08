@@ -22,7 +22,9 @@
     X(GLD, 3)      /* d g n */                                                             \
     X(GST, 3)      /* g s n */                                                             \
     X(LDGOBJ, 3)   /* d mod name: d <- the globals object of gmods[mod] (name: for errors) */ \
-    X(INIT, 0)     /* first instruction of a module's global initializers */               \
+    X(INIT, 0)     /* start of a module's global initializers (after its defaults) */      \
+    X(DEFSET, 3)   /* g s n: store a struct member default; it is ready (spec 3.8.1) */    \
+    X(LDDEF, 5)    /* d mod g n name: d <- default at global g of gmods[mod] (-1: own) */  \
     X(LDF, 4)      /* d base offr n: d <- frame[base + R[offr]] */                         \
     X(STF, 4)      /* base offr s n */                                                     \
     X(LDG, 4)      /* d g offr n */                                                        \
