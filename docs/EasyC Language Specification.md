@@ -265,7 +265,25 @@ Scripts cannot hold raw native pointers. A host application shares memory with s
 
 ## 5. Declarations
 
-The top level of a file contains **declarations only**: variables, functions, `struct`, `enum`, `typedef`, and `import`. There are no header files and no forward declarations: top-level names are visible throughout their file regardless of order. Code runs from `main`.
+The top level of a file contains declarations (variables, functions, `struct`, `enum`, `typedef`, and `import`) and **top-level statements**. There are no header files and no forward declarations: top-level names are visible throughout their file regardless of order.
+
+### 5.0 Top-level code
+
+A file's global initializers and top-level statements form its **top-level code**. It runs once per file, in textual order, when the file is initialized (9). This makes a file usable as a script, like Lua, Python, or JavaScript:
+
+```c
+struct Pair { int x; int y; };
+
+Pair pair = { .x = 0, .y = 0 };
+print("(%d, %d)", pair.x, pair.y);
+pair.x = 3;
+```
+
+- Every variable declared directly at the top level is a **global**, visible to every function of the file. Variables declared inside a top-level block, loop, or `catch` are local to that statement.
+- Top-level code may not use a global of its own file that is declared further down, because it has not been initialized yet. This is a load-time error, except for compile-time constants. A **function** called from top-level code may still read such a global and sees its zero value.
+- `return`, `goto`, and `defer` are not allowed directly in top-level code. `defer` is allowed inside a top-level `{ }` block, where it runs at the end of the block. Statements cannot be `export`ed.
+- An uncaught `error` in top-level code stops the program like one in `main` (8).
+- The entry file's `main`, if it has one, runs **after** the top-level code of the entry file and of every file it imports (9). A file without `main` is a script: running it runs its top-level code, and its exit status is 0.
 
 ### 5.1 Variables
 
@@ -276,7 +294,7 @@ const int MAX = 100;  // constant (usable in array sizes)
 auto x = 5;           // inferred type (int)
 ```
 
-`auto` infers a local or global's type from its initializer. Global initializers may be arbitrary expressions and run once per file, in textual order, when the file is first loaded.
+`auto` infers a local or global's type from its initializer. Global initializers may be arbitrary expressions. They are part of the file's top-level code (5.0), so they run once per file, in textual order with its top-level statements, when the file is initialized.
 
 ### 5.2 Functions
 
@@ -450,7 +468,7 @@ throw error{ .message = "bad input", .code = 12 };
 
 - The built-in `struct error { string message; int code; string trace; }`.
 - Cleanup belongs in `defer`; there is no `finally`.
-- An uncaught `error` in `main` stops the program, reports the message and trace to the host's error sink, and makes the CLI exit with status 70.
+- An uncaught `error` in `main` or in top-level code stops the program, reports the message and trace to the host's error sink, and makes the CLI exit with status 70.
 - Exceeding a host-imposed instruction or memory limit is **not catchable** by scripts; it is reported to the host (10.4).
 
 ## 9. Modules
@@ -461,9 +479,9 @@ There are no namespaces. Each file is a module, and a file's top level is one fl
 - `import "path";` imports all exports of a file into the current file's top-level scope. It may only appear at top level. Imports are not re-exported: a file sees the exports of the files it imports, not of the files they import, and `export import` is an error.
 - A name declared in the importing file hides an imported name. If two imported files export the same name, using that name is a load-time error that names both files; declaring the name locally resolves it. Use a name prefix (`geo_dist`) to keep related names apart, as C libraries do.
 - Paths must be string literals. They resolve relative to the importing file, then through host-configured search paths, with a default `.ec` extension (added when the last path component has no extension). A candidate path is normalized lexically (`.` and `dir/..` components are removed, `\` becomes `/`); the result is the file's canonical identifier. The host may replace the loader entirely (for virtual file systems or sandboxing).
-- **Each file loads once**, keyed by its canonical identifier. Every import of it shares the same exports and global state. Its global initializers run at first load, after the initializers of the files it imports.
+- **Each file loads once**, keyed by its canonical identifier. Every import of it shares the same exports and global state. Its top-level code (5.0) runs once, when the file is initialized, after the top-level code of the files it imports. Loading a file does not run it: it is initialized when the host starts it (`ec_run_main`, `ec_init_module`) or first calls into it or a file that imports it (10).
 - **Circular imports** are allowed. Declarations are collected before any initializer runs. In a cycle, the file reached first through the imports is initialized last. If an initializer reads or writes a global of a file in the cycle that has not been initialized yet, directly or through a function of that file, it throws an `error`. Calling such a function is allowed as long as it does not use its file's globals.
-- The entry function is `int main()` or `int main(string args[])`, invoked only for the entry file. Imported files' `main` functions are never run, and the host may call any exported function.
+- The entry function is `int main()` or `int main(string args[])`, invoked only for the entry file, after the top-level code has run. Imported files' `main` functions are never run (their top-level code is), and the host may call any exported function. `main` is optional: an entry file without it runs only its top-level code.
 - Host-provided constants (`ec_declare`, 10.2) appear as global `const` values in every file.
 
 ## 10. Embedding

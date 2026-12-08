@@ -182,7 +182,7 @@ if(EMSCRIPTEN)
     set(EC_NPM_DIR ${PROJECT_BINARY_DIR}/npm)
     set(EC_WASM_EXPORTS
         ec_free ec_version ec_status_name ec_memory_used ec_interrupt ec_collect_garbage
-        ec_clear_diagnostics ec_load_file ec_set_args ec_run_main ec_resume ec_cancel
+        ec_clear_diagnostics ec_load_file ec_set_args ec_run_main ec_init_module ec_resume ec_cancel
         ec_declare ec_call ec_get_top ec_pop ec_push_bool ec_push_int ec_push_double
         ec_push_string ec_type_of ec_to_bool ec_to_int ec_to_double ec_to_string ec_is_null
         ec_push_bytes ec_to_bytes
@@ -468,6 +468,10 @@ if(EC_BUILD_TESTS)
 
         add_test(NAME cli/run COMMAND easyc_cli ${PROJECT_SOURCE_DIR}/tests/cli/hello.ec)
         set_tests_properties(cli/run PROPERTIES PASS_REGULAR_EXPRESSION "^Hello, EasyC!")
+
+        # A file without main is a script: its top-level code runs.
+        add_test(NAME cli/run-script COMMAND easyc_cli ${PROJECT_SOURCE_DIR}/tests/cli/script.ec)
+        set_tests_properties(cli/run-script PROPERTIES PASS_REGULAR_EXPRESSION "^\\(0, 0\\)\n\\(3, 4\\)")
 
         # main's return value is the process exit code.
         add_test(NAME cli/exit-code COMMAND easyc_cli run ${PROJECT_SOURCE_DIR}/tests/cli/exit3.ec)

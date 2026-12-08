@@ -203,6 +203,23 @@ size_t ec_diagnostic_format(const ec_Diagnostic *d, const char *src, size_t src_
     return ec_diag_format(d, src, src_len, flags, buf, buf_size);
 }
 
+ec_Status ec_init_module(ec_State *S, ec_Module *m) {
+    ec_Status st;
+    if (!S || !m) return EC_ERR_ARG;
+    if (S->in_native) {
+        ec_diag_add(&S->diags, EC_SEV_ERROR, m->file, 0, 0, 0, 0,
+                    "ec_init_module cannot be used inside a native function");
+        return EC_ERR_ARG;
+    }
+    if (ec_suspended_check(S, m->file, "ec_init_module")) return EC_ERR_ARG;
+    st = ec_vm_init(S, m);
+    if (st == EC_YIELD) {
+        S->susp = SUSP_MAIN;
+        S->susp_exit = NULL;
+    }
+    return st;
+}
+
 ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code) {
     ec_Value result;
     ec_Status st;
@@ -215,9 +232,9 @@ ec_Status ec_run_main(ec_State *S, ec_Module *m, int *exit_code) {
     }
     if (ec_suspended_check(S, m->file, "ec_run_main")) return EC_ERR_ARG;
     if (m->main_index < 0) {
-        ec_diag_add(&S->diags, EC_SEV_ERROR, m->file, 0, 0, 0, 0,
-                    "program has no 'int main()' function");
-        return EC_ERR_RUNTIME;
+        /* A script without main: its top-level code is the program (it runs
+         * when the file is initialized), and it exits with status 0. */
+        return ec_init_module(S, m);
     }
     result.u = 0;
     if (m->funcs[m->main_index].param_slots == 3) {

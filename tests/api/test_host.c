@@ -814,7 +814,7 @@ EC_TEST(host_function_handles) {
     EC_CHECK(has_diag(S, "function 'secret' is not exported"));
     EC_CHECK(ec_find_function(S, m, "takes") == NULL);
     EC_CHECK(has_diag(S, "function 'takes' cannot be called from C"));
-    EC_CHECK(ec_find_function(S, m, "<globals>") == NULL);
+    EC_CHECK(ec_find_function(S, m, "<top level>") == NULL);
     EC_CHECK(ec_find_function(S, m, NULL) == NULL);
     EC_CHECK(ec_find_function(NULL, m, "add") == NULL);
     EC_CHECK_EQ_I(ec_get_top(S), 0);
@@ -1183,7 +1183,7 @@ EC_TEST(host_init_error_not_caught) {
     EC_CHECK(e != NULL);
     if (e) {
         EC_CHECK_STR(e->message, "init failed");
-        EC_CHECK(strstr(e->trace, "at <globals>") != NULL);
+        EC_CHECK(strstr(e->trace, "at <top level>") != NULL);
         EC_CHECK(strstr(e->trace, "at f ") == NULL);
     }
     EC_CHECK_EQ_I(ec_get_top(S), 0);

@@ -2465,6 +2465,8 @@ static void compile_function(Comp *C, const ec_Decl *d, ec_Func *f) {
     C->fs = NULL;
 }
 
+/* The global initializers and top-level statements of a file, in textual
+ * order. */
 static void init_globals(Comp *C, const ec_Ast *ast) {
     FuncState *fsp = C->fs;
     size_t i;
@@ -2472,6 +2474,11 @@ static void init_globals(Comp *C, const ec_Ast *ast) {
         const ec_Decl *d = ast->decls[i];
         const ec_Sym *s = d->sym;
         int32_t mark = fsp->top, r;
+        if (d->kind == D_STMT) {
+            stmt(C, d->u.stmt);
+            fsp->top = mark;
+            continue;
+        }
         if (d->kind != D_VAR || !s) continue;
         fsp->pos = d->name_span.start;
         if (d->u.var.init) {
@@ -2498,7 +2505,7 @@ static void compile_init(Comp *C, ec_Func *f) {
     if (C->host) init_globals(C, C->host);
     init_globals(C, C->ast);
     EMIT(C, OP_RET, 0, 0);
-    finish_func(C, &fs, f, "<globals>", 0, 0);
+    finish_func(C, &fs, f, EC_INIT_FUNC_NAME, 0, 0);
     fs_free(C, &fs);
     C->fs = NULL;
 }

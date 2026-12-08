@@ -97,6 +97,10 @@ typedef struct Checker {
 
     ec_Sym  *cur_func;
     ec_Type *cur_ret;
+    /* Checking a top-level statement (top-level code): where it starts.
+     * Globals of the same file declared after it are not initialized yet. */
+    int      top_stmt;
+    ec_Pos   top_pos;
     int      errors;
     int      vec_err;
 } Checker;
@@ -1317,12 +1321,14 @@ static void resolve_global(Checker *C, ec_Sym *s, ec_Span use) {
         size_t saved_targets = C->targets.count;
         ec_Sym *saved_func = C->cur_func;
         ec_Type *saved_ret = C->cur_ret;
+        int saved_top = C->top_stmt;
         Saved sv = enter_decl(C, (const ec_Decl *)s->decl);
         C->locals.count = 0;
         C->scopes.count = 0;
         C->targets.count = 0;
         C->cur_func = NULL;
         C->cur_ret = NULL;
+        C->top_stmt = 0;
         check_var_init(C, v, s);
         leave_decl(C, sv);
         C->locals.count = saved_locals;
@@ -1330,6 +1336,7 @@ static void resolve_global(Checker *C, ec_Sym *s, ec_Span use) {
         C->targets.count = saved_targets;
         C->cur_func = saved_func;
         C->cur_ret = saved_ret;
+        C->top_stmt = saved_top;
     }
     s->state = 2;
 }
@@ -1976,6 +1983,10 @@ static int check_assignable(Checker *C, ec_Expr *e, const char *what) {
 static int check_init(Checker *C, ec_InitList *il, ec_Type *t, ec_Span sp);
 static int need_plain(Checker *C, ec_Type *t, ec_Span sp, const char *what);
 
+static int pos_before(ec_Pos a, ec_Pos b) {
+    return a.line < b.line || (a.line == b.line && a.col < b.col);
+}
+
 static ec_Type *check_ident(Checker *C, ec_Expr *e) {
     const char *name = e->u.ident.name;
     ec_Sym *s = lookup(C, name);
@@ -2000,6 +2011,16 @@ static ec_Type *check_ident(Checker *C, ec_Expr *e) {
         if (s->is_global && s->state != 2 &&
             (!s->type || te_var_const(s->decl->u.var.te)))
             resolve_global(C, s, e->span);
+        /* Top-level code runs in order: a global of this file declared
+         * further down is not initialized yet (compile-time constants are). */
+        if (C->top_stmt && s->is_global && !s->from_host && C->unit &&
+            s->unit == (int)(C->unit - C->units) && pos_before(C->top_pos, s->span.start) &&
+            !(s->is_const && s->cv.kind != CV_NONE)) {
+            error_at(C, e->span, "global '%s' is used before its declaration; top-level code "
+                                 "runs in order",
+                     name);
+            note_at(C, s->span, "'%s' is declared here", name);
+        }
         if (!s->type) return set_type(e, err_ty(C));
         if (s->is_const && s->cv.kind != CV_NONE) e->cv = s->cv;
         return set_type(e, s->type);
@@ -3929,6 +3950,10 @@ static void check_stmt(Checker *C, ec_Stmt *s) {
         check_expr_to(C, &s->u.throw_.value, C->error_ty, "in throw statement");
         return;
     case S_GOTO:
+        if (C->top_stmt) {
+            error_at(C, s->span, "goto cannot be used in top-level code");
+            return;
+        }
         if (C->defer_depth) {
             error_at(C, s->span, "goto cannot be used inside a defer");
             return;
@@ -4005,6 +4030,10 @@ static void check_stmt(Checker *C, ec_Stmt *s) {
         return;
     }
     case S_RETURN:
+        if (C->top_stmt && !C->cur_ret) {
+            error_at(C, s->span, "return cannot be used in top-level code");
+            return;
+        }
         if (!C->cur_ret) return;
         if (C->defer_depth) {
             error_at(C, s->span, "cannot return from inside a defer");
@@ -4297,6 +4326,34 @@ static void resolve_globals(Checker *C, ec_Ast *ast) {
     }
 }
 
+/* A statement at the top level of a file (spec 5): checked in the file's
+ * scope, as if it were in a function of its own with no return value. Its
+ * locals (in blocks, loops, catch clauses) stay inside it. */
+static void check_top_stmt(Checker *C, ec_Decl *d) {
+    ec_Stmt *s = d->u.stmt;
+    if (!s) return;
+    if (s->kind == S_DEFER) {
+        error_at(C, s->span, "defer cannot be used in top-level code; put it in a { } block or "
+                             "a function");
+        return;
+    }
+    C->cur_func = NULL;
+    C->cur_ret = NULL;
+    C->top_stmt = 1;
+    C->top_pos = d->span.start;
+    C->locals.count = 0;
+    C->scopes.count = 0;
+    C->targets.count = 0;
+    C->blocks.count = 0;
+    C->labels.count = 0;
+    C->gotos.count = 0;
+    C->defer_depth = 0;
+    push_scope(C);
+    check_stmt(C, s);
+    pop_scope(C);
+    C->top_stmt = 0;
+}
+
 static void check_functions(Checker *C, ec_Ast *ast) {
     size_t i;
     if (ast->reused) return; /* compiled by an earlier load: only its declarations matter */
@@ -4304,6 +4361,7 @@ static void check_functions(Checker *C, ec_Ast *ast) {
         ec_Decl *d = ast->decls[i];
         C->file = decl_file(C, d);
         if (d->kind == D_FUNC) check_function(C, d);
+        else if (d->kind == D_STMT) check_top_stmt(C, d);
     }
 }
 

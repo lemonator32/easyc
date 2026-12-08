@@ -45,6 +45,7 @@ typedef struct Loader {
     int err; /* out of memory */
     int syntax_error; /* the first file did not parse */
     int line0;        /* number the first file's lines from 0 */
+    int decls_only;   /* the first file may not contain top-level statements */
 } Loader;
 
 /* ---- paths ----------------------------------------------------------------------------- */
@@ -323,7 +324,8 @@ static int parse_all(Loader *L, const ec_Ast *host) {
                 EC_VEC_PUSH(&S->alloc, &types, t->scan.types[j], &L->err);
         }
         if (ec_parse(L->arena, L->interns, &S->diags, f->file, f->src, f->len, host, types.items,
-                     types.count, fi == 0 && L->line0 ? 0 : 1, &f->ast) != 0) {
+                     types.count, fi == 0 && L->line0 ? 0 : 1,
+                     fi == 0 && L->decls_only ? EC_PARSE_DECLS_ONLY : 0, &f->ast) != 0) {
             ok = 0;
             if (fi == 0) L->syntax_error = 1;
         }
@@ -406,6 +408,7 @@ ec_Status ec_load_ex(ec_State *S, const char *name, const char *src, size_t len,
     L.arena = &arena;
     L.interns = &interns;
     L.line0 = (flags & EC_LOAD_LINE0) != 0;
+    L.decls_only = (flags & EC_LOAD_DECLS_ONLY) != 0;
 
     if (add_file(&L, name, src, len, NULL, NULL) == 0)
         L.files.items[0].layered = (flags & EC_LOAD_LAYER) != 0;

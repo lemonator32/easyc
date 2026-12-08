@@ -242,7 +242,10 @@ typedef struct ec_EnumItem {
     ec_Sym     *sym;   /* checker */
 } ec_EnumItem;
 
-typedef enum ec_DeclKind { D_FUNC, D_VAR, D_STRUCT, D_ENUM, D_TYPEDEF, D_IMPORT } ec_DeclKind;
+/* D_STMT: a statement at the top level of a file (top-level code). It runs
+ * in the file's initializer, in textual order with the global variables'
+ * initializers (spec 5). */
+typedef enum ec_DeclKind { D_FUNC, D_VAR, D_STRUCT, D_ENUM, D_TYPEDEF, D_IMPORT, D_STMT } ec_DeclKind;
 
 typedef struct ec_Decl {
     ec_DeclKind kind;
@@ -274,6 +277,7 @@ typedef struct ec_Decl {
         struct { ec_EnumItem *items; size_t nitems; } enum_;
         struct { ec_TypeExpr *te; } typedef_;
         struct { const char *path; size_t len; } import;
+        ec_Stmt *stmt; /* D_STMT */
     } u;
     ec_Sym *sym; /* checker */
 } ec_Decl;

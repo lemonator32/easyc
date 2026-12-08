@@ -34,6 +34,7 @@ typedef struct Parser {
     int          depth;
     int          errors;
     int          vec_err;
+    int          decls_only; /* EC_PARSE_DECLS_ONLY: no top-level statements */
 } Parser;
 
 /* ---- tokens and errors ---------------------------------------------------- */
@@ -1842,6 +1843,49 @@ fail:
 
 /* Parses one top-level declaration and appends it (and any extra variables
  * from `int a, b;`) to `out`. Returns 0 on error. */
+/* At `name (`: does a `{` follow the matching `)`? Then this is a function
+ * definition missing its return type, not a call. */
+static int untyped_function(Parser *P) {
+    ec_Lexer save = P->lex;
+    int depth = 1, errors = P->errors, result = 0;
+    ec_Token t;
+    size_t ndiags = P->diags->count;
+    for (;;) {
+        t = ec_lex_next(&P->lex);
+        if (t.kind == TK_EOF) break;
+        if (t.kind == TK_LPAREN) depth++;
+        else if (t.kind == TK_RPAREN && --depth == 0) {
+            t = ec_lex_next(&P->lex);
+            result = t.kind == TK_LBRACE;
+            break;
+        }
+    }
+    /* Lexing ahead must not report anything twice. */
+    ec_diag_truncate(P->diags, ndiags);
+    P->errors = errors;
+    P->lex = save;
+    return result;
+}
+
+/* A statement at the top level: top-level code (D_STMT). */
+static int parse_top_stmt(Parser *P, ec_Pos start, DeclVec *out) {
+    ec_Decl *d;
+    const char *at_start = P->tok.text;
+    ec_Stmt *s = parse_stmt(P);
+    if (!s) {
+        /* parse_stmt reported the error and resynchronized; make sure the
+         * parse moves on (it stops before a '}' it did not open). */
+        if (P->tok.text == at_start && !at(P, TK_EOF)) advance(P);
+        return 1;
+    }
+    d = new_decl(P, D_STMT, start, 0);
+    if (!d) return 0;
+    d->u.stmt = s;
+    d->span = span_from(P, start);
+    EC_VEC_PUSH(P->A, out, d, &P->vec_err);
+    return 1;
+}
+
 static int parse_top_decl(Parser *P, DeclVec *out) {
     ec_Pos start = P->tok.span.start;
     int is_export;
@@ -1899,18 +1943,26 @@ static int parse_top_decl(Parser *P, DeclVec *out) {
         }
         /* `struct X var;` - a variable or function using the type. */
     }
-    if (!starts_type(P, &P->tok)) {
+    /* `Name{...}` starts a compound literal (an expression), not a declaration. */
+    if (!starts_type(P, &P->tok) || (at(P, TK_IDENT) && P->next.kind == TK_LBRACE)) {
         char found[64];
         describe(&P->tok, found, sizeof found);
-        if (at(P, TK_IDENT) && (P->next.kind == TK_IDENT || P->next.kind == TK_STAR)) {
-            error_here(P, "unknown type name '%.*s'", (int)P->tok.len, P->tok.text);
-        } else if (at(P, TK_IDENT) && P->next.kind == TK_LPAREN) {
+        if (at(P, TK_IDENT) && P->next.kind == TK_LPAREN && untyped_function(P)) {
             error_here(P, "expected a declaration; functions need a return type (e.g. 'void "
                           "%.*s(...)')",
                        (int)P->tok.len, P->tok.text);
-        } else if (starts_type(P, &P->tok) || at(P, TK_KW_IF) || at(P, TK_KW_FOR) ||
-                   at(P, TK_KW_WHILE) || at(P, TK_KW_RETURN) || at(P, TK_IDENT)) {
-            error_here(P, "expected a declaration; statements must be inside a function");
+            return 0;
+        }
+        if (is_export) {
+            error_here(P, "only declarations can be exported, found %s", found);
+            return 0;
+        }
+        if (!P->decls_only && !at(P, TK_RBRACE)) return parse_top_stmt(P, start, out);
+        if (at(P, TK_IDENT) && (P->next.kind == TK_IDENT || P->next.kind == TK_STAR)) {
+            error_here(P, "unknown type name '%.*s'", (int)P->tok.len, P->tok.text);
+        } else if (at(P, TK_KW_IF) || at(P, TK_KW_FOR) || at(P, TK_KW_WHILE) ||
+                   at(P, TK_KW_RETURN) || at(P, TK_IDENT) || at(P, TK_LBRACE)) {
+            error_here(P, "expected a declaration; statements are not allowed here");
         } else {
             error_here(P, "expected a declaration, found %s", found);
         }
@@ -1951,11 +2003,12 @@ static int parse_top_decl(Parser *P, DeclVec *out) {
 
 int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const char *file,
              const char *src, size_t len, const ec_Ast *prelude, const char *const *types,
-             size_t ntypes, uint32_t first_line, ec_Ast *out) {
+             size_t ntypes, uint32_t first_line, unsigned flags, ec_Ast *out) {
     Parser P;
     DeclVec decls = {NULL, 0, 0};
 
     memset(&P, 0, sizeof P);
+    P.decls_only = (flags & EC_PARSE_DECLS_ONLY) != 0;
     P.arena = arena;
     P.A = arena->A;
     P.in = interns;

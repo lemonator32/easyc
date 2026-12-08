@@ -14,10 +14,14 @@
  * same interns, whose type names are visible in `src`, as are the `ntypes`
  * interned names in `types` (the types exported by imported files). Returns 0 if parsing succeeded without errors, -1 otherwise (the
  * partial AST is still usable for further checking). Out-of-memory sets
- * arena->oom. */
+ * arena->oom.
+ *
+ * Statements at the top level (top-level code, D_STMT) are accepted unless
+ * `flags` has EC_PARSE_DECLS_ONLY. */
+enum { EC_PARSE_DECLS_ONLY = 1 };
 int ec_parse(ec_Arena *arena, ec_Interns *interns, ec_DiagList *diags, const char *file,
              const char *src, size_t len, const ec_Ast *prelude, const char *const *types,
-             size_t ntypes, uint32_t first_line, ec_Ast *out);
+             size_t ntypes, uint32_t first_line, unsigned flags, ec_Ast *out);
 
 /* An `import "path";` found by ec_prescan: the decoded path (NUL-terminated)
  * and the span of the string literal. */

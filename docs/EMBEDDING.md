@@ -137,6 +137,31 @@ and their initializers run on the first call into any module that imports
 them. If an initializer fails, the files whose initializers did not finish
 run them again on the next call.
 
+### Top-level code
+
+A file's global initializers and top-level statements (spec §5.0) run once,
+in textual order. **`ec_load` does not run them.** They run at the first of
+`ec_init_module`, `ec_run_main`, or `ec_call` on the module, after the
+top-level code of the files it imports:
+
+```c
+ec_Module *m;
+if (ec_load_file(S, "mods/config.ec", &m) == EC_OK &&
+    ec_init_module(S, m) == EC_OK) {   /* runs config.ec's top-level code */
+    ec_call(S, m, "on_start", 0);
+}
+```
+
+Call `ec_init_module` when the moment a script's top-level code runs
+matters, for example because it prints or calls native functions. It returns
+`EC_OK` at once if the code has already run, and with `EC_LIMIT_YIELD` it may
+return `EC_YIELD` like `ec_run_main` (finish it with `ec_resume`).
+
+`ec_run_main` runs the top-level code and then `main`. A file without `main`
+is a script: `ec_run_main` runs only its top-level code and reports exit
+code 0. An uncaught error in top-level code is reported like one in `main`,
+and its trace names `<top level>`.
+
 ## REPL sessions
 
 `easyc repl` is built on a session API that any host can use, for example

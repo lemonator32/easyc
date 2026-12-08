@@ -229,8 +229,11 @@ static ec_Status attempt(ec_Session *sess, int how, const char *name, const char
         EC_VEC_FREE(&sess->S->alloc, &t);
         return EC_ERR_MEMORY;
     }
-    st = ec_load_ex(sess->S, name, t.items, t.count, EC_LOAD_LAYER | EC_LOAD_LINE0, m, syntax,
-                    NULL, 0);
+    /* Declarations only: statements and expressions get the wrappers above,
+     * so expressions show their values. */
+    st = ec_load_ex(sess->S, name, t.items, t.count,
+                    EC_LOAD_LAYER | EC_LOAD_LINE0 | (how == AS_DECLS ? EC_LOAD_DECLS_ONLY : 0), m,
+                    syntax, NULL, 0);
     EC_VEC_FREE(&sess->S->alloc, &t);
     return st;
 }
